@@ -1,4 +1,5 @@
 import {registerPage, init, bootstrapAuth, refreshBadges, render, get, state} from './core.js';
+import {initCopilot} from './copilot.js';
 import indexPage from './pages/index.js';
 import workbenchPage from './pages/workbench.js';
 import meshPage from './pages/mesh.js';
@@ -21,6 +22,7 @@ registerPage('governance', governancePage);
 
 (async function(){
   init();
+  initCopilot();
   try{
     await bootstrapAuth();
     const sv=await get('/services'); state.services=sv.items||[];

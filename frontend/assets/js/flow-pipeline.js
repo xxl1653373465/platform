@@ -52,8 +52,45 @@ const ms = (v) => {
   return n >= 1000 ? (n / 1000).toFixed(1) + 's' : n + 'ms';
 };
 const shortName = (n) => String(n || '').replace(/^(mcp__|gridstar__)/, '');
+/* 常见 CFD / 平台工具的中文业务语义映射：主标题人话可读，副标题保留原始工具名 */
+const TOOL_LABELS = {
+  ImportCADFile: '导入 CAD 几何',
+  DealWatertight: '水密自由边修复',
+  ClassifyMissile: '导弹自动分部件',
+  GetAllSpitAssemblyGroupProperty: '读取部件分组',
+  MissileSurfMeshGenerate: '表面网格生成',
+  MissileBodyAniso: '弹身各向异性',
+  MissileWingAniso: '弹翼各向异性',
+  CreateMissileFarFieldBlock: '构建远场外场',
+  UGUGSp: '空间边界层网格',
+  ExamineDomain: '质量闸门检查',
+  ExportGrid: '导出 CGNS 网格',
+  query_knowledge: '检索平台知识库',
+  read_knowledge_entry: '详读知识条目',
+  read_knowledge_chunk: '详读文档原文',
+  recall_memory: '召回长期记忆',
+  read_skill: '加载 Skill 规范',
+  read_skill_resource: '读取 Skill 资源',
+  load_tools: '按需加载工具',
+  update_plan: '制定执行计划',
+  update_node_status: '推进计划进度',
+  call_agent: '委派子智能体',
+};
+const friendlyName = (n) => {
+  const s = shortName(n);
+  return TOOL_LABELS[s] || s;
+};
+const briefArgText = (args) => {
+  if (!args || typeof args !== 'object') return '';
+  for (const k of ['query', 'file', 'path', 'model_path', 'domain', 'tolerance', 'mach', 'strategy', 'skill_id', 'task']) {
+    if (args[k] != null && String(args[k]).trim()) {
+      return `${k}=${String(args[k]).replace(/\s+/g, ' ').slice(0, 22)}`;
+    }
+  }
+  return '';
+};
 const initials = (n) => {
-  const s = shortName(n).replace(/[^A-Za-z\u4e00-\u9fa5]/g, '');
+  const s = friendlyName(n).replace(/[^A-Za-z\u4e00-\u9fa5]/g, '');
   return (s.slice(0, 2) || 'T').toUpperCase();
 };
 const KIND_LABEL = {
@@ -266,8 +303,27 @@ export function mountPipeline(host, opts = {}) {
   let finished = false;
   let destroyed = false;
   let ro = null;
+  let tickTimer = null;
   let batchDepth = 0;
   let renderDirty = false;
+  function stopTick() {
+    if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+  }
+  function ensureTick() {
+    if (destroyed || tickTimer) return;
+    tickTimer = setInterval(() => {
+      if (destroyed) { stopTick(); return; }
+      let anyActive = false;
+      const nowMs = Date.now();
+      byId.forEach(n => {
+        if (n.state !== 'active' || !n.startedAt) return;
+        anyActive = true;
+        const el = track.querySelector(`.pipe-node[data-node="${CSS.escape(n.id)}"] .an-ms[data-live-ms]`);
+        if (el) el.textContent = ((nowMs - n.startedAt) / 1000).toFixed(1) + 's';
+      });
+      if (!anyActive) stopTick();
+    }, 200);
+  }
   function beginBatch() { batchDepth++; }
   function endBatch() {
     if (batchDepth > 0) batchDepth--;
@@ -378,19 +434,28 @@ export function mountPipeline(host, opts = {}) {
     const kc = ' kind-' + (KIND_COLOR[n.kind] ? n.kind : 'tool');
     const subBadge = (n.kind === 'agent' && n.subCount)
       ? `<span class="an-sub-n" title="子智能体内部执行了 ${n.subCount} 步">${n.subCount} 步</span>` : '';
-    const role = KIND_LABEL[n.kind] || '';
+    const rawName = shortName(n.name);
+    const titleText = n.kind === 'tool' ? friendlyName(n.name) : rawName;
+    const mappedTech = (n.kind === 'tool' && titleText !== rawName) ? rawName : '';
+    const argHint = n.kind === 'tool' ? briefArgText(n.args) : '';
+    const role = mappedTech || (KIND_LABEL[n.kind] || '');
+    const durHtml = n.duration != null
+      ? `<span class="an-ms">${ms(n.duration)}</span>`
+      : (n.state === 'active' && n.startedAt
+        ? `<span class="an-ms live-ms" data-live-ms="1">${((Date.now() - n.startedAt) / 1000).toFixed(1)}s</span>`
+        : '');
     return `<div class="agent-node pipe-node ${st}${dashed}${kc}" data-node="${esc(n.id)}"
-                 title="${esc(n.name)}">
+                 title="${esc(titleText + (mappedTech ? ' (' + mappedTech + ')' : '') + (argHint ? ' · ' + argHint : ''))}">
       <div class="an-top">
         <span class="an-ic">${esc(initials(n.name))}</span>
         <span class="an-ph">${n.turn ? 'T' + n.turn : esc(KIND_LABEL[n.kind] || '')}</span>
       </div>
-      <div class="an-name">${esc(shortName(n.name))}</div>
+      <div class="an-name">${esc(titleText)}</div>
       <div class="an-role">${esc(role)}${subBadge}</div>
       <div class="an-st"><span class="dot ${n.state === 'done' ? 'ok' : n.state === 'fail' ? 'bad' : n.state === 'active' ? 'live' : ''}"></span>
         <span class="st-t">${esc(n.statusText || STATE_TEXT[n.state])}</span>
-        ${n.duration != null ? `<span class="an-ms">${ms(n.duration)}</span>` : ''}</div>
-      ${n.note ? `<div class="an-note">${esc(n.note)}</div>` : ''}
+        ${durHtml}</div>
+      ${n.note ? `<div class="an-note">${esc(n.note)}</div>` : (argHint ? `<div class="an-arg">${esc(argHint)}</div>` : '')}
     </div>`;
   }
 
@@ -464,10 +529,12 @@ export function mountPipeline(host, opts = {}) {
    * @param col 指定落到某一列（默认每个节点自成一列；同列用于同一轮的并行步骤）
    */
   function addNode(n, { sameCol = false, col = null } = {}) {
+    if (n.state === 'active' && !n.startedAt) n.startedAt = Date.now();
     const target = col || (sameCol ? curCol : null);
     if (target) { target.nodes.push(n); curCol = target; }
     else { newCol().nodes.push(n); }
     byId.set(n.id, n);
+    if (n.state === 'active') ensureTick();
     render();   // render 内自动适应全景（未手动操作时），无需再横向滚动
     return n;
   }
@@ -673,7 +740,7 @@ export function mountPipeline(host, opts = {}) {
           id: ev.id, kind: 'tool', name: ev.name, state: 'active', turn,
           args: ev.args || {}, result: null, duration: null, verdict: '',
         }, { sameCol });
-        log('第 ' + turn + ' 轮 · 调用工具 ' + shortName(ev.name));
+        log('第 ' + turn + ' 轮 · ' + friendlyName(ev.name) + (friendlyName(ev.name) !== shortName(ev.name) ? '（' + shortName(ev.name) + '）' : ''));
         break;
       }
       case 'tool_result': {
@@ -696,7 +763,7 @@ export function mountPipeline(host, opts = {}) {
             duration: ev.duration_ms, verdict: ev.verdict || 'success',
           });
         }
-        log('工具 ' + shortName(ev.name) + ' ' + (okv ? '成功' : '失败') +
+        log(friendlyName(ev.name) + ' ' + (okv ? '成功' : '失败') +
             (ev.duration_ms != null ? '（' + ms(ev.duration_ms) + '）' : '') +
             (!okv && ev.error ? '：' + String(ev.error).slice(0, 80) : ''));
         break;
@@ -1004,6 +1071,7 @@ export function mountPipeline(host, opts = {}) {
   /** 一轮跑完：更新摘要并收起成一条（画布仍在，点开即看全过程） */
   function endRun() {
     if (destroyed) return;
+    stopTick();
     finished = true;
     [...byId.values()].forEach(n => {
       if (n.state === 'active') { n.state = 'done'; n.statusText = '已结束'; }
@@ -1021,6 +1089,7 @@ export function mountPipeline(host, opts = {}) {
 
   function destroy() {
     destroyed = true;
+    stopTick();
     if (askModal) { try { askModal.close(); } catch { } askModal = null; }
     window.removeEventListener('pointermove', onPanMove);
     window.removeEventListener('pointerup', onPanUp);

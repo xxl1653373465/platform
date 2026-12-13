@@ -1,6 +1,6 @@
 import {get,post,del,esc,chip,statusChip,pct,icon,state,fmtTime,toast,capturePrompt,modal,confirmBox,API,onEvent,go,onCleanup,pageState,paginate,pagerHTML,bindPager,resetPager,pageJump,rerender} from '../core.js';
-/* v3.22 #64：回复 Markdown 渲染（通用 UI 层，其他页要展示 LLM 文本也能复用） */
-import {mdToHtml} from '../ui.js';
+/* v3.22 #64：回复 Markdown 渲染 + 抽屉证据溯源 */
+import {mdToHtml, drawer} from '../ui.js';
 /* v3.27 P1：执行管道渲染器（独立模块，本页只负责喂事件，不碰渲染细节）。
    它不 import 任何页面模块，P3 的拖拽画布可以原样复用。 */
 import {mountPipeline} from '../flow-pipeline.js';
@@ -61,6 +61,54 @@ function agentOptions(reg,cur){
   return g1+g2;
 }
 function tabs(a){return `<div class="pf-tabs">${[['chat','智能体对话'],['topology','Agent 编排']].map(x=>`<div class="pf-tab ${a===x[0]?'active':''}" data-tab="${x[0]}">${x[1]}</div>`).join('')}</div>`}
+/* 将 Markdown 渲染后的正文中的 [n] / (Mn) 升级为可点击高亮证据徽章（仅替换标签外文本） */
+function linkifyCitations(html, srcs, mems){
+  if(!html || (!srcs.length && !mems.length)) return html;
+  return html.replace(/(<[^>]+>)|\[(\d+)\]|\(M(\d+)\)/g, (all, tag, kbN, memN)=>{
+    if(tag) return tag;
+    if(kbN){
+      const idx=+kbN-1;
+      if(idx>=0 && idx<srcs.length){
+        const s=srcs[idx];
+        return `<button type="button" class="cite-pill kb" data-cite-kb="${idx}" title="${esc((s.library_name||s.library_id||'')+' · 相似 '+s.score)}">${kbN}</button>`;
+      }
+      return all;
+    }
+    if(memN){
+      const idx=+memN-1;
+      if(idx>=0 && idx<mems.length){
+        const s=mems[idx];
+        return `<button type="button" class="cite-pill mem" data-cite-mem="${idx}" title="${esc((s.title||'')+'（'+(s.scope||'')+'）')}">M${memN}</button>`;
+      }
+      return all;
+    }
+    return all;
+  });
+}
+
+/* 回答底部上下文行动芯片：把「问答」直接接回「执行与沉淀」 */
+function actionChipsHTML(m){
+  if(m.role==='user') return '';
+  const text=String(m.content||'');
+  const meta=m.meta||{};
+  if(!text.trim()) return '';
+  const acts=[];
+  if(/(网格|马赫|Ma\s?\d|加密|y\+|CGNS|表面网格|各向异性)/i.test(text)){
+    acts.push({k:'mesh', label:'去 02 新建网格任务'});
+  }
+  if(/(水密|自由边|孔洞|脏几何|缝合|穿插|缺陷)/i.test(text)){
+    acts.push({k:'defect', label:'去 02A 脏几何检查'});
+  }
+  if((meta.sources||[]).length || (meta.memory_sources||[]).length){
+    acts.push({k:'evidence', label:`查看全部依据（${(meta.sources||[]).length+(meta.memory_sources||[]).length}）`});
+  }
+  if(meta.route!=='agent' && text.length>40){
+    acts.push({k:'followup', label:'转为可执行步骤', prompt:'请把上面的结论整理成可直接执行的步骤与关键参数清单。'});
+  }
+  if(!acts.length) return '';
+  return `<div class="chat-act-bar">${acts.slice(0,3).map(a=>`<button type="button" class="chat-act-chip" data-chat-act="${a.k}"${a.prompt?` data-prompt="${esc(a.prompt)}"`:''}>${esc(a.label)}</button>`).join('')}</div>`;
+}
+
 function msgHTML(m){
   const meta=m.meta||{};
   // 来源标注：只列回答里真实引用过的 [n]/(Mn)，低相关检索命中不标为「依据」，避免误导。
@@ -68,21 +116,18 @@ function msgHTML(m){
   const srcs=meta.sources||[], mems=meta.memory_sources||[];
   const citedKb=[...new Set([...String(m.content||'').matchAll(/\[(\d+)\]/g)].map(x=>+x[1]))].filter(n=>n>=1&&n<=srcs.length);
   const citedMem=[...new Set([...String(m.content||'').matchAll(/\(M(\d+)\)/g)].map(x=>+x[1]))].filter(n=>n>=1&&n<=mems.length);
-  const kbSrc=(m.role!=='user'&&citedKb.length)?`<div class="pf-src">知识库依据：${citedKb.map(n=>{const s=srcs[n-1];return `[${n}] ${esc(s.library_name||s.library_id)}${s.domain?'（'+esc(s.domain)+'）':''} · 相似 ${s.score}`;}).join(' · ')}</div>`:'';
-  const memSrc=(m.role!=='user'&&citedMem.length)?`<div class="pf-src">记忆依据：${citedMem.map(n=>{const s=mems[n-1];return `(M${n}) ${s.kind==='param'?'参数':'经验'} · ${esc(s.title)}（${esc(s.scope||'')}）`;}).join(' · ')}</div>`:'';
+  const kbSrc=(m.role!=='user'&&citedKb.length)?`<div class="pf-src">知识库依据：${citedKb.map(n=>{const s=srcs[n-1];return `<button type="button" class="src-link" data-cite-kb="${n-1}">[${n}] ${esc(s.library_name||s.library_id)}${s.domain?'（'+esc(s.domain)+'）':''} · 相似 ${s.score}</button>`;}).join(' ')}</div>`:'';
+  const memSrc=(m.role!=='user'&&citedMem.length)?`<div class="pf-src">记忆依据：${citedMem.map(n=>{const s=mems[n-1];return `<button type="button" class="src-link mem" data-cite-mem="${n-1}">(M${n}) ${s.kind==='param'?'参数':'经验'} · ${esc(s.title)}（${esc(s.scope||'')}）</button>`;}).join(' ')}</div>`:'';
   const modelTag=(m.role!=='user'&&(meta.model_label||meta.model))?`<span class="pf-pill" style="margin-left:6px;font-size:9.5px">${esc(meta.model_label||meta.model)}</span>`:'';
   /* v3.27 P1 三重保险③：气泡路线角标（落库在 meta.route，刷新后仍在），
      让用户事后也能分清这条回答是「检索作答」还是「真的跑了工具」。 */
   const routeTag=(m.role!=='user'&&meta.route)?`<span class="pf-pill ${meta.route==='agent'?'info':''}" style="margin-left:6px;font-size:9.5px" title="${meta.route==='agent'?'本轮真实执行了工具调用循环':'本轮走知识库检索作答'}">${esc(ROUTE_LABEL[meta.route]||meta.route)}</span>`:'';
   const sandboxTag=(m.role!=='user'&&meta.sandbox)?`<span class="pf-pill warn" style="margin-left:4px;font-size:9.5px" title="沙箱模式：未真实调用 GridStar">沙箱</span>`:'';
-  /* v3.22 #64 回复排版正规化（用户口径：「回复的格式啊、字体应该更正规一点」）：
-     助手回复按 Markdown 渲染成结构化 HTML（标题/列表/粗体/代码/表格/引用），
-     与原型 03 页的 <p>/<b>/<code> 观感一致；用户自己发的消息仍走纯文本转义，
-     避免把用户随手打的 * # 误当格式。mdToHtml 内部先整体转义再受控放行，无 XSS。 */
+  /* v3.22 #64 回复排版正规化：助手回复按 Markdown 渲染并把 [n]/(Mn) 升级为可点溯源徽章 */
   const bodyHtml=m.role==='user'
     ? `<div class="body plain">${esc(m.content)}</div>`
-    : `<div class="body md">${mdToHtml(m.content)}</div>`;
-  return `<div class="pf-msg ${m.role==='user'?'user':'assistant'}"${m.message_id?` data-mid="${esc(m.message_id)}"`:''}><div class="who">${m.role==='user'?'你':esc(m.agent||'OrchestratorAgent')}${modelTag}${routeTag}${sandboxTag}</div>${bodyHtml}${kbSrc}${memSrc}${meta.chips?.length?`<div class="pf-src">${meta.chips.map(c=>chip(c.label,c.status==='queued'?'info':'')).join('')}</div>`:''}</div>`;
+    : `<div class="body md">${linkifyCitations(mdToHtml(m.content), srcs, mems)}</div>`;
+  return `<div class="pf-msg ${m.role==='user'?'user':'assistant'}"${m.message_id?` data-mid="${esc(m.message_id)}"`:''}><div class="who">${m.role==='user'?'你':esc(m.agent||'OrchestratorAgent')}${modelTag}${routeTag}${sandboxTag}</div>${bodyHtml}${kbSrc}${memSrc}${meta.chips?.length?`<div class="pf-src">${meta.chips.map(c=>chip(c.label,c.status==='queued'?'info':'')).join('')}</div>`:''}${actionChipsHTML(m)}</div>`;
 }
 
 /* v3.21 思考态：三点跳动 + 旋转圈 + 阶段文字。
@@ -142,7 +187,7 @@ function _notify(run){
 /* 为一个 run 建一个 DOM 视图（发起页与切回重挂共用）。v.sync 从 run 缓冲增量同步：
    agent 管道按 events 补喂，正文按 acc 重渲染；status=done 时收尾并解绑。 */
 function createView(run, box, scroll, onDone){
-  const v={run, box, scroll, fed:0, finalized:false, think:null, body:null, pipe:null, holder:null, onDone};
+  const v={run, box, scroll, fed:0, finalized:false, think:null, body:null, reasonWrap:null, reasonBody:null, reasonTitle:null, reasonAutoCollapsed:false, pipe:null, holder:null, onDone};
   if(run.route==='agent'){
     /* 用户 2026-12-11 口径：**每轮对话一张画布**，内联在本轮消息流里，随内容一起滚动，
        不吸顶、不遮挡后面的对话。被调度的子智能体在这张画布下方各开一条独立子画布；
@@ -164,8 +209,29 @@ function createView(run, box, scroll, onDone){
     if(v.body) return;
     v.think.className='pf-msg assistant streaming';
     const tags=run.route==='agent'?`<span class="pf-pill info" style="margin-left:6px;font-size:9.5px">智能体</span>${run.sandbox?'<span class="pf-pill warn" style="margin-left:4px;font-size:9.5px">沙箱</span>':''}`:'';
-    v.think.innerHTML=`<div class="who">${esc(run.agentName)}${tags}</div><div class="body md"></div>`;
+    v.think.innerHTML=`<div class="who">${esc(run.agentName)}${tags}</div>
+      <details class="pf-reason" hidden open>
+        <summary><span class="rs-dot"></span><span class="rs-title">深度思考中…</span></summary>
+        <div class="rs-body"></div>
+      </details>
+      <div class="body md"></div>`;
+    v.reasonWrap=v.think.querySelector('.pf-reason');
+    v.reasonBody=v.think.querySelector('.rs-body');
+    v.reasonTitle=v.think.querySelector('.rs-title');
     v.body=v.think.querySelector('.body');
+  };
+  v.syncReason=(r)=>{
+    if(!r.reasoning) return;
+    v.ensureBubble();
+    if(v.reasonWrap){
+      v.reasonWrap.hidden=false;
+      const secs=((r.reasoningMs || (r.reasoningStart ? (Date.now()-r.reasoningStart) : 0))/1000).toFixed(1);
+      const active=r.status==='running' && !r.acc;
+      v.reasonWrap.classList.toggle('live', active);
+      if(v.reasonTitle) v.reasonTitle.textContent=active?`深度思考中 · ${secs}s`:`已完成深度思考（用时 ${secs}s，点击展开）`;
+      if(v.reasonBody){ v.reasonBody.textContent=r.reasoning; if(active) v.reasonBody.scrollTop=v.reasonBody.scrollHeight; }
+      if(r.acc && !v.reasonAutoCollapsed){ v.reasonWrap.open=false; v.reasonAutoCollapsed=true; }
+    }
   };
   v.sync=(r)=>{
     if(v.finalized) return;
@@ -178,16 +244,29 @@ function createView(run, box, scroll, onDone){
         if(batch) v.pipe.endBatch();
       }
     }
+    if(r.reasoning) v.syncReason(r);
     if(r.acc){ v.ensureBubble(); v.body.innerHTML=mdToHtml(r.acc); }
-    else if(r.stage){ const s=v.think.querySelector('.stage'); if(s) s.textContent=r.stage; }
+    else if(r.stage && !r.reasoning){ const s=v.think.querySelector('.stage'); if(s) s.textContent=r.stage; }
     v.scroll();
     if(r.status==='done') v.finalize(r);
   };
   v.finalize=(r)=>{
     if(v.finalized) return; v.finalized=true;
     v.think.classList.remove('streaming');
-    if(r.final&&r.final.message){ v.think.outerHTML=msgHTML(r.final.message); }
-    else if(!r.acc){ v.think.innerHTML=`<div class="who">${esc(r.agentName)}</div><div class="body">${esc(r.errText||'本轮未产生结论（可能只执行了工具或等待你的决定），过程见本轮执行管道。')}</div>`; }
+    const savedReason=r.reasoning ? {text:r.reasoning, secs:((r.reasoningMs||(r.reasoningStart?(Date.now()-r.reasoningStart):0))/1000).toFixed(1)} : null;
+    if(r.final&&r.final.message){
+      const tmp=document.createElement('div');
+      tmp.innerHTML=msgHTML(r.final.message);
+      const node=tmp.firstElementChild;
+      if(savedReason && node){
+        const det=document.createElement('details');
+        det.className='pf-reason';
+        det.innerHTML=`<summary><span class="rs-dot"></span><span class="rs-title">深度思考过程（用时 ${esc(savedReason.secs)}s，点击展开）</span></summary><div class="rs-body">${esc(savedReason.text)}</div>`;
+        node.querySelector('.who')?.after(det);
+      }
+      if(node) v.think.replaceWith(node);
+    }
+    else if(!r.acc){ v.think.innerHTML=`<div class="who">${esc(r.agentName)}</div><div class="body">${esc(r.aborted?'已手动停止本轮生成。':(r.errText||'本轮未产生结论（可能只执行了工具或等待你的决定），过程见本轮执行管道。'))}</div>`; }
     // 本轮跑完：本轮画布收起成一条统计（画布仍在，点开即看全过程与子智能体子画布）
     if(v.pipe){ try{v.pipe.endRun();}catch{} }
     v.scroll();
@@ -252,6 +331,7 @@ export default async function(q){
           <div class="pipe-route" id="route-hint" hidden></div>
           <div class="chat-inputrow">
             <textarea class="pf-textarea" id="chat-input" rows="2" placeholder="Enter 发送，Shift+Enter 换行"></textarea>
+            <button type="button" class="btn danger" id="chat-stop" hidden title="中止当前流式回答与工具循环">■ 停止</button>
             <button class="btn primary" id="chat-send">发送</button>
           </div>
           <div class="chat-config">
@@ -459,7 +539,14 @@ export default async function(q){
         renderSessList();
       }catch{}
     };
-    const offSess=onEvent('cfd-event',d=>{ if(d&&['chat.message','agent.run.started','agent.run.finished','capture.judged'].includes(d.event_type)) refreshSessStatus(); });
+    const offSess=onEvent('cfd-event',d=>{
+      if(!d) return;
+      if(['chat.message','agent.run.started','agent.run.finished','agent.run.cancelled','capture.judged'].includes(d.event_type)) refreshSessStatus();
+      // 若当前正在看的会话由副驾驶/他端新启动了任务，自动挂接实时流
+      if(d.event_type==='agent.run.started' && sid && d.payload?.session_id===sid && !_runs.get(sid)){
+        attachBackendRun(sid, sessions.items.find(x=>x.session_id===sid));
+      }
+    });
     onCleanup(offSess);
     // v3.26：加载会话记忆到右侧面板
     if(sid){ get('/chat/sessions/'+encodeURIComponent(sid)+'/memories').then(d=>{
@@ -473,8 +560,17 @@ export default async function(q){
        兜底：网关/浏览器不支持流式读取时，自动退回老非流式端点，功能不丢。 */
     let sending=false;
     const sendBtn=root.querySelector('#chat-send');
-    const setSendBusy=()=>{ sending=true; if(sendBtn){sendBtn.disabled=true;sendBtn.textContent='生成中';} };
-    const setSendIdle=()=>{ sending=false; if(sendBtn){sendBtn.disabled=false;sendBtn.textContent='发送';} };
+    const stopBtn=root.querySelector('#chat-stop');
+    const setSendBusy=()=>{ sending=true; if(sendBtn){sendBtn.disabled=true;sendBtn.textContent='生成中';} if(stopBtn) stopBtn.hidden=false; };
+    const setSendIdle=()=>{ sending=false; if(sendBtn){sendBtn.disabled=false;sendBtn.textContent='发送';} if(stopBtn) stopBtn.hidden=true; };
+    if(stopBtn) stopBtn.onclick=async()=>{
+      const targetSid=sid;
+      if(!targetSid) return;
+      const live=_runs.get(targetSid);
+      if(live) live.abort();
+      try{ await post('/agent/cancel/'+encodeURIComponent(targetSid),{}); }catch{}
+      toast('已停止本轮生成','');
+    };
     // 收尾副作用（任务提示 / 沉淀卡 / 检索证据摘要 / 落库消息入列），发起与重挂共用
     const finishRun=(r)=>{
       const d=r.final||{};
@@ -490,8 +586,8 @@ export default async function(q){
     const startRun=(session,route,agentName,sandbox)=>{
       const ctrl=new AbortController();
       const run={
-        sid:session,route,agentName,sandbox,acc:'',events:[],stage:'',
-        status:'running',final:null,errText:'',listeners:new Set(),
+        sid:session,route,agentName,sandbox,acc:'',reasoning:'',reasoningStart:0,reasoningMs:0,
+        events:[],stage:'',status:'running',final:null,errText:'',listeners:new Set(),
         ctrl,aborted:false,
         abort(){ if(!run.aborted){ run.aborted=true; try{ ctrl.abort(); }catch{} } },
       };
@@ -501,6 +597,80 @@ export default async function(q){
     /* ── v3.27 P1 智能体路线（新增分支，原 NDJSON 分支一行未改）─────────────
        走 POST /agent/run 的 SSE：边收事件边喂给**本轮那一张**管道，正文另起气泡。
        视觉上就是「用户提问 → 本轮执行管道（含子智能体子画布）→ 结论气泡」。 */
+    /* 共用 SSE 消费器：既服务本页发起的 POST /agent/run，也服务刷新/副驾驶交接后的 GET /agent/stream/{sid} 断点续接 */
+    const consumeAgentSSE=async(run, r)=>{
+      let alreadyDone=false;
+      const reader=r.body.getReader(), dec=new TextDecoder(); let buf='';
+      for(;;){
+        const {done,value}=await reader.read(); if(done) break;
+        buf+=dec.decode(value,{stream:true});
+        const frames=buf.split('\n\n'); buf=frames.pop();
+        for(const fr of frames){
+          const line=fr.split('\n').find(l=>l.startsWith('data:'));
+          if(!line) continue;
+          let ev; try{ ev=JSON.parse(line.slice(5).trim()); }catch{ continue; }
+          if(ev.type==='session'){
+            if(ev.agent_name) run.agentName=ev.agent_name;
+            if(ev.sandbox!=null) run.sandbox=!!ev.sandbox;
+          }
+          if(ev.type==='text_chunk'){
+            if(run.reasoningStart && !run.reasoningMs) run.reasoningMs=Date.now()-run.reasoningStart;
+            run.acc+=ev.delta||''; _notify(run); continue;
+          }
+          if(ev.type==='reasoning_chunk'){
+            if(!run.reasoningStart) run.reasoningStart=Date.now();
+            run.reasoning+=ev.delta||ev.text||'';
+            _notify(run); continue;
+          }
+          if(ev.type==='done'){
+            if(ev.stop_reason==='already_done'){ alreadyDone=true; continue; }
+            run.final=ev;
+          }
+          else if(ev.type==='error'){ run.errText=ev.message||'执行出错'; }
+          const isSubChunk=ev.type==='agent_progress'&&ev.event&&ev.event.type==='text_chunk';
+          if(!isSubChunk || run.events.length<MAX_PIPE_EVENTS){
+            if(run.events.length<MAX_PIPE_EVENTS*2 || ev.type==='done' || ev.type==='error'){
+              run.events.push(ev);
+            }
+          }
+          _notify(run);
+        }
+      }
+      return alreadyDone;
+    };
+
+    /* 断点续接：左侧会话显示「进行中」但本地 _runs 无登记（如刷新页面、副驾驶发起或跨标签页），
+       立即展示实时视图并重放缓冲事件 + 续接实时流，结束后无缝同步落库消息。 */
+    const attachBackendRun=async(targetSid, sessInfo)=>{
+      if(!targetSid || _runs.get(targetSid)?.status==='running') return;
+      const agName=(sessInfo&&sessInfo.agent)||selAgent||'智能体';
+      const run=startRun(targetSid,'agent',agName,false);
+      run.stage='正在同步后台进行中的对话进度…';
+      let needReload=false;
+      const v=createView(run,box,scroll,(r)=>{
+        setSendIdle(); finishRun(r); refreshSessStatus();
+        if(needReload && state.chatSid===targetSid){
+          rerender();
+        }
+      });
+      _attached.push(v); setSendBusy();
+      try{
+        const r=await fetch(API+'/agent/stream/'+encodeURIComponent(targetSid),{
+          method:'GET',headers:{'Accept':'text/event-stream'},credentials:'same-origin',
+          signal:run.ctrl.signal,
+        });
+        if(r.ok && r.body){
+          const alreadyDone=await consumeAgentSSE(run, r);
+          if(alreadyDone || (!run.final?.message && !run.aborted)) needReload=true;
+        }else{
+          needReload=true;
+        }
+      }catch(e){
+        if(!run.aborted && e?.name!=='AbortError') run.errText=e.message;
+      }
+      endRun(run);
+    };
+
     const sendAgent=async(content,{session,agent_id,agentName,model_id,sandbox})=>{
       const run=startRun(session,'agent',agentName,sandbox);
       run.question=content;
@@ -513,30 +683,7 @@ export default async function(q){
           signal:run.ctrl.signal,
           body:JSON.stringify({session_id:session,message:content,agent_id,model_id,sandbox})});
         if(!r.ok||!r.body) throw new Error('智能体通道不可用（HTTP '+r.status+'）');
-        const reader=r.body.getReader(), dec=new TextDecoder(); let buf='';
-        for(;;){
-          const {done,value}=await reader.read(); if(done) break;
-          buf+=dec.decode(value,{stream:true});
-          // SSE 以空行分帧，一帧内可能有多行 data:
-          const frames=buf.split('\n\n'); buf=frames.pop();
-          for(const fr of frames){
-            const line=fr.split('\n').find(l=>l.startsWith('data:'));
-            if(!line) continue;
-            let ev; try{ ev=JSON.parse(line.slice(5).trim()); }catch{ continue; }
-            if(ev.type==='text_chunk'){ run.acc+=ev.delta||''; _notify(run); continue; }
-            if(ev.type==='reasoning_chunk'){ continue; }
-            if(ev.type==='done'){ run.final=ev; }
-            else if(ev.type==='error'){ run.errText=ev.message||'执行出错'; }
-            // 仅缓冲管道结构事件，避免数千条 token chunk 在 run.events 中无界累积
-            const isSubChunk=ev.type==='agent_progress'&&ev.event&&ev.event.type==='text_chunk';
-            if(!isSubChunk || run.events.length<MAX_PIPE_EVENTS){
-              if(run.events.length<MAX_PIPE_EVENTS*2 || ev.type==='done' || ev.type==='error'){
-                run.events.push(ev);
-              }
-            }
-            _notify(run);
-          }
-        }
+        await consumeAgentSSE(run, r);
       }catch(e){ if(!run.aborted && e?.name!=='AbortError') run.errText=e.message; }
       endRun(run);
       return v.pipe;
@@ -645,13 +792,17 @@ export default async function(q){
         setSendIdle();
       }
     };
-    // v3.49 问题1：切回本会话时若有进行中的流，按缓冲重挂气泡/管道，继续 live 输出，
-    // 而不是「回来就没有了」。run 由发起页登记在模块级 _runs，切走不清除。
-    if(sid){ const liveRun=_runs.get(sid);
+    // v3.49 问题1 + v3.53 断点续接：
+    // ① 同页签内切回：优先重挂本地 _runs 缓冲；
+    // ② 刷新页面 / 从副驾驶跳入 / 跨标签页：后端状态为 running 但本地 _runs 为空 → 自动订阅 /agent/stream/{sid} 续接实时进度！
+    if(sid){
+      const liveRun=_runs.get(sid);
+      const curSess=sessions.items.find(x=>x.session_id===sid);
       if(liveRun&&liveRun.status==='running'){
-        // 切回时本轮画布是新建的：createView 内联补一张，再从 0 重放缓冲事件追平
         const v=createView(liveRun,box,scroll,(r)=>{ setSendIdle(); finishRun(r); refreshSessStatus(); });
         _attached.push(v); setSendBusy();
+      }else if(curSess&&curSess.status==='running'){
+        attachBackendRun(sid, curSess);
       }
     }
     root.querySelector('#chat-send').onclick=send;
@@ -659,6 +810,68 @@ export default async function(q){
     root.querySelector('#chat-input').onkeydown=e=>{
       if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send();}
     };
+    /* 文内 [n]/(Mn) 证据溯源抽屉 + 回答底部上下文行动芯片（事件委托，覆盖历史消息与新回答） */
+    const openCitationDrawer=(msg, kind, idx)=>{
+      const meta=msg?.meta||{};
+      if(kind==='kb'){
+        const s=(meta.sources||[])[idx];
+        if(!s){ toast('未找到该知识库依据','warn'); return; }
+        drawer({
+          title:`知识库依据 [${idx+1}]`,
+          sub:`${s.library_name||s.library_id||'知识库'}${s.domain?' · '+s.domain:''} · 相似度 ${s.score}`,
+          body:`<div class="cite-drawer-card">
+            <div class="pf-mini">来源库：<b>${esc(s.library_name||s.library_id||'—')}</b>${s.domain?` · 领域：<b>${esc(s.domain)}</b>`:''}</div>
+            <div class="cite-drawer-text">${esc(s.text||s.summary||'（无原文片段）')}</div>
+          </div>`,
+          footer:`<a class="btn tiny primary" href="#/knowledge">前往 05 知识库</a>`,
+        });
+      }else{
+        const s=(meta.memory_sources||[])[idx];
+        if(!s){ toast('未找到该记忆依据','warn'); return; }
+        drawer({
+          title:`记忆依据 (M${idx+1})`,
+          sub:`${s.kind==='param'?'参数记忆':'经验记忆'} · ${s.scope||'全平台'}`,
+          body:`<div class="cite-drawer-card">
+            <h4 style="margin:0 0 8px">${esc(s.title||'—')}</h4>
+            <div class="cite-drawer-text">${esc(s.text||s.summary||'（无详细内容）')}</div>
+          </div>`,
+          footer:`<a class="btn tiny primary" href="#/memory">前往 06 记忆中心</a>`,
+        });
+      }
+    };
+    box.addEventListener('click', (e)=>{
+      const kbBtn=e.target.closest('[data-cite-kb]');
+      const memBtn=e.target.closest('[data-cite-mem]');
+      const actBtn=e.target.closest('[data-chat-act]');
+      if(kbBtn || memBtn){
+        const msgEl=(kbBtn||memBtn).closest('.pf-msg');
+        const mid=msgEl?.dataset?.mid;
+        const msg=(mid && msgs.find(x=>x.message_id===mid)) || lastEvidence();
+        openCitationDrawer(msg, kbBtn?'kb':'mem', Number((kbBtn||memBtn).dataset[kbBtn?'citeKb':'citeMem']));
+        return;
+      }
+      if(actBtn){
+        const k=actBtn.dataset.chatAct;
+        if(k==='mesh'){ go('mesh',{tab:'status'}); }
+        else if(k==='defect'){ go('defect',{tab:'ident'}); }
+        else if(k==='evidence'){ root.querySelector('#ev-open')?.click(); }
+        else if(k==='followup'){
+          const inp=root.querySelector('#chat-input');
+          if(inp){ inp.value=actBtn.dataset.prompt||'请展开说明执行步骤与关键参数'; inp.focus(); send(); }
+        }
+      }
+    });
+    /* 工作台指挥栏 / 副驾驶交接过来的预填指令 */
+    const prefill=pageState('chat-prefill',{text:''});
+    if(prefill && prefill.text){
+      const text=prefill.text, route=prefill.route, autoSend=!!prefill.autoSend;
+      prefill.text=''; prefill.autoSend=false;
+      const inp=root.querySelector('#chat-input');
+      const rs=root.querySelector('#route-select');
+      if(rs && route) rs.value=route;
+      if(inp){ inp.value=text; showRouteHint(); }
+      if(autoSend) setTimeout(()=>{ if(!sending) send(); }, 80);
+    }
     /* v3.19 侧栏长文本弹窗：检索证据 / 沉淀规则 / 沉淀去向 */
     const lastEvidence=()=>[...msgs].reverse().find(m=>m.role!=='user'&&m.meta&&((m.meta.sources&&m.meta.sources.length)||(m.meta.memory_sources&&m.meta.memory_sources.length)));
     root.querySelector('#ev-open')?.addEventListener('click',()=>{

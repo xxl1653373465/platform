@@ -460,9 +460,15 @@ async def send_stream(sid: str, body: dict, request: Request):
     agent_label = (ag or {}).get("name") or agent
 
     cancel_ev = threading.Event()
-    run_id = chat_runs.try_start(sid, route="rag", message=content, cancel_cb=cancel_ev.set)
+    run_id = chat_runs.try_start(
+        sid, route="rag", message=content, cancel_cb=cancel_ev.set, agent_name=agent_label,
+    )
     if run_id is None:
         raise err("TASK_STATE_INVALID", "当前会话已有对话正在生成中，请等待完成或先取消")
+    chat_runs.record_event(sid, run_id, {
+        "type": "session", "session_id": sid, "sandbox": False,
+        "route": "rag", "agent_name": agent_label,
+    })
 
     def gen():
         if cancel_ev.is_set():
@@ -545,13 +551,26 @@ async def send_stream(sid: str, body: dict, request: Request):
     def produce():
         try:
             for frame in gen():
+                try:
+                    obj = json.loads(frame)
+                    st = obj.get("step")
+                    if st == "delta":
+                        chat_runs.record_event(sid, run_id, {"type": "text_chunk", "delta": obj.get("text", "")})
+                    elif st == "done":
+                        chat_runs.record_event(sid, run_id, {"type": "done", "stop_reason": "stop", "message": obj.get("message")})
+                    elif st == "error":
+                        chat_runs.record_event(sid, run_id, {"type": "error", "message": obj.get("error", "生成失败")})
+                except Exception:
+                    pass
                 if alive:
                     _safe_push(frame)
         except Exception as exc:
+            chat_runs.record_event(sid, run_id, {"type": "error", "message": str(exc)})
             if alive:
                 _safe_push(json.dumps({"step": "error", "error": str(exc)}, ensure_ascii=False) + "\n", critical=True)
         finally:
             chat_runs.finish(sid, run_id)
+            events.publish("agent.run.finished", {"session_id": sid, "turns": 1, "stop_reason": "stop"}, producer="ChatRAG")
             _safe_push(_SENTINEL, critical=True)
 
     threading.Thread(target=produce, daemon=True).start()

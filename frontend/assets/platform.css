@@ -919,3 +919,307 @@ body{background:var(--bg,#f4f6f9)}
 .pipe-sub-body .pipe-stage{min-height:104px;padding:8px 6px}
 .pipe-sub-body .pipe-node{width:124px}
 @media (prefers-reduced-motion:reduce){.pipe-wrap .agent-stage svg.links path.flow{animation:none}}
+
+/* ============================================================
+   v3.53 智能感与高级视觉质感升级
+   - 等宽对齐数字 (tabular-nums) + 骨架屏加载
+   - 顶栏 AI 副驾驶按钮与主题切换 + 右侧全局副驾驶抽屉
+   - 工作台自然语言智能指挥舱 (.wb-cmd-hero)
+   - 对话深度思考卡 (.pf-reason)、文内可点溯源徽章 (.cite-pill)、行动芯片 (.chat-act-chip)
+   - 执行管道运行微光与实时秒表 + 深色工程蓝图主题 (data-theme="dark")
+   ============================================================ */
+.stat-tile .st-v,.an-ms,.pipe-meta,.pf-tbl td,.table-v3 td,.hv-stat,.cp-step em{
+  font-variant-numeric:tabular-nums;
+}
+
+/* 骨架屏加载 */
+.pf-skel{display:flex;flex-direction:column;gap:14px;padding:6px 0}
+.pf-skel .sk-row{display:flex;justify-content:space-between;gap:12px}
+.pf-skel .sk-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.pf-skel .sk-bar,.pf-skel .sk-card,.pf-skel .sk-panel{
+  border-radius:12px;
+  background:linear-gradient(90deg,#e9eff6 25%,#f4f8fc 50%,#e9eff6 75%);
+  background-size:200% 100%;animation:sk-shimmer 1.3s ease-in-out infinite;
+}
+.pf-skel .sk-bar{height:24px}
+.pf-skel .sk-bar.w30{width:30%}
+.pf-skel .sk-bar.w15{width:15%}
+.pf-skel .sk-card{height:104px}
+.pf-skel .sk-panel{height:260px}
+@keyframes sk-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+
+/* 顶栏 AI 副驾驶按钮 & 主题切换 */
+.top-pill.copilot-btn{
+  cursor:pointer;border-color:rgba(31,95,191,.32);
+  background:linear-gradient(135deg,#eef5ff 0%,#e5f6f7 100%);
+  color:#154a96;font-weight:800;box-shadow:0 1px 4px rgba(31,95,191,.10);
+  transition:transform .14s,box-shadow .14s,border-color .14s;
+}
+.top-pill.copilot-btn:hover{
+  transform:translateY(-1px);border-color:#2b7be4;
+  box-shadow:0 4px 12px rgba(31,95,191,.18);
+}
+.top-pill.copilot-btn kbd{
+  font-family:var(--mono);font-size:9px;font-weight:700;padding:1px 5px;
+  border-radius:4px;background:rgba(255,255,255,.85);border:1px solid #c9dcf5;color:#476487;
+}
+.top-pill.theme-btn{
+  cursor:pointer;width:30px;padding:0;justify-content:center;font-size:13px;
+}
+
+/* 01 工作台 · 智能指挥舱自然语言指令栏 */
+.wb-cmd-hero{
+  position:relative;overflow:hidden;margin-bottom:14px;padding:18px 20px;border-radius:14px;
+  background:
+    radial-gradient(circle at 86% 18%,rgba(22,163,169,.26),transparent 38%),
+    radial-gradient(circle at 18% 90%,rgba(43,123,228,.24),transparent 42%),
+    linear-gradient(128deg,#0a1b2d 0%,#102a43 56%,#0d4552 100%);
+  color:#eaf3fb;border:1px solid rgba(125,180,220,.22);
+  box-shadow:0 12px 30px rgba(10,27,45,.16);
+}
+.wb-cmd-hero::after{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background-image:radial-gradient(rgba(148,197,235,.14) 1px,transparent 1px);
+  background-size:18px 18px;opacity:.45;
+}
+.wb-cmd-top,.wb-cmd-bar,.wb-cmd-chips{position:relative;z-index:2}
+.wb-cmd-top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px}
+.wb-cmd-kicker{font-size:10px;font-weight:800;letter-spacing:1.4px;color:#7de2e6;text-transform:uppercase}
+.wb-cmd-status{font-size:11px;color:#bdd5e8;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);border-radius:999px;padding:2px 10px}
+.wb-cmd-bar{display:flex;gap:8px;align-items:center}
+.wb-cmd-input{
+  flex:1;min-width:0;height:40px;padding:0 14px;border-radius:10px;
+  border:1px solid rgba(148,197,235,.32);background:rgba(8,20,34,.55);
+  color:#f4f9ff;font-size:13px;outline:none;backdrop-filter:blur(6px);
+  transition:border-color .16s,box-shadow .16s,background .16s;
+}
+.wb-cmd-input::placeholder{color:#8fb0ca}
+.wb-cmd-input:focus{border-color:#58b6ff;background:rgba(8,20,34,.78);box-shadow:0 0 0 3px rgba(88,182,255,.18)}
+.wb-cmd-hero .btn.primary{height:40px;padding:0 16px;background:linear-gradient(135deg,#2b7be4,#0d949b);border:0;color:#fff;font-weight:700}
+.wb-cmd-hero .btn.primary:hover{filter:brightness(1.08)}
+.wb-cmd-cp{height:40px;background:rgba(255,255,255,.10);border-color:rgba(255,255,255,.22);color:#e7f3fc}
+.wb-cmd-cp:hover{background:rgba(255,255,255,.18)}
+.wb-cmd-chips{display:flex;gap:7px;flex-wrap:wrap;margin-top:10px}
+.wb-qk{
+  border:1px solid rgba(159,211,226,.22);background:rgba(255,255,255,.07);color:#d7eaf7;
+  border-radius:999px;padding:4px 11px;font-size:11px;cursor:pointer;transition:background .15s,border-color .15s;
+}
+.wb-qk:hover{background:rgba(255,255,255,.16);border-color:rgba(125,226,230,.55);color:#fff}
+
+/* 03 智能问答 · 深度思考折叠卡 / 红色停止按钮 / 文内可点溯源 / 行动芯片 */
+.pf-reason{
+  margin:6px 0 8px;border:1px solid #d9e4f5;border-radius:10px;
+  background:linear-gradient(180deg,#f7faff 0%,#f3f7fd 100%);overflow:hidden;
+}
+.pf-reason.live{border-color:#93c0f5;box-shadow:0 0 0 3px rgba(43,123,228,.08)}
+.pf-reason summary{
+  list-style:none;cursor:pointer;display:flex;align-items:center;gap:7px;
+  padding:6px 10px;font-size:11px;font-weight:700;color:#35537a;user-select:none;
+}
+.pf-reason summary::-webkit-details-marker{display:none}
+.pf-reason .rs-dot{width:7px;height:7px;border-radius:50%;background:#6b4bb0;flex:0 0 auto}
+.pf-reason.live .rs-dot{background:#2b7be4;box-shadow:0 0 0 3px rgba(43,123,228,.18);animation:dotpulse 1.5s infinite}
+.pf-reason .rs-body{
+  padding:0 11px 9px;font-size:11.5px;line-height:1.65;color:#4f647d;
+  white-space:pre-wrap;max-height:200px;overflow:auto;border-top:1px dashed #dde7f4;padding-top:7px;
+}
+.btn.danger{background:#c92a2a;border-color:#b42318;color:#fff}
+.btn.danger:hover{background:#a81f1f}
+.cite-pill{
+  display:inline-flex;align-items:center;justify-content:center;
+  min-width:18px;height:18px;padding:0 5px;margin:0 2px;vertical-align:1px;
+  border-radius:999px;font-family:var(--mono);font-size:10px;font-weight:800;cursor:pointer;
+  border:1px solid #bcd7fa;background:#eaf3ff;color:#1752a6;transition:all .14s;
+}
+.cite-pill:hover{background:#1f5fbf;color:#fff;border-color:#1f5fbf;transform:translateY(-1px)}
+.cite-pill.mem{border-color:#d4c3f5;background:#f3edff;color:#5a3ca6}
+.cite-pill.mem:hover{background:#6b4bb0;color:#fff;border-color:#6b4bb0}
+.src-link{
+  border:1px solid #d5e2f2;background:#f5f9ff;color:#27538a;border-radius:6px;
+  padding:2px 7px;font-size:10.5px;cursor:pointer;transition:all .14s;margin:2px 2px 0 0;
+}
+.src-link:hover{border-color:#2b7be4;background:#eaf2ff}
+.src-link.mem{border-color:#dfd3f5;background:#f7f3ff;color:#5b3fa0}
+.src-link.mem:hover{border-color:#7b5cc4;background:#eee6ff}
+.cite-drawer-card{display:flex;flex-direction:column;gap:10px}
+.cite-drawer-text{
+  white-space:pre-wrap;font-size:12.5px;line-height:1.7;padding:12px;border-radius:10px;
+  background:#f7fafd;border:1px solid #e2eaf3;color:#1f3347;
+}
+.chat-act-bar{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;padding-top:7px;border-top:1px dashed #e6edf5}
+.chat-act-chip{
+  border:1px solid #d6e4f4;background:#f6faff;color:#1e5299;border-radius:999px;
+  padding:3px 10px;font-size:10.8px;font-weight:600;cursor:pointer;transition:all .14s;
+}
+.chat-act-chip:hover{background:#1f5fbf;color:#fff;border-color:#1f5fbf}
+
+/* 执行管道升级 · 活跃微光、实时秒表与参数副行 */
+.pipe-wrap .pipe-node.active{
+  border-color:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.14),0 6px 16px rgba(31,95,191,.12);
+}
+.pipe-wrap .pipe-node .an-ms.live-ms{color:#1f5fbf;font-weight:700}
+.pipe-wrap .pipe-node .an-arg{
+  margin-top:4px;font-family:var(--mono,ui-monospace);font-size:8.2px;color:#6c7e93;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  border-top:1px dashed #e5ecf4;padding-top:3px;
+}
+
+/* 全局 AI 副驾驶侧滑抽屉 (.cp-*) */
+.cp-wrap{position:fixed;inset:0;z-index:120;pointer-events:none}
+.cp-wrap.open{pointer-events:auto}
+.cp-backdrop{
+  position:absolute;inset:0;background:rgba(9,20,34,.36);backdrop-filter:blur(2px);
+  opacity:0;transition:opacity .2s ease;
+}
+.cp-wrap.open .cp-backdrop{opacity:1}
+.cp-panel{
+  position:absolute;top:0;right:0;bottom:0;width:min(460px,94vw);
+  background:var(--panel,#fff);border-left:1px solid var(--line,#dbe3ec);
+  box-shadow:-12px 0 38px rgba(10,24,42,.20);
+  display:flex;flex-direction:column;transform:translateX(100%);transition:transform .22s cubic-bezier(.22,1,.36,1);
+}
+.cp-wrap.open .cp-panel{transform:translateX(0)}
+.cp-head{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;
+  background:linear-gradient(125deg,#0c1e33 0%,#12324d 65%,#0e4c56 100%);color:#eef6ff;
+}
+.cp-brand{display:flex;align-items:center;gap:10px;min-width:0}
+.cp-spark{
+  width:30px;height:30px;border-radius:9px;display:grid;place-items:center;font-size:15px;
+  background:linear-gradient(135deg,#38bdf8,#14b8a6);color:#062030;font-weight:900;flex:0 0 auto;
+}
+.cp-title{font-size:13.5px;font-weight:800;line-height:1.2}
+.cp-ctx{font-size:10.5px;color:#a5c7df;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:210px}
+.cp-head-act{display:flex;gap:5px;align-items:center}
+.cp-head-act .btn{background:rgba(255,255,255,.10);border-color:rgba(255,255,255,.20);color:#eef6ff}
+.cp-head-act .btn:hover{background:rgba(255,255,255,.20)}
+.cp-body{flex:1;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:10px;background:var(--bg,#f4f7fb)}
+.cp-welcome{
+  margin:auto;text-align:center;max-width:320px;padding:24px 16px;
+  border:1px dashed var(--line,#cbd8e6);border-radius:14px;background:var(--panel,#fff);
+}
+.cp-w-ic{
+  width:42px;height:42px;margin:0 auto 10px;border-radius:12px;display:grid;place-items:center;
+  font-size:20px;background:linear-gradient(135deg,#e6f2ff,#e0f7f6);color:#1456a8;
+}
+.cp-welcome h4{margin:0 0 6px;font-size:14px;color:var(--ink)}
+.cp-welcome p{margin:0;font-size:11.8px;color:var(--muted);line-height:1.6}
+.cp-msg{display:flex;flex-direction:column;gap:5px}
+.cp-msg.user{align-items:flex-end}
+.cp-msg.user .cp-bubble{
+  background:linear-gradient(135deg,#1f5fbf,#1976b8);color:#fff;border-radius:12px 12px 3px 12px;
+  padding:8px 12px;max-width:86%;font-size:12.6px;line-height:1.55;white-space:pre-wrap;
+}
+.cp-msg.assistant .cp-bubble{
+  background:var(--panel,#fff);border:1px solid var(--line,#dbe3ec);border-radius:12px 12px 12px 3px;
+  padding:10px 12px;font-size:12.5px;line-height:1.65;color:var(--ink);
+}
+.cp-steps{display:flex;flex-wrap:wrap;gap:5px}
+.cp-step{
+  display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;
+  font-size:10.4px;background:#eef4fc;border:1px solid #d1e2f8;color:#274e82;
+}
+.cp-step.done{background:#eaf7f0;border-color:#c3e6d3;color:#1b6742}
+.cp-step.fail{background:#fdeceb;border-color:#f3c6c2;color:#9b2c20}
+.cp-step em{font-style:normal;font-family:var(--mono);font-size:9.5px;opacity:.75}
+.cp-suggest{padding:8px 14px;border-top:1px solid var(--line-2,#e9eff6);background:var(--panel,#fff);display:flex;flex-direction:column;gap:6px}
+.cp-sug-lb{font-size:10px;font-weight:800;color:var(--muted);letter-spacing:.4px}
+.cp-sug-btn{
+  text-align:left;padding:7px 10px;border-radius:8px;border:1px solid var(--line,#dbe3ec);
+  background:var(--bg,#f6f9fd);color:var(--ink);font-size:11.6px;cursor:pointer;transition:all .14s;
+}
+.cp-sug-btn:hover{border-color:#2b7be4;background:#eef5ff;color:#154a96}
+.cp-foot{padding:10px 14px 12px;border-top:1px solid var(--line,#dbe3ec);background:var(--panel,#fff)}
+.cp-input-row{display:flex;gap:7px;align-items:flex-end}
+.cp-input-row textarea{flex:1;min-height:44px;max-height:110px;resize:none}
+.cp-foot-meta{display:flex;align-items:center;gap:12px;margin-top:7px;font-size:10.8px;color:var(--muted)}
+.cp-chk{display:inline-flex;align-items:center;gap:4px;cursor:pointer}
+.cp-kbd{margin-left:auto;font-family:var(--mono);font-size:9.8px;opacity:.7}
+
+/* ============================================================
+   深色工程蓝图主题 (html[data-theme="dark"])
+   针对 CFD 工业场景高对比度、低疲劳、蓝图细网格质感定制
+   ============================================================ */
+html[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#0b1420; --panel:#111d2d; --ink:#e4eef8; --muted:#93aac2; --faint:#657e99;
+  --line:#22354c; --line-2:#1a2b40;
+  --brand:#4f9cff; --brand-2:#38bdf8; --brand-soft:rgba(79,156,255,.15);
+  --teal:#2dd4bf; --teal-2:#14b8a6; --teal-soft:rgba(45,212,191,.14);
+  --amber:#f5b747; --amber-soft:rgba(245,183,71,.14);
+  --danger:#f87171; --danger-soft:rgba(248,113,113,.15);
+  --ok:#34d399; --ok-soft:rgba(52,211,153,.14);
+  --violet:#a78bfa; --violet-soft:rgba(167,139,250,.15);
+  --shadow:0 2px 10px rgba(0,0,0,.32),0 10px 28px rgba(0,0,0,.28);
+}
+html[data-theme="dark"] body{
+  background-color:#0b1420;
+  background-image:radial-gradient(rgba(79,156,255,.07) 1px,transparent 1px);
+  background-size:22px 22px;
+  color:var(--ink);
+}
+html[data-theme="dark"] .topbar{background:rgba(13,24,38,.92);border-bottom-color:var(--line)}
+html[data-theme="dark"] .crumb.top-title b,html[data-theme="dark"] .crumb b{color:#f0f6fc}
+html[data-theme="dark"] .crumb.top-title .top-desc,html[data-theme="dark"] .crumb{color:#9ab2ca}
+html[data-theme="dark"] .top-pill{background:#152538;border-color:#263c56;color:#d2e2f2}
+html[data-theme="dark"] .top-pill.warn{background:rgba(245,183,71,.14);border-color:rgba(245,183,71,.42);color:#fcd34d}
+html[data-theme="dark"] .top-pill.approval b{background:rgba(248,113,113,.22);color:#fca5a5}
+html[data-theme="dark"] .top-pill.copilot-btn{background:linear-gradient(135deg,rgba(56,189,248,.18),rgba(20,184,166,.18));border-color:rgba(56,189,248,.42);color:#93e5ff}
+html[data-theme="dark"] .top-pill.copilot-btn kbd{background:#0d1a2a;border-color:#2c4663;color:#93c5fd}
+html[data-theme="dark"] .flowbar,html[data-theme="dark"] .df-loopbar,html[data-theme="dark"] .pf-tabs{
+  background:#132234;border-color:#243850;color:var(--ink);
+}
+html[data-theme="dark"] .pf-tab{color:#9db6cf}
+html[data-theme="dark"] .pf-tab.active{background:#1b314a;color:#7dd3fc;border-color:#2e4f73}
+html[data-theme="dark"] .svc-state,html[data-theme="dark"] .svc-state.stopped{background:#1a2c42;border-color:#2b4360;color:#b4cbe0}
+html[data-theme="dark"] .svc-state.connected{background:rgba(52,211,153,.16);border-color:rgba(52,211,153,.4);color:#6ee7b7}
+html[data-theme="dark"] .svc-state.starting{background:rgba(245,183,71,.16);border-color:rgba(245,183,71,.4);color:#fcd34d}
+html[data-theme="dark"] .svc-state.error{background:rgba(248,113,113,.16);border-color:rgba(248,113,113,.4);color:#fca5a5}
+html[data-theme="dark"] .svc-soft,html[data-theme="dark"] .svc-kv .k{color:#9ab2ca}
+html[data-theme="dark"] .svc-kv .v{color:#e2edf8}
+html[data-theme="dark"] .pf-node,html[data-theme="dark"] .pf-approval,html[data-theme="dark"] .pf-evt{
+  background:#152538;border-color:#243a54;color:#dceaf7;
+}
+html[data-theme="dark"] .pf-input,html[data-theme="dark"] .pf-textarea,html[data-theme="dark"] .pf-select,html[data-theme="dark"] .input,html[data-theme="dark"] .select,html[data-theme="dark"] #user-switch{
+  background:#0d1826 !important;border-color:#283f5a !important;color:#e6f0fa !important;
+}
+html[data-theme="dark"] .card,html[data-theme="dark"] .pf-sec,html[data-theme="dark"] .stat-tile,html[data-theme="dark"] .svc-card,html[data-theme="dark"] .pf-amodel,html[data-theme="dark"] .pf-modal,html[data-theme="dark"] .drawer{
+  background:#111d2d;border-color:#22354c;color:var(--ink);
+}
+html[data-theme="dark"] .card-head,html[data-theme="dark"] .card-foot,html[data-theme="dark"] .drawer-head,html[data-theme="dark"] .drawer-foot,html[data-theme="dark"] .pipe-head,html[data-theme="dark"] .pipe-summary{
+  background:#152437;border-color:#22354c;color:var(--ink);
+}
+html[data-theme="dark"] .card-title,html[data-theme="dark"] .page-title,html[data-theme="dark"] .stat-tile .st-v,html[data-theme="dark"] .svc-name,html[data-theme="dark"] .pf-sec h3{
+  color:#f0f6fc;
+}
+html[data-theme="dark"] .pf-tbl th,html[data-theme="dark"] .table-v3 th{background:#16273c;color:#a5bed6;border-color:#243850}
+html[data-theme="dark"] .pf-tbl td,html[data-theme="dark"] .table-v3 td{border-color:#1c2e44;color:#d8e6f4}
+html[data-theme="dark"] .btn{background:#17283d;border-color:#2a415d;color:#dceaf7}
+html[data-theme="dark"] .btn:hover{background:#1f344f;border-color:#3b5a7d}
+html[data-theme="dark"] .btn.primary{background:linear-gradient(135deg,#2b7be4,#0d949b);border-color:transparent;color:#fff}
+html[data-theme="dark"] .btn.danger{background:#c92a2a;border-color:#b42318;color:#fff}
+html[data-theme="dark"] .pf-chat,html[data-theme="dark"] .chat-sidebar,html[data-theme="dark"] .chat-context,html[data-theme="dark"] .chat-input-area{
+  background:#101c2b;border-color:#22354c;
+}
+html[data-theme="dark"] .pf-msg.assistant{background:#152438;border-color:#263b54;color:#e4eef8}
+html[data-theme="dark"] .pf-msg.user{background:linear-gradient(135deg,#1d56a8,#166899);color:#fff}
+html[data-theme="dark"] .pf-reason{background:#132134;border-color:#29415e}
+html[data-theme="dark"] .pf-reason summary{color:#9cc4f5}
+html[data-theme="dark"] .pf-reason .rs-body{color:#9eb5cc;border-top-color:#243a54}
+html[data-theme="dark"] .cite-pill{background:rgba(79,156,255,.18);border-color:rgba(79,156,255,.45);color:#93c5fd}
+html[data-theme="dark"] .cite-pill.mem{background:rgba(167,139,250,.18);border-color:rgba(167,139,250,.45);color:#c4b5fd}
+html[data-theme="dark"] .src-link,html[data-theme="dark"] .chat-act-chip{background:#16273c;border-color:#2a4361;color:#93c5fd}
+html[data-theme="dark"] .cite-drawer-text{background:#0d1826;border-color:#243850;color:#d6e6f5}
+html[data-theme="dark"] .pipe-wrap,html[data-theme="dark"] .pipe-stage{background:#0e1928;border-color:#22354c}
+html[data-theme="dark"] .pipe-wrap .pipe-node{background:#16263a;border-color:#2b425e;color:#e2edf8}
+html[data-theme="dark"] .pipe-wrap .pipe-node.done{background:#102926;border-color:#1e6253}
+html[data-theme="dark"] .pipe-wrap .pipe-node.fail{background:#2d161b;border-color:#7c2d36}
+html[data-theme="dark"] .pipe-detail{background:#0c1724;border-color:#22364d;color:#cfe0f0}
+html[data-theme="dark"] .pipe-route{background:#142336;border-color:#253b56;color:#a5bed6}
+html[data-theme="dark"] .pf-pill,html[data-theme="dark"] .chip,html[data-theme="dark"] .src{background:#192b40;border-color:#2a415c;color:#c2d6ea}
+html[data-theme="dark"] .pf-empty{background:#101c2b;border-color:#243850;color:#8fa7bf}
+html[data-theme="dark"] .pf-skel .sk-bar,html[data-theme="dark"] .pf-skel .sk-card,html[data-theme="dark"] .pf-skel .sk-panel{
+  background:linear-gradient(90deg,#152436 25%,#1d3149 50%,#152436 75%);background-size:200% 100%;
+}
+html[data-theme="dark"] .cp-sug-btn{background:#152437;border-color:#263b54;color:#dceaf7}
+html[data-theme="dark"] .cp-sug-btn:hover{background:#1d334d;border-color:#4f9cff;color:#fff}

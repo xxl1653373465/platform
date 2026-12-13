@@ -286,13 +286,16 @@ async def run(body: dict, request: Request):
 
     # v3.49 问题1：把智能体循环与 HTTP 响应解耦。Phase 2 加固：同会话互斥防并发写坏消息/计划，
     # 有界队列防慢消费者 OOM，绑定 run_id 与取消回调支持主动取消及删会话联动终止。
-    run_id = chat_runs.try_start(sid, route="agent", message=message)
+    run_id = chat_runs.try_start(
+        sid, route="agent", message=message, agent_name=agent_name, sandbox=sandbox,
+    )
     if run_id is None:
         raise err("TASK_STATE_INVALID", "当前会话已有智能体任务正在执行，请等待完成或先取消")
     queue: asyncio.Queue = asyncio.Queue(maxsize=512)
     _SENTINEL = object()
     alive = True   # 消费者是否仍在；断连后置 False，pump 不再入队但继续跑完
     cancelled = False
+    finished_published = False
 
     def _q_put(frame, critical: bool = False) -> None:
         if not alive and not critical:
@@ -308,15 +311,17 @@ async def run(body: dict, request: Request):
             pass
 
     async def pump():
-        nonlocal cancelled
+        nonlocal cancelled, finished_published
 
-        def emit(frame, critical: bool = False):
-            _q_put(frame, critical=critical)
+        def emit_ev(ev_obj: dict, critical: bool = False):
+            chat_runs.record_event(sid, run_id, ev_obj)
+            _q_put(_sse(ev_obj), critical=critical)
+
         # B4：首帧带 route，前端据此挂管道（RAG 路线不会有这一帧）
-        emit(_sse({"type": "session", "session_id": sid, "sandbox": sandbox,
-                   "route": "agent", "user_seq": user_seq,
-                   "agent_id": (agent or {}).get("agent_id", ""),
-                   "agent_name": (agent or {}).get("name", "")}))
+        emit_ev({"type": "session", "session_id": sid, "sandbox": sandbox,
+                 "route": "agent", "user_seq": user_seq,
+                 "agent_id": (agent or {}).get("agent_id", ""),
+                 "agent_name": (agent or {}).get("name", "")})
         acc = ""            # 本轮对外正文（text_chunk 累积）
         ask_payload = None  # ask_user 时把它当结论落库，刷新后仍能看到待决问题
         kn_groups = None    # 知识命中分组：审计表里没有，单独记下供刷新重建管道
@@ -438,13 +443,13 @@ async def run(body: dict, request: Request):
                 if et == "done":
                     done_ev = ev
                     continue
-                emit(_sse(ev))
+                emit_ev(ev)
         except asyncio.CancelledError:
             cancelled = True
-            emit(_sse({"type": "done", "stop_reason": "cancelled", "turns": 0}), critical=True)
+            emit_ev({"type": "done", "stop_reason": "cancelled", "turns": 0}, critical=True)
         except Exception as exc:
-            emit(_sse({"type": "error", "code": "agent_error",
-                        "message": f"{type(exc).__name__}: {exc}", "retryable": True}))
+            emit_ev({"type": "error", "code": "agent_error",
+                     "message": f"{type(exc).__name__}: {exc}", "retryable": True})
         finally:
             if not cancelled:
                 try:
@@ -484,7 +489,8 @@ async def run(body: dict, request: Request):
                             _persist_agent_reply, sid, reply, agent_name, meta, user_seq)}
                     except Exception as exc:
                         logger.warning("智能体结论落库失败：%s", exc)
-                emit(_sse(done_ev), critical=True)
+                emit_ev(done_ev, critical=True)
+                finished_published = True
                 events.publish("agent.run.finished",
                                {"session_id": sid, "turns": done_ev.get("turns"),
                                 "stop_reason": done_ev.get("stop_reason")}, producer="AgentLoop")
@@ -492,6 +498,10 @@ async def run(body: dict, request: Request):
             logger.warning("智能体收尾失败：%s", exc)
         finally:
             chat_runs.finish(sid, run_id)
+            if not finished_published:
+                events.publish("agent.run.finished",
+                               {"session_id": sid, "turns": 0,
+                                "stop_reason": "cancelled" if cancelled else "error"}, producer="AgentLoop")
             _q_put(_SENTINEL, critical=True)
 
     task = asyncio.create_task(pump())
@@ -512,6 +522,36 @@ async def run(body: dict, request: Request):
             alive = False
 
     return StreamingResponse(consumer(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@router.get("/agent/stream/{sid}")
+async def attach_stream(sid: str):
+    """断点续接/旁路订阅进行中的会话流（解决刷新、切页或从副驾驶跳入问答页时看不到实时进度）。"""
+    info, backlog, sub_q, unsub = chat_runs.subscribe(sid)
+    if info is None or sub_q is None:
+        async def _done_only():
+            yield _sse({"type": "done", "stop_reason": "already_done", "session_id": sid})
+        return StreamingResponse(_done_only(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    async def _stream():
+        try:
+            for ev in backlog:
+                yield _sse(ev)
+            while True:
+                try:
+                    ev = await asyncio.wait_for(sub_q.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+                    continue
+                if ev is None:
+                    break
+                yield _sse(ev)
+        finally:
+            unsub()
+
+    return StreamingResponse(_stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 

@@ -187,12 +187,18 @@ export function shell(){
   document.getElementById('topbar').innerHTML = `
     <div class="crumb top-title">${p?.no?`<span class="top-no">${esc(p.no)}</span>`:''}<b>${esc(p?.name||'平台导航')}</b>${p?.desc?`<span class="top-desc">${esc(p.desc)}</span>`:''}</div>
     <div class="top-actions">
+      <button type="button" class="top-pill copilot-btn" id="open-copilot" title="随时呼出全局 AI 副驾驶 (Ctrl+K)">✦ AI 副驾驶 <kbd>Ctrl K</kbd></button>
       <a class="top-pill ${connected?'ok':'warn'}" href="#/tools"><span class="dot ${connected?'ok':'warn'}"></span><span>服务 ${connected}/${state.services.filter(s=>s.integrated).length}</span></a>
       <a class="top-pill approval" href="#/knowledge?tab=pending" title="模块内待审">${icon('alert',13)}<span>待审 <b id="top-pending">${state.pending||0}</b></span></a>
+      <button type="button" class="top-pill theme-btn" id="toggle-theme" title="切换浅色 / 深色工程蓝图主题">${document.documentElement.dataset.theme==='dark'?'☀':'☾'}</button>
       <div class="user-switch"><span class="us-av">${esc((user.name||'U').slice(0,1))}</span><span class="us-meta"><b>${esc(user.name)}</b><span>${esc(user.role_label)} · ${esc(user.location||'')}</span></span>
         ${user.switch_allowed?`<select id="user-switch" aria-label="切换当前用户">${state.users.map(u=>`<option value="${esc(u.user_id)}" ${u.user_id===user.user_id?'selected':''}>${esc(u.name)} · ${esc(roleLabel(u.role))}</option>`).join('')}</select>`:'<span class="pf-mini" style="margin-left:6px">身份切换需管理员</span>'}</div>
       <a class="btn tiny nav-home" href="#/index">导航</a>
     </div>`;
+  const cpBtn=document.getElementById('open-copilot');
+  if(cpBtn) cpBtn.onclick=()=>emit('cfd-copilot-open',{});
+  const thBtn=document.getElementById('toggle-theme');
+  if(thBtn) thBtn.onclick=toggleTheme;
   const sel=document.getElementById('user-switch');
   if(sel) sel.onchange=async e=>{ await post('/users/switch',{user_id:e.target.value}); toast('身份已切换，全站权限即时生效','ok'); await bootstrapAuth(); render(); };
 }
@@ -202,6 +208,29 @@ export function can(action){ return !!(state.me && state.me.permissions && state
    与后端 DELETE /approvals/{uid} 的放行口径保持一致（按姓名或 user_id 匹配）。 */
 export function mineApproval(a){ const me=state.me||{}; const s=(a&&a.submitter)||''; return !!s&&(s===me.name||s===me.user_id); }
 export function roleLabel(r){ return {admin:'平台管理员',expert:'领域专家',engineer:'工程师',viewer:'只读访客',external:'外部协作方'}[r]||r; }
+/* 浅色 / 深色工程蓝图主题切换（localStorage 持久化） */
+export function applyTheme(theme){
+  const t = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = t;
+  try{ localStorage.setItem('cfd-theme', t); }catch{}
+  const btn = document.getElementById('toggle-theme');
+  if(btn){
+    btn.textContent = t === 'dark' ? '☀' : '☾';
+    btn.title = t === 'dark' ? '切换为浅色工作台主题' : '切换为深色工程蓝图主题';
+  }
+}
+export function toggleTheme(){
+  applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+}
+function skeletonHTML(){
+  return `<div class="pf-skel">
+    <div class="sk-row"><div class="sk-bar w30"></div><div class="sk-bar w15"></div></div>
+    <div class="sk-grid">
+      <div class="sk-card"></div><div class="sk-card"></div><div class="sk-card"></div>
+    </div>
+    <div class="sk-panel"></div>
+  </div>`;
+}
 
 export function currentRoute(){
   const h=(location.hash||'#/index').replace(/^#\/?/,'');
@@ -447,7 +476,7 @@ export async function render(){
   const view=document.getElementById('view');
   // v3.49 问题2：不再先清空成「加载中」——保留旧内容直到新页 html 就绪后一次性替换，
   // 消除切换会话 / 记忆 scope / 流程条步骤时的整页闪烁。仅首次（空视图）显示加载占位。
-  if(!view.innerHTML.trim()) view.innerHTML='<div class="pf-empty">加载中…</div>';
+  if(!view.innerHTML.trim() || view.innerHTML.includes('加载中…')) view.innerHTML=skeletonHTML();
   try{
     const fn=registry[page];
     if(!fn){ view.innerHTML='<div class="pf-empty">页面不存在 · <a href="#/index">返回导航</a></div>'; return; }
@@ -545,6 +574,7 @@ export function bindPager(root, key, onChange){
 }
 
 export function init(){
+  try{ applyTheme(localStorage.getItem('cfd-theme') || 'light'); }catch{}
   window.addEventListener('hashchange',render);
   initSSE();
 }

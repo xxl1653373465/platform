@@ -1,4 +1,4 @@
-import {get,post,esc,chip,statusChip,pct,icon,state,fmtTime,toast,render,can} from '../core.js';
+import {get,post,esc,chip,statusChip,pct,icon,state,fmtTime,toast,render,can,modal,go,emit,pageState} from '../core.js';
 import {loadTasks,loadApprovals,refreshBadges} from '../core.js';
 
 function svcCard(s){
@@ -29,9 +29,30 @@ export default async function(q){
     ['已连接服务',`${connected}/${sv.items.filter(s=>s.integrated).length}`,'GridStar 已接入','teal'],
     ['今日网格任务',today.length,`累计 ${tasks.filter(t=>t.status==='completed').length} 个完成`,'violet']
   ];
-  const html=`<div class="page-head"><div><div class="page-kicker"><i></i>01 · 运行</div><h1 class="page-title">工作台</h1>
-    <p class="page-sub">任务总览、服务状态与待办入口。完整智能体对话归 03 智能问答，这里只保留任务级摘要。</p></div>
-    <div class="head-tags">${chip('任务级摘要','info')}${chip('SSE 在线','ok')}<span class="chip amber">待审 ${pending.length}</span><a class="btn small primary" href="#/mesh?tab=status">＋ 新建任务</a></div></div>
+  const gridstarSvc=sv.items.find(s=>s.service_id==='gridstar');
+  const alertBits=[];
+  if(gridstarSvc && gridstarSvc.status!=='connected') alertBits.push('GridStar 网格引擎尚未启动（可一键启动或走沙箱演示）');
+  if(running && running.status==='failed') alertBits.push(`最近任务 ${running.task_id} 存在失败阶段，可呼出 AI 副驾驶快速诊断`);
+  if(pending.length) alertBits.push(`有 ${pending.length} 条对话沉淀待人工拍板`);
+  const html=`<div class="page-head"><div><div class="page-kicker"><i></i>01 · 智能指挥舱</div><h1 class="page-title">工作台</h1>
+    <p class="page-sub">自然语言直达执行、服务态势监控与人工决策入口。</p></div>
+    <div class="head-tags">${chip('AI 编排就绪','info')}${chip('SSE 在线','ok')}<span class="chip amber">待审 ${pending.length}</span><a class="btn small primary" href="#/mesh?tab=status">＋ 新建任务</a></div></div>
+  <section class="wb-cmd-hero">
+    <div class="wb-cmd-top">
+      <div class="wb-cmd-kicker">✦ AI COMMAND CENTER · 气动网格智能编排</div>
+      <div class="wb-cmd-status">${alertBits.length?esc(alertBits[0]):'全部核心通道就绪 · 可直接下达自然语言目标'}</div>
+    </div>
+    <div class="wb-cmd-bar">
+      <input type="text" class="wb-cmd-input" id="wb-cmd-input" placeholder="直接描述目标，例如：做导弹 Ma6 网格生成（Ma 6.0、攻角 0°、加密一档）或询问自由边修复方案…" autocomplete="off">
+      <button type="button" class="btn primary" id="wb-cmd-go">✦ 智能执行</button>
+      <button type="button" class="btn wb-cmd-cp" id="wb-cmd-cp" title="在侧边副驾驶中快速问答 (Ctrl+K)">侧边副驾驶</button>
+    </div>
+    <div class="wb-cmd-chips">
+      <button type="button" class="wb-qk" data-wb-q="做导弹 Ma6 网格生成，Ma 6.0、攻角 0°，加密一档">⚡ 生成导弹 Ma6 加密网格</button>
+      <button type="button" class="wb-qk" data-wb-q="导弹 Ma6 水密自由边不为 0 时应该怎么处理？">🔍 诊断水密自由边问题</button>
+      <button type="button" class="wb-qk" data-wb-q="汇总知识库里弹身/弹翼各向异性网格的关键参数基线与质量闸门">📘 查核心参数基线</button>
+    </div>
+  </section>
   <div class="pf-between" style="margin-bottom:8px"><div class="pf-inline"><span class="src teal"><span class="dot live"></span>三软件服务</span><span class="pf-mini">未连接服务的工具与按钮统一灰显</span></div></div>
   <div class="svc-big">${sv.items.map(svcCard).join('')}</div>
   <div class="stat-grid" style="margin-top:12px">${stats.map(s=>`<div class="stat-tile ${s[3]}"><div class="st-top"><div class="st-k">${esc(s[0])}</div><span class="st-trend">${s[3]==='amber'?'需处理':''}</span></div><div class="st-v">${s[1]}</div><div class="st-s"><span>${esc(s[2])}</span></div></div>`).join('')}</div>
@@ -63,6 +84,18 @@ export default async function(q){
   </div>
   <div class="footer-note"><span>CFD 网格平台 · 工作台</span><span>服务状态、任务与待审数量均来自 API</span></div>`;
   return {html, mount(root){
+    const cmdInput=root.querySelector('#wb-cmd-input');
+    const dispatchCmd=(text)=>{
+      const q=(text||'').trim();
+      if(!q){ toast('请先输入目标或问题','warn'); cmdInput?.focus(); return; }
+      const pre=pageState('chat-prefill',{text:''});
+      pre.text=q; pre.route='auto'; pre.autoSend=true;
+      go('chat');
+    };
+    root.querySelector('#wb-cmd-go')?.addEventListener('click',()=>dispatchCmd(cmdInput?.value));
+    cmdInput?.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); dispatchCmd(cmdInput.value); } });
+    root.querySelector('#wb-cmd-cp')?.addEventListener('click',()=>emit('cfd-copilot-open',{prefill:(cmdInput?.value||'').trim()}));
+    root.querySelectorAll('[data-wb-q]').forEach(b=>b.onclick=()=>dispatchCmd(b.dataset.wbQ));
     root.querySelectorAll('[data-start]').forEach(b=>b.onclick=async()=>{
       b.disabled=true; b.textContent='启动中…';
       try{ await post('/services/'+b.dataset.start+'/start'); toast('服务已连接，相关工具已解锁','ok'); render(); }
@@ -70,7 +103,25 @@ export default async function(q){
     });
     root.querySelectorAll('[data-stop]').forEach(b=>b.onclick=async()=>{ try{await post('/services/'+b.dataset.stop+'/stop'); toast('服务已停止',''); render();}catch(e){toast(esc(e.message),'err')} });
     root.querySelectorAll('[data-wb-approve]').forEach(b=>b.onclick=async()=>{try{await post('/approvals/'+b.dataset.wbApprove+'/approve',{});toast('已批准','ok');render();}catch(e){toast(esc(e.message),'err')}});
-    root.querySelectorAll('[data-wb-reject]').forEach(b=>b.onclick=async()=>{const r=prompt('驳回理由（必填）');if(!r)return;try{await post('/approvals/'+b.dataset.wbReject+'/reject',{reason:r});toast('已驳回','');render();}catch(e){toast(esc(e.message),'err')}});
+    root.querySelectorAll('[data-wb-reject]').forEach(b=>b.onclick=()=>{
+      const uid=b.dataset.wbReject;
+      const m=modal(`<h3>驳回待审项</h3>
+        <div class="pf-sub" style="margin-top:6px">请填写驳回理由，便于后续追溯与改进沉淀质量。</div>
+        <textarea class="pf-textarea" id="wb-rej-reason" rows="3" style="margin-top:10px;width:100%" placeholder="请输入驳回理由（必填）"></textarea>
+        <div class="pf-actions" style="justify-content:flex-end;margin-top:12px">
+          <button type="button" class="btn" data-x>取消</button>
+          <button type="button" class="btn danger" data-ok>确认驳回</button>
+        </div>`);
+      const ta=m.el.querySelector('#wb-rej-reason');
+      ta?.focus();
+      m.el.querySelector('[data-x]').onclick=m.close;
+      m.el.querySelector('[data-ok]').onclick=async()=>{
+        const r=(ta?.value||'').trim();
+        if(!r){ toast('请填写驳回理由','warn'); ta?.focus(); return; }
+        try{ await post('/approvals/'+encodeURIComponent(uid)+'/reject',{reason:r}); m.close(); toast('已驳回',''); render(); }
+        catch(e){ toast(esc(e.message),'err'); }
+      };
+    });
   }};
 }
 
