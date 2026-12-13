@@ -1,0 +1,36 @@
+﻿# 密钥与本地配置（绝不入库）
+.env
+.env.*
+!.env.example
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# 运行数据 / 日志 / 数据库（活数据在仓库外，平台内副本亦忽略）
+data/
+logs/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+*.db-shm
+*.db-wal
+
+# 依赖 / 构建产物
+node_modules/
+dist/
+build/
+
+# 临时探针 / 备份
+_tmp_*
+*.bak
+
+# 操作系统 / IDE
+.DS_Store
+Thumbs.db
+.codebuddy/

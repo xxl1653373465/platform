@@ -1,0 +1,16 @@
+﻿# 锁定到已验证可运行的运行时版本（环境/03-Python运行时），保证可复现部署。
+# 升级时逐项验证后再放宽，避免 >= 无上界导致依赖漂移破坏既有行为。
+fastapi==0.143.0
+uvicorn==0.54.0
+pymilvus==3.0.3
+milvus-lite==3.2.2
+onnxruntime==1.20.1
+tokenizers==0.23.3
+numpy==2.5.5
+pypdf==6.20.0
+httpx==0.28.1
+fastmcp==3.4.8
+neo4j==6.4.1
+psutil==7.2.2
+Pillow==12.3.0
+python-multipart==0.0.32

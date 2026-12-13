@@ -1,0 +1,27 @@
+# ruff 配置（v3.34）——只抓真问题，不纠既有风格。
+# 运行：python -m ruff check .            （platform 根目录）
+# 门禁：python tests/lint_gate.py         （基线对比，只拦新增违规）
+#
+# 规则取舍：
+#   E4/E7/E9  导入/语句/语法级错误（E9 含语法错误，必拦）
+#   F         pyflakes：未用导入、未定义名、重复定义等真 bug 温床
+#   W         尾随空白/坏转义等低成本警告
+#   B         bugbear：可变默认参数、裸 except 语义陷阱等
+#   E501      行宽不查——既有代码长行普遍，纯风格噪声
+#   E401/E701/E702  单行多导入/多语句不查——项目刻意的紧凑写法（112 处），非 bug
+#   B008      默认值函数调用不查——FastAPI File()/Form()/Depends() 是惯用法
+#   B905      zip(strict=) 不查——3.12 下逐处补 strict 属风格改造，另轮处理
+
+target-version = "py312"
+line-length = 120
+
+extend-exclude = ["data", "frontend", "**/__pycache__", "**/node_modules"]
+
+[lint]
+select = ["E4", "E7", "E9", "F", "W", "B"]
+ignore = ["E501", "E401", "E701", "E702", "B008", "B905"]
+
+[lint.per-file-ignores]
+# 测试/工具脚本允许按需导入与宽泛异常（离线回归脚本的既有写法）
+"tests/*" = ["E402"]
+"tools/*" = ["E402"]

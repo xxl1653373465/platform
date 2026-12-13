@@ -1,0 +1,543 @@
+"""智能体模式 API（新增能力，不改既有确定性路径）。
+
+与平台既有模块的边界
+--------------------
+- 本路由是**独立新增**的，chat.py 的原有问答逻辑一行未动。
+  前端通过 mode 参数选择走哪条路：
+    mode=chat（默认）→ 原 /chat/... 单次问答 + 知识注入
+    mode=agent        → 本路由 /agent/run 多轮工具调用循环
+- mesh_engine 的 8 阶段确定性执行完全保留，两条路线并存。
+
+接口
+----
+POST /agent/run                 SSE 流式运行智能体
+GET  /agent/plan/{sid}          取当前计划树
+GET  /agent/checkpoints/{sid}   列出断点快照
+POST /agent/restore             从断点恢复
+GET  /agent/calls/{sid}         工具调用审计流水
+GET  /agent/config              当前智能体参数（预算/轮次/反思上限）
+PATCH /agent/config             调整参数（需 config 权限）
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+
+from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
+
+from ..core.security import current_user, require
+from ..core.db import query, one, execute, now, uid
+from ..core.errors import err
+from ..core import events
+from ..repo import chat_repo
+from ..services import capability, chat_runs
+from ..services.agent import (
+    loop as agent_loop, session as sess_mod, reflection as refl_mod,
+    tool_exec, checkpoint,
+)
+
+logger = logging.getLogger(__name__)
+
+# v3.49 问题1：后台运行任务强引用，防止 asyncio.create_task 的 Task 被 GC 提前回收
+_BG_TASKS: set = set()
+
+router = APIRouter(prefix="/api/v1", tags=["agent"])
+
+# 运行参数：存内存即可（重启回默认），需要持久化时再落库。
+# 这些值现在**真正被消费**，不像 DeepAgent 原实现读了不用。
+_CONFIG = {
+    # v3.49：与 loop.py 默认一致，放宽到 120 轮 / 1800s，避免长任务提前撞顶被收尾。
+    "max_turns": 120,
+    "max_seconds": 1800.0,
+    "max_plan_depth": 3,
+    "max_reflection_rounds": 3,
+    "auto_correct": True,
+    "parallel_tools": True,
+    "top_tools": 16,
+}
+
+
+def _sandbox() -> bool:
+    return os.environ.get("MESH_SANDBOX", "") == "1"
+
+
+def _sse(payload: dict) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
+
+
+def _accept_user_message(sid: str, message: str, agent_name: str) -> int:
+    """B2（v3.27）：把用户这轮的提问按 chat.py::_accept_user 同口径落一条 user 消息。
+
+    原实现只把提问塞进 AgentSession.history（内存 → session.persist 写的是
+    OpenAI 格式，agent 署名为空），刷新后前端拿不到「谁问了什么」。
+    这里显式补一条 role=user，seq 取 MAX(seq)+1，与 RAG 路线完全同构，
+    因此 B1 的消息过滤能直接把它显示出来。
+    返回落库后的 seq，供 done 帧的 message 对齐。
+    """
+    # 原子落 user 消息收口于 chat_repo（与 chat._accept_user 共用单点）。
+    # 本路线需顺带顶新会话 updated_at 供侧栏排序，故 bump_session=True。
+    return chat_repo.insert_user_message(sid, message, bump_session=True)
+
+
+def _persist_agent_reply(sid: str, reply: str, agent_name: str, meta: dict,
+                         user_seq: int = 0) -> dict:
+    """B2/B4（v3.27）：把智能体本轮最终结论落一条 assistant 消息，并回传同构 message。
+
+    - 只落**非空正文**（B1 的过滤条件），空结论不写，避免刷新出空气泡；
+    - meta 带 route="agent" + pipeline（本轮工具流水摘要），刷新后前端据此
+      重建执行管道，不依赖内存事件；
+    - 结构与 chat.py::_persist_reply 的返回一致，前端两条路线共用同一套渲染。
+    """
+    mid = uid("msg-")
+    # seq 现取 MAX+1：此刻 persist 还没跑，所以这条排在 user 之后、
+    # 内部 tool 流水之前，对话列表顺序天然正确。
+    seq = (one("SELECT COALESCE(MAX(seq),0) m FROM chat_message WHERE session_id=?",
+               (sid,)) or {"m": 0})["m"] + 1
+    execute("INSERT INTO chat_message(message_id,session_id,role,agent,content,meta,created_at,seq) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (mid, sid, "assistant", agent_name, reply,
+             json.dumps(meta, ensure_ascii=False), now(), seq))
+    # B5（v3.27）：把本轮「阶段性发言」让位给这条完整结论。
+    # 实时流式时前端是**一个气泡累积全部 text_chunk**；而 loop 每轮的
+    # history.append(assistant, text_acc) 会被 persist 落成独立行，且最终
+    # 结论本身就是这些片段的拼接 → 刷新后会变成「3 条片段 + 1 条全文」，
+    # 同一段话出现两遍。这里给片段行打 meta.superseded 标记（**不删行**，
+    # _load_history 仍能还原完整 LLM 上下文），默认对话口径只留完整结论，
+    # 与实时观感逐字一致。seq >= user_seq 限定只动本轮，历史轮次一行不碰。
+    try:
+        execute("UPDATE chat_message SET meta=json_set(COALESCE(NULLIF(meta,''),'{}'),"
+                "'$.superseded',json('true')) "
+                "WHERE session_id=? AND seq>=? AND seq<? AND role='assistant'",
+                (sid, user_seq, seq))
+    except Exception:
+        pass    # 标记失败不影响结论落库，最坏退回改动前的观感
+    return {"message_id": mid, "role": "assistant", "agent": agent_name,
+            "content": reply, "meta": meta, "seq": seq}
+
+
+def _pipeline_snapshot(sid: str, user_seq: int, since: str,
+                       seen: list[dict] | None = None) -> dict:
+    """本轮工具流水摘要（给 meta.pipeline，用于刷新后重建管道）。
+
+    agent_tool_call 没有 seq，用 created_at >= 本轮起始时刻截取，
+    避免把同一会话历史轮次的调用算进这一轮。最多留 40 条防 meta 膨胀。
+
+    B6（v3.27）：`seen` 是本轮 SSE 里真实观测到的 tool_call/tool_result。
+    必须用它补齐审计表的缺口 —— **内部工具**（ask_user / update_plan /
+    call_agent）走 loop 内分支，不经 ToolExecutor._persist，压根不写
+    agent_tool_call。只读审计表会让刷新后的管道比实时少节点
+    （实测实时 4 工具、刷新只剩 2）。以 SSE 为准，审计表补充耗时等细节。
+    """
+    rows = query("SELECT call_id,turn,tool_name,args_json,result,ok,verdict,duration_ms,created_at "
+                 "FROM agent_tool_call WHERE session_id=? AND created_at>=? "
+                 "ORDER BY created_at", (sid, since))
+    items = []
+    for r in rows[-40:]:
+        try:
+            args = json.loads(r.get("args_json") or "{}")
+        except Exception:
+            args = {}
+        items.append({"id": r["call_id"], "turn": r.get("turn", 0), "name": r["tool_name"],
+                      "args": args, "result": (r.get("result") or "")[:2000],
+                      "ok": r.get("ok", 1), "verdict": r.get("verdict", "success"),
+                      "duration_ms": r.get("duration_ms", 0)})
+    # B6：用 SSE 观测到的调用补齐审计表缺口（内部工具不写审计表）。
+    # 顺序以 SSE 为准 —— 那就是用户在实时管道里看到的顺序。
+    if seen:
+        by_id = {i["id"]: i for i in items}
+        merged = []
+        for s in seen:
+            hit = by_id.get(s.get("id"))
+            if hit:
+                # 审计表有细节（真实耗时/判定），但 turn 以 SSE 为准（B3 同源）
+                merged.append({**hit, "turn": s.get("turn", hit["turn"])})
+            else:
+                merged.append({"id": s.get("id"), "turn": s.get("turn", 0),
+                               "name": s.get("name", ""), "args": s.get("args") or {},
+                               "result": (s.get("result") or "")[:2000],
+                               "ok": 0 if s.get("error") else 1,
+                               "verdict": s.get("verdict", "success"),
+                               "duration_ms": s.get("duration_ms", 0),
+                               "internal": True})
+        items = merged[:40]
+    return {"user_seq": user_seq, "calls": items, "total": len(items),
+            "elapsed_ms": sum(i["duration_ms"] or 0 for i in items)}
+
+
+def _sub_call_row(c: dict) -> dict:
+    """把 SSE 观测到的子级调用整理成回放行（v3.28）。
+
+    关键：**只有 tool_call 没有 tool_result 的调用必须标 verdict='interrupted'**。
+    子智能体跑满轮次/时长预算会被截断，此时最后几个工具没有结果帧。
+    若照父级口径默认成 success，回放会把它们画成「已完成 0ms」，
+    而实时管道里它们是「运行中→已结束」，刷新前后不一致。
+    """
+    settled = "verdict" in c or "result" in c or "error" in c
+    return {**{k: v for k, v in c.items() if k != "error"},
+            "result": (c.get("result") or c.get("error") or "")[:1200],
+            "verdict": c.get("verdict") or ("success" if settled else "interrupted"),
+            "duration_ms": c.get("duration_ms", 0),
+            "ok": 0 if c.get("error") else 1}
+
+
+@router.get("/agent/config")
+def get_config():
+    return {**_CONFIG, "sandbox": _sandbox()}
+
+
+@router.patch("/agent/config")
+def patch_config(body: dict, request: Request):
+    require(current_user(request), "config")
+    allowed = {"max_turns": int, "max_seconds": float, "max_plan_depth": int,
+               "max_reflection_rounds": int, "auto_correct": bool,
+               "parallel_tools": bool, "top_tools": int}
+    changed = {}
+    for k, caster in allowed.items():
+        if k in body:
+            try:
+                v = caster(body[k])
+            except Exception:
+                raise err("VALIDATION_ERROR", f"{k} 取值非法") from None
+            if k in ("max_turns", "max_plan_depth", "max_reflection_rounds", "top_tools") and v < 1:
+                raise err("VALIDATION_ERROR", f"{k} 必须 ≥ 1")
+            _CONFIG[k] = v
+            changed[k] = v
+    return {"ok": True, "changed": changed, "config": {**_CONFIG}}
+
+
+@router.post("/agent/run")
+async def run(body: dict, request: Request):
+    """运行智能体循环，SSE 返回事件流。
+
+    body:
+        session_id  会话 id（不传则新建）
+        message     用户输入（必填）
+        model_id    可选，模型配置中心的模型 id（llm_model 表）
+        agent_id    可选，指定注册表中的智能体（不传=总调度，若存在）
+        model       可选，直接指定服务商侧模型名（老参数，兼容保留）
+        sandbox     可选，true 时不真调 GridStar
+    """
+    cu = current_user(request)
+    message = (body.get("message") or "").strip()
+    if not message:
+        raise err("VALIDATION_ERROR", "message 不能为空")
+
+    sid = body.get("session_id") or uid("muy")
+    cfg = {**_CONFIG}
+    sandbox = bool(body.get("sandbox")) or _sandbox()
+
+    # 智能体选择：显式 agent_id 优先；不传则用启用中的总调度（若有）。
+    from ..services import agent_registry
+    agent = None
+    if body.get("agent_id"):
+        agent = agent_registry.get_agent(body["agent_id"])
+        if not agent:
+            raise err("NOT_FOUND", f"智能体不存在：{body['agent_id']}")
+        if not agent.get("enabled"):
+            raise err("VALIDATION_ERROR", f"智能体已停用：{agent['name']}")
+    else:
+        agent = agent_registry.dispatcher()
+
+    session = sess_mod.AgentSession.load_or_create(
+        sid, title=message[:30], owner=cu["name"], max_depth=cfg["max_plan_depth"])
+    reflection = refl_mod.ReflectionLoop(
+        enabled=True, max_rounds=cfg["max_reflection_rounds"], auto_correct=cfg["auto_correct"])
+    executor = tool_exec.ToolExecutor(
+        reflection, parallel_enabled=cfg["parallel_tools"], session_id=sid, sandbox=sandbox)
+
+    # B2：显式落用户消息（与 RAG 路线同构），刷新后对话列表能还原本轮提问
+    agent_name = (agent or {}).get("name", "") or "OrchestratorAgent"
+    run_started = now()
+    user_seq = _accept_user_message(sid, message, agent_name)
+    session.user_persisted = True   # 告诉 persist 别再写一遍这条 user
+    session.persisted_user_text = message   # 按内容精确认领，避免误跳循环内部注入的 user 提示
+
+    # B4：解析本轮实际使用的模型，供 done 帧的 message.meta 与 RAG 侧对齐
+    model_meta = {"model": body.get("model") or "", "model_label": "",
+                  "model_id": body.get("model_id") or ""}
+    try:
+        from ..services import llm_config
+        mc = llm_config.resolve(body.get("model_id") or (agent or {}).get("model_id") or None,
+                                kind="chat")
+        model_meta = {"model": body.get("model") or mc.get("model", ""),
+                      "model_label": mc.get("label", ""),
+                      "model_id": mc.get("model_id", "")}
+    except Exception:
+        pass
+
+    events.publish("agent.run.started", {"session_id": sid, "message": message[:200],
+                                         "sandbox": sandbox}, producer="AgentLoop")
+
+    # v3.49 问题1：把智能体循环与 HTTP 响应解耦。循环跑在后台任务 pump() 里，事件经
+    # 队列喂给消费者；客户端断连（切走页面/刷新）只取消消费者，pump 仍跑完并落库结论——
+    # 切回来能从 DB 还原，不再「任务自断 / 回来就没有了」。chat_runs 登记供会话状态徽章。
+    chat_runs.start(sid, route="agent", message=message)
+    queue: asyncio.Queue = asyncio.Queue()
+    _SENTINEL = object()
+    alive = True   # 消费者是否仍在；断连后置 False，pump 不再入队但继续跑完
+
+    async def pump():
+        def emit(frame):
+            if alive:
+                queue.put_nowait(frame)
+        # B4：首帧带 route，前端据此挂管道（RAG 路线不会有这一帧）
+        emit(_sse({"type": "session", "session_id": sid, "sandbox": sandbox,
+                   "route": "agent", "user_seq": user_seq,
+                   "agent_id": (agent or {}).get("agent_id", ""),
+                   "agent_name": (agent or {}).get("name", "")}))
+        acc = ""            # 本轮对外正文（text_chunk 累积）
+        ask_payload = None  # ask_user 时把它当结论落库，刷新后仍能看到待决问题
+        kn_groups = None    # 知识命中分组：审计表里没有，单独记下供刷新重建管道
+        done_ev = None      # B6：done 帧暂存，等 loop 真正跑完再落结论并下发
+        seen_calls: dict = {}   # B6：本轮 SSE 观测到的调用（含不写审计表的内部工具）
+        seen_skills: list = []  # B6：Skill 加载事件（同样不写审计表）
+        # v3.28：子智能体过程。call_agent 不写审计表，子级工具审计又落在
+        # 子会话 id 下（{sid}--{agent_id}），只查父 sid 的快照拿不到 →
+        # 必须把 SSE 里观测到的 agent_call/sub_event/agent_result 单独收集，
+        # 落进 meta.pipeline.sub_agents，刷新后才能重建子泳道。
+        sub_agents: dict = {}   # call_id → {agent_id,name,task,calls,knowledge,skills,...}
+        # v3.28：事件序号。Skill / ask_user / call_agent 都不写审计表，
+        # 回放时若按「工具遍历 + Skill 末尾追加」重建，Skill 会被排到最后，
+        # 与实时的中间位置对不上（DOM 逐节点比对实测到）。给每条记录打 seq，
+        # 前端按 seq 归并即可还原真实顺序。
+        ev_seq = 0
+
+        def _sub_bucket(cid: str, ev: dict) -> dict:
+            return sub_agents.setdefault(cid or "sub", {
+                "call_id": cid, "agent_id": ev.get("agent_id", ""),
+                "name": ev.get("agent_name") or ev.get("name") or "子智能体",
+                "task": "", "calls": [], "knowledge": {}, "skills": [],
+                "ok": None, "turns": 0, "answer": "", "duration_ms": 0,
+                "_seen": {}})
+        try:
+            async for ev in agent_loop.run_agent_loop(
+                message, session, executor, reflection,
+                model=body.get("model") or "",
+                model_id=body.get("model_id") or "",
+                agent=agent,
+                max_turns=cfg["max_turns"], max_seconds=cfg["max_seconds"],
+                max_depth=cfg["max_plan_depth"], top_tools=cfg["top_tools"],
+            ):
+                et = ev.get("type")
+                if et == "text_chunk":
+                    acc += ev.get("delta", "")
+                elif et == "ask_user":
+                    ask_payload = ev
+                    # ask_user 是内部工具，不写审计表；登记成一条调用，
+                    # 刷新后管道里「等待你的决定」这个节点才不会消失。
+                    # （原先这段写在下方第二个 elif et=="ask_user" 里，
+                    #  同链重复分支永远不可达 → 节点必丢，现合并到此处。）
+                    ev_seq += 1
+                    seen_calls.setdefault(ev.get("id") or "ask-user", {
+                        "id": ev.get("id") or "ask-user", "name": "ask_user",
+                        "args": {"question": ev.get("question", ""),
+                                 "options": ev.get("options") or []},
+                        "turn": ev.get("turn", 0), "seq": ev_seq,
+                        "result": ev.get("question", ""), "verdict": "waiting_user",
+                        "duration_ms": 0})
+                elif et == "knowledge":
+                    kn_groups = ev.get("groups") or {}
+                elif et == "tool_call":
+                    # 按出现顺序登记，回放顺序才与实时管道一致
+                    ev_seq += 1
+                    seen_calls[ev.get("id")] = {"id": ev.get("id"), "name": ev.get("name"),
+                                                "args": ev.get("args") or {},
+                                                "turn": ev.get("turn", 0), "seq": ev_seq}
+                elif et == "tool_result":
+                    rec = seen_calls.setdefault(ev.get("id"), {"id": ev.get("id"),
+                                                               "name": ev.get("name"),
+                                                               "turn": ev.get("turn", 0)})
+                    rec.update({"result": ev.get("result") or "", "error": ev.get("error"),
+                                "verdict": ev.get("verdict", "success"),
+                                "duration_ms": ev.get("duration_ms", 0)})
+                elif et == "agent_call":
+                    ev_seq += 1
+                    b = _sub_bucket(ev.get("id", ""), ev)
+                    b["task"] = ev.get("task", "")
+                    b["turn"] = ev.get("turn", 0)
+                    b["seq"] = ev_seq
+                elif et == "sub_event":
+                    # 子循环内部事件：按与父级完全相同的口径登记，
+                    # 保证刷新后子泳道的节点数/顺序/状态与实时一致。
+                    b = _sub_bucket(ev.get("call_id", ""), ev)
+                    se = ev.get("event") or {}
+                    st = se.get("type")
+                    if st == "knowledge":
+                        b["knowledge"] = se.get("groups") or {}
+                    elif st == "skill":
+                        b["_seq"] = b.get("_seq", 0) + 1
+                        b["skills"].append({"name": se.get("name") or "Skill",
+                                            "phase": se.get("phase") or "已加载",
+                                            "summary": se.get("summary") or se.get("message") or "",
+                                            "turn": se.get("turn", 0), "seq": b["_seq"]})
+                    elif st == "tool_call":
+                        b["_seq"] = b.get("_seq", 0) + 1
+                        b["_seen"][se.get("id")] = {"id": se.get("id"), "name": se.get("name"),
+                                                    "args": se.get("args") or {},
+                                                    "turn": se.get("turn", 0), "seq": b["_seq"]}
+                    elif st == "tool_result":
+                        rec = b["_seen"].setdefault(se.get("id"), {
+                            "id": se.get("id"), "name": se.get("name"),
+                            "turn": se.get("turn", 0)})
+                        rec.update({"result": se.get("result") or "", "error": se.get("error"),
+                                    "verdict": se.get("verdict", "success"),
+                                    "duration_ms": se.get("duration_ms", 0)})
+                elif et == "agent_result":
+                    b = _sub_bucket(ev.get("id", ""), ev)
+                    b.update({"ok": ev.get("ok", True), "turns": ev.get("turns", 0),
+                              "answer": (ev.get("answer") or "")[:4000],
+                              "duration_ms": ev.get("duration_ms", 0),
+                              "session_id": ev.get("session_id", "")})
+                elif et == "skill":
+                    # Skill 加载与知识检索一样：不是工具调用、不写审计表，
+                    # 单独记下供刷新重建管道（否则刷新后虚线 Skill 节点消失）。
+                    ev_seq += 1
+                    seen_skills.append({"name": ev.get("name") or "Skill",
+                                        "phase": ev.get("phase") or "已加载",
+                                        "summary": ev.get("summary") or ev.get("message") or "",
+                                        "turn": ev.get("turn", 0), "seq": ev_seq})
+                # B6（v3.27）：done 帧**先不落地、先不下发**。
+                # 原因：loop 的 ask_user / 反思超限分支是「persist → yield done → return」，
+                # 此刻本轮最后几条 assistant/tool 还没进 history，也就还没写进
+                # chat_message 与审计视图。若在这里就取 _pipeline_snapshot，
+                # 会漏掉最后一轮工具（实测实时 4 工具、刷新只剩 2），
+                # B5 的 `seq < 结论seq` 上界也会漏标后落的阶段发言。
+                # 正确时序：等生成器自然结束 → finally 里 persist → 再取快照落结论。
+                if et == "done":
+                    done_ev = ev
+                    continue
+                emit(_sse(ev))
+        except Exception as exc:
+            emit(_sse({"type": "error", "code": "agent_error",
+                        "message": f"{type(exc).__name__}: {exc}", "retryable": True}))
+        finally:
+            try:
+                session.persist()
+            except Exception as exc:
+                logger.warning("智能体 history 落库失败：%s", exc)
+
+        # ---- loop 已结束且 history 全部落库，此刻落结论 + 补发 done ----
+        # 断连时 alive=False，emit 不再入队，但结论照常落库（切回/刷新可见）。
+        try:
+            if done_ev is not None:
+                reply = acc.strip()
+                if not reply and ask_payload:
+                    opts = ask_payload.get("options") or []
+                    reply = ask_payload.get("question", "") + \
+                        ("\n\n可选项：" + " / ".join(opts) if opts else "")
+                if reply:
+                    meta = {**model_meta, "route": "agent", "sandbox": sandbox,
+                            "turns": done_ev.get("turns", 0), "usage": done_ev.get("usage", {}),
+                            "latency_ms": done_ev.get("elapsed_ms", 0),
+                            "stop_reason": done_ev.get("stop_reason", ""),
+                            "pipeline": {**_pipeline_snapshot(sid, user_seq, run_started,
+                                                              seen=list(seen_calls.values())),
+                                         "knowledge": kn_groups or {},
+                                         "skills": seen_skills,
+                                         # v3.28：子智能体过程快照（calls 按 SSE 顺序，
+                                         # 与前端实时子泳道逐节点对齐）。_seen 是内部索引，不外泄。
+                                         "sub_agents": [
+                                             {**{k: v for k, v in b.items()
+                                                 if k not in ("_seen", "_seq")},
+                                              "calls": [_sub_call_row(c)
+                                                        for c in list(b["_seen"].values())[:40]]}
+                                             for b in sub_agents.values()]}}
+                    try:
+                        done_ev = {**done_ev, "message": _persist_agent_reply(
+                            sid, reply, agent_name, meta, user_seq=user_seq)}
+                    except Exception as exc:
+                        logger.warning("智能体结论落库失败：%s", exc)
+                emit(_sse(done_ev))
+                events.publish("agent.run.finished",
+                               {"session_id": sid, "turns": done_ev.get("turns"),
+                                "stop_reason": done_ev.get("stop_reason")}, producer="AgentLoop")
+        except Exception as exc:
+            logger.warning("智能体收尾失败：%s", exc)
+        finally:
+            chat_runs.finish(sid)
+            queue.put_nowait(_SENTINEL)
+
+    task = asyncio.create_task(pump())
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+
+    async def consumer():
+        nonlocal alive
+        try:
+            while True:
+                frame = await queue.get()
+                if frame is _SENTINEL:
+                    break
+                yield frame
+        finally:
+            # 客户端断连/消费结束：pump 仍在后台跑完并落库，只是不再往队列写
+            alive = False
+
+    return StreamingResponse(consumer(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@router.get("/agent/plan/{sid}")
+def get_plan(sid: str):
+    row = one("SELECT * FROM agent_plan WHERE session_id=?", (sid,))
+    if not row:
+        return {"session_id": sid, "plan": None, "done": 0, "total": 0}
+    try:
+        plan = json.loads(row.get("plan_json") or "null")
+    except Exception:
+        plan = None
+    return {"session_id": sid, "plan": plan, "title": row.get("title"),
+            "done": row.get("done", 0), "total": row.get("total", 0),
+            "updated_at": row.get("updated_at")}
+
+
+@router.delete("/agent/plan/{sid}")
+def clear_plan(sid: str, request: Request):
+    cu = current_user(request)
+    require(cu, "knowledge_write")
+    execute("DELETE FROM agent_plan WHERE session_id=?", (sid,))
+    return {"ok": True}
+
+
+@router.get("/agent/checkpoints/{sid}")
+def list_ck(sid: str):
+    return {"items": checkpoint.list_checkpoints(sid)}
+
+
+@router.post("/agent/restore")
+def restore(body: dict, request: Request):
+    cu = current_user(request)
+    require(cu, "knowledge_write")
+    sid = body.get("session_id") or ""
+    if not sid:
+        raise err("VALIDATION_ERROR", "session_id 不能为空")
+    session = sess_mod.AgentSession.load_or_create(sid, owner=cu["name"])
+    res = checkpoint.restore(session, body.get("ck_id") or "")
+    if not res["ok"]:
+        raise err("NOT_FOUND", res["message"])
+    return res
+
+
+@router.get("/agent/calls/{sid}")
+def calls(sid: str, limit: int = 100):
+    rows = query("SELECT * FROM agent_tool_call WHERE session_id=? "
+                 "ORDER BY created_at DESC LIMIT ?", (sid, min(limit, 500)))
+    for r in rows:
+        try:
+            r["args"] = json.loads(r.get("args_json") or "{}")
+        except Exception:
+            r["args"] = {}
+    return {"items": rows, "total": len(rows)}
+
+
+@router.get("/agent/capabilities")
+def caps(q: str = "", top_tools: int = 16):
+    """给编排画布/前端用的实时能力清单（与对话内注入同源）。"""
+    d = capability.discover(q, top_tools=top_tools, top_skills=5)
+    return {"tools": d["tools"], "tool_total": d["tool_total"],
+            "remote_tools": d["remote_tools"], "remote_total": d["remote_total"],
+            "skills": d["skills"], "matched_skills": d["matched_skills"],
+            "categories": d["categories"], "degraded": d["degraded"], "live": True}

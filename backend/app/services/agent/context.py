@@ -1,0 +1,233 @@
+"""智能上下文编排：按优先级分配注入预算，注入与历史严格分离。
+
+移植自 DeepAgent/deep_agent/context.py，关键改动：
+1. **知识通道真正接线**。原实现的 knowledge_results / memory_hints 参数
+   在 agent.py 里从未被传入（空架子）。这里由主循环把平台
+   facets.resolve_for() 的四组知识（方法/经验/参数/判据）填进来。
+2. 系统提示词改为平台口径：工具清单来自实时能力发现，
+   不再提 enable_tool_group（平台没有分组机制）。
+3. 预算改可配置，默认值沿用原实现。
+
+核心设计（必须保留）：**每轮注入只临时拼在请求尾部，不写入 history**，
+否则 20 轮下来上下文会被计划快照重复撑爆。
+"""
+from __future__ import annotations
+
+from typing import Optional
+
+from .planner import HierarchicalPlanner
+from .reflection import ReflectionLoop, ReflectionResult
+
+BUDGET_PLAN = 1500          # 计划快照
+BUDGET_REFLECTION = 1000    # 反思结论
+BUDGET_KNOWLEDGE = 1800     # 知识库（v3.50：改注入正文而非 220 字摘要，放宽）
+BUDGET_MEMORY = 600         # 长期记忆
+BUDGET_PROGRESS = 400       # 进度提示
+BUDGET_OUTPUTS = 3000       # 内部工具输出（Skill 正文等）
+MAX_CONTEXT_CHARS = 7000
+
+# v3.50 保底额度：原优先级「计划>内部输出>反思>知识>记忆」下，read_skill 正文
+# 一多就把知识挤到只剩 300 字、记忆几乎注入不进去（实测 7000-1500-3000-1000
+# =1500，知识拿 1200 后记忆只剩 300）。参数基线是「拿来用」的关键，不能被挤掉。
+# 做法：有知识/记忆时，从内部输出的额度里**预留**这两块保底，而不是事后抢剩饭。
+KNOWLEDGE_FLOOR = 900
+MEMORY_FLOOR = 300
+
+
+class SmartContext:
+    """上下文编排器。"""
+
+    def __init__(self, session_id: str = "", max_chars: int = MAX_CONTEXT_CHARS):
+        self.session_id = session_id
+        self.max_chars = max_chars
+        self._last_text = ""
+
+    def build_context_injection(
+        self,
+        planner: Optional[HierarchicalPlanner] = None,
+        reflection_results: Optional[list[ReflectionResult]] = None,
+        knowledge_results: Optional[str] = None,
+        memory_hints: Optional[str] = None,
+        internal_outputs: Optional[str] = None,
+        turn: int = 0,
+        tool_calls_count: int = 0,
+        reflection_loop: Optional[ReflectionLoop] = None,
+    ) -> str:
+        """构建本轮注入文本。优先级：计划 > 内部输出 > 反思 > 知识 > 记忆 > 进度。"""
+        parts: list[str] = []
+        remaining = self.max_chars
+
+        # 1. 计划快照（最高优先级；超预算时保留「当前焦点」行）
+        if planner is not None and planner.plan:
+            snap = planner.render_plan_snapshot()
+            if snap:
+                budget = min(BUDGET_PLAN, remaining)
+                if len(snap) > budget:
+                    lines = snap.split("\n")
+                    idx = next((i for i, ln in enumerate(lines) if "当前焦点" in ln), -1)
+                    if idx > 0:
+                        snap = "\n".join(lines[:idx + 3])
+                    if len(snap) > budget:
+                        snap = snap[:budget] + "\n..."
+                parts.append(snap)
+                remaining -= len(snap)
+
+        # 2. 内部工具输出（read_skill 读到的 Skill 正文、计划操作回执）
+        #    有知识/记忆时先预留保底额度，避免 Skill 正文把参数基线挤掉。
+        if internal_outputs:
+            reserve = (KNOWLEDGE_FLOOR if knowledge_results else 0) + \
+                      (MEMORY_FLOOR if memory_hints else 0)
+            budget = min(BUDGET_OUTPUTS, max(0, remaining - reserve))
+            text = internal_outputs[:budget]
+            if text:
+                parts.append(text)
+                remaining -= len(text)
+
+        # 3. 反思结论（全成功时 render 返回空串，不占预算）
+        if reflection_results:
+            loop = reflection_loop or ReflectionLoop(enabled=True)
+            text = loop.render_reflection_context(reflection_results)
+            if text:
+                budget = min(BUDGET_REFLECTION, remaining)
+                if len(text) > budget:
+                    text = text[:budget] + "\n..."
+                parts.append(text)
+                remaining -= len(text)
+
+        # 4. 知识库（平台 facets 的四组结构化知识）
+        if knowledge_results:
+            budget = min(BUDGET_KNOWLEDGE, remaining)
+            text = f"<knowledge>\n{knowledge_results[:budget]}\n</knowledge>"
+            parts.append(text)
+            remaining -= len(text)
+
+        # 5. 长期记忆
+        if memory_hints:
+            budget = min(BUDGET_MEMORY, remaining)
+            text = f"<memory>\n{memory_hints[:budget]}\n</memory>"
+            parts.append(text)
+            remaining -= len(text)
+
+        # 6. 进度提示
+        if tool_calls_count > 0 and remaining > BUDGET_PROGRESS:
+            parts.append(f"<progress>本轮已执行 {tool_calls_count} 次工具调用（第 {turn} 轮）</progress>")
+
+        self._last_text = "\n\n".join(parts)
+        return self._last_text
+
+    @staticmethod
+    def build_system_prompt(capability_prompt: str = "", skill_catalog: str = "",
+                            knowledge_catalog: str = "") -> str:
+        """平台版系统提示词。
+
+        与 DeepAgent 原版的差异：工具来自实时发现而非分组申请，
+        并强调「知识库依据优先」——这是平台的核心资产。
+        """
+        prompt = (
+            "# 角色\n"
+            "你是 CFD 网格生成智能平台的编排智能体。你通过**真实调用工具**操作工程，"
+            "而不是只给建议。回答用中文。\n\n"
+
+            "## 工作方式\n"
+            "1. **先看清再动手**：必要时用只读工具（Get/Query/List/Check）确认当前状态，"
+            "不要凭猜测传参数。\n"
+            "2. **先规划**：多步任务先用 update_plan 建立计划（计划→阶段→步骤），"
+            "**整个任务只建一次**；之后每完成一步用 update_node_status 更新状态，"
+            "**多个节点用 nodes 数组一次批量提交**，不要一个节点发一次调用。"
+            "只提交状态真的变了的节点，不要每轮把已标过的节点重标一遍。"
+            "不要重复调用 update_plan 重提计划——系统会保留已有进度并忽略重复提交。\n"
+            "3. **只用清单内的工具**：下方能力清单是**实时查询**结果。"
+            "「全量清单」里的工具都真实存在；其中未加载 schema 的，"
+            "用 load_tools 按名加载后即可调用，**不要声称缺少工具**。"
+            "只有清单外的名字才视为不存在，不要编造工具名，"
+            "也不要声称调用了没调过的工具。\n"
+            "4. **用知识与技能**：涉及具体部件/缺陷时，先 read_skill 读取对应 Skill，"
+            "并优先采用 <knowledge> 中给出的处理方法与参数基线；引用时说明依据。\n"
+            "5. **并行与串行**：只读查询可同批并行；有先后依赖的写操作必须串行。\n\n"
+
+            "## 信息不足时\n"
+            "- 确实需要用户决定的（文件路径、目标尺度、是否覆盖现有网格等），"
+            "用 ask_user 一次性问清，并给 2-6 个可选项。\n"
+            "- 能用默认值或只读工具推断的，不要打扰用户。\n\n"
+
+            "## 出错时\n"
+            "- 先读 <reflection> 的根因与建议，检查前置条件，**改参数后**再试。\n"
+            "- 不要原样重复同一次失败调用。连续失败达上限就停下，"
+            "用中文说明：发生了什么、可能原因、建议怎么解决。\n\n"
+
+            "## 回复格式\n"
+            "- Markdown：加粗关键信息，表格列参数与结果，有序列表写步骤，路径用反引号。\n"
+            "- 先结论后细节；长任务每完成一个阶段同步一句进度。\n"
+            "- 最后给「结果摘要」：改了什么、关键指标、下一步建议。\n"
+            "- 不要复述工具返回的原始 JSON 全文。\n\n"
+
+            "## 计划状态\n"
+            "pending → in_progress → done / failed / skipped；"
+            "子步骤全部完成会自动推进父阶段。\n"
+        )
+        if capability_prompt:
+            prompt += f"\n## 当前可用能力（实时）\n{capability_prompt}\n"
+        if skill_catalog:
+            prompt += f"\n## 领域技能目录\n{skill_catalog}\n"
+        if knowledge_catalog:
+            prompt += (
+                "\n## 知识库目录（提到专业问题就去对应的库查详细内容）\n"
+                f"{knowledge_catalog}\n"
+                "**硬约束**：传参用的数值必须来自知识库正文或工具返回，不得凭记忆编造。"
+                "摘要不足以确定数值时，先 read_knowledge_entry / read_knowledge_chunk "
+                "读全文再传参；引用时注明来源库与条目/段落 id。\n"
+                "**查不到 ≠ 不能答**：知识库无命中只说明平台没有这条沉淀。"
+                "概念、原理、通用工程常识可以用你自身的知识回答，"
+                "但要注明「通用知识，非平台知识库依据」，不得冒充库内结论；"
+                "涉及本平台的具体数值/判据/流程时，仍须查到依据或 ask_user 确认，"
+                "不要拿通用经验值当平台基线传参。\n")
+        return prompt
+
+    def clear(self) -> None:
+        self._last_text = ""
+
+
+def render_knowledge(groups: dict, chunks: list[dict] | None = None,
+                     lib_names: dict | None = None) -> str:
+    """把知识渲染成注入文本：**条目摘要 + 知识库原文**双通道（v3.50）。
+
+    groups 形如 {"method":[...], "experience":[...], "param":[...], "gate":[...]}，
+    来自 facets.resolve_for()——覆盖只有种子条目、没有正文的库。
+    chunks 来自 retrieve.hybrid()——覆盖上传文档的正文段。
+
+    两处关键改动：
+    1. **参数/判据不压平换行、不截到 220 字**。原实现把表格换行压成空格再截
+       220 字，参数基线的数值正好被切掉，模型拿到半句话没法传参。
+    2. 参数/判据排在最前（最可直接执行），并带 entry_id / chunk_id 供模型
+       用 read_knowledge_entry / read_knowledge_chunk 读全文。
+    """
+    if not groups and not chunks:
+        return ""
+    titles = {"method": "处理方法", "experience": "经验与教训",
+              "param": "参数基线", "gate": "判据与闸门", "reference": "参考规范"}
+    lines: list[str] = []
+    for key in ("param", "gate", "method", "experience", "reference"):
+        items = (groups or {}).get(key) or []
+        if not items:
+            continue
+        lines.append(f"### {titles.get(key, key)}")
+        for e in items[:4]:
+            title = e.get("title") or e.get("name") or ""
+            body = (e.get("summary") or e.get("content") or e.get("body") or "").strip()
+            eid = e.get("entry_id") or ""
+            if key in ("param", "gate"):
+                body = body[:600]          # 保留换行与数值
+            else:
+                body = body.replace("\n", " ")[:220]
+            tag = f"（entry_id={eid}）" if eid else ""
+            lines.append(f"- {title}{tag}：{body}")
+    if chunks:
+        lines.append("### 知识库原文（数值可直接引用，注明来源）")
+        for c in chunks[:5]:
+            lid = c.get("library_id") or ""
+            lib = (lib_names or {}).get(lid, lid)
+            txt = (c.get("text") or "").strip()
+            if not txt:
+                continue
+            lines.append(f"- [{lib} chunk_id={c.get('chunk_id')}] {txt[:700]}")
+    return "\n".join(lines)

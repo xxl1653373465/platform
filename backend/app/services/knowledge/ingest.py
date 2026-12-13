@@ -1,0 +1,156 @@
+﻿from __future__ import annotations
+import json, re, zipfile
+from pathlib import Path
+from ...core.config import DATA_DIR
+from ...core.db import uid
+from ...core import events
+from ...core.errors import err
+from ...repo import knowledge_repo
+from . import vector_store
+
+MAX_CHARS = 400000
+
+
+def _emit(lib, file_id, step, percent, error=None):
+    knowledge_repo.update_ingest_progress(file_id, step, percent, error or "")
+    events.publish("ingest.progress", {"library_id": lib, "file_id": file_id, "step": step,
+                                       "percent": percent, "error": error}, producer="KnowledgeIngest")
+
+
+def parse_file(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        from pypdf import PdfReader
+        reader = PdfReader(str(path))
+        return "\n".join((p.extract_text() or "") for p in reader.pages)
+    if suffix == ".docx":
+        try:
+            with zipfile.ZipFile(path) as z:
+                xml = z.read("word/document.xml").decode("utf-8", errors="ignore")
+            xml = re.sub(r"</w:p>", "\n", xml)
+            return re.sub(r"<[^>]+>", "", xml)
+        except Exception:
+            pass
+    raw = path.read_bytes()
+    for enc in ("utf-8", "utf-8-sig", "gbk", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except Exception:
+            continue
+    return raw.decode("utf-8", errors="ignore")
+
+
+def chunk_text(text: str, chunk_size: int = 512, strategy: str = "semantic",
+               overlap: int | None = None) -> list[str]:
+    """按库级配置切块（v3.23 #65）。
+
+    strategy:
+      fixed     —— 固定字符窗口滑动（最朴素，长度整齐）
+      paragraph —— 先按空行切段，短段合并到接近窗口、长段再硬切（保住段落语义）
+      semantic  —— 默认；在窗口内尽量落在句末/换行处断开，避免把一句话劈两半
+    overlap 不传时沿用老口径 chars//8，保证既有调用方行为完全不变。
+    """
+    text = re.sub(r"\r\n?", "\n", text or "").strip()
+    if not text:
+        return []
+    chars = max(120, int(chunk_size * 1.4))
+    ov = max(0, int(overlap)) if overlap is not None else max(20, chars // 8)
+    ov = min(ov, chars - 1)          # 重叠必须小于窗口，否则死循环
+    if strategy == "paragraph":
+        paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+        out, buf = [], ""
+        for p in paras:
+            if buf and len(buf) + len(p) + 1 > chars:
+                out.append(buf)
+                buf = p
+            else:
+                buf = (buf + "\n" + p) if buf else p
+            while len(buf) > chars:      # 单段超长再硬切
+                out.append(buf[:chars])
+                buf = buf[chars - ov:] if ov else buf[chars:]
+        if buf:
+            out.append(buf)
+        return out
+    out, i = [], 0
+    while i < len(text):
+        end = min(i + chars, len(text))
+        if strategy == "semantic" and end < len(text):
+            # 在窗口后 30% 区间里找最后一个句末/换行，尽量不劈开句子
+            lo = i + int(chars * 0.7)
+            seg = text[lo:end]
+            cut = max(seg.rfind("。"), seg.rfind("！"), seg.rfind("？"),
+                      seg.rfind("\n"), seg.rfind(". "), seg.rfind("; "))
+            if cut >= 0:
+                end = lo + cut + 1
+        piece = text[i:end].strip()
+        if piece:
+            out.append(piece)
+        if end >= len(text):
+            break
+        i = max(i + 1, end - ov)
+    return out
+
+
+def ingest_file(library_id: str, filename: str, raw: bytes, scope: str, chunk_size: int,
+                tags: list[str] | None = None, file_id: str | None = None) -> dict:
+    """入库。file_id 可由调用方预先指定（流式上传要按 file_id 过滤进度事件）；
+    不传则内部生成，老调用方行为完全不变。"""
+    lib = knowledge_repo.get_library(library_id)
+    if not lib:
+        raise err("NOT_FOUND", "知识库不存在")
+    fid = file_id or uid("f-")
+    dest_dir = DATA_DIR / "knowledge" / library_id
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^\w.\-\u4e00-\u9fff]+", "_", filename)[:80]
+    dest = dest_dir / f"{fid}_{safe}"
+    dest.write_bytes(raw)
+    knowledge_repo.insert_ingest_file(fid, library_id, filename, scope, chunk_size, str(dest))
+    _emit(library_id, fid, "uploaded", 5)
+    try:
+        text = parse_file(dest)[:MAX_CHARS]
+        knowledge_repo.set_ingest_text_len(fid, len(text))
+        _emit(library_id, fid, "parsed", 30)
+        # v3.23 #65：分块策略/大小/重叠取**库级配置**（新建知识库弹窗里选的）。
+        # 老库这些列为空时退回默认，行为与改造前一致。
+        chunks = chunk_text(text,
+                            int(lib.get("chunk_size") or chunk_size),
+                            lib.get("chunk_strategy") or "semantic",
+                            int(lib["chunk_overlap"]) if lib.get("chunk_overlap") is not None else None)
+        if not chunks:
+            raise ValueError("文件解析后为空")
+        # 库级向量模型：建库时选定（local-bge 或配置中心远程 embedding），
+        # 每个 chunk 记录所用模型，检索时按模型分空间，绝不混检。
+        embed_model = lib.get("embed_model") or "local-bge"
+        fts_rows = []
+        ids = []
+        for i, ch in enumerate(chunks):
+            cid = knowledge_repo.insert_chunk(fid, i, ch, max(1, len(ch) // 2), library_id, embed_model)
+            ids.append(cid)
+            fts_rows.append((cid, library_id, ch))
+        knowledge_repo.insert_fts_row(fts_rows[0])
+        for row in fts_rows[1:]:
+            knowledge_repo.insert_fts_row(row)
+        _emit(library_id, fid, "chunked", 55)
+        ok = 0
+        for i, (cid, ch) in enumerate(zip(ids, chunks)):
+            if vector_store.upsert(cid, library_id, tags or [], ch, model_id=embed_model):
+                ok += 1
+            if (i + 1) % 8 == 0 or i == len(chunks) - 1:
+                _emit(library_id, fid, "vectorized", round(55 + 40 * (i + 1) / len(chunks), 1))
+        summary = re.sub(r"\s+", " ", text[:500])
+        entry_id = uid("ke-")
+        knowledge_repo.insert_uploaded_entry(entry_id, library_id, Path(filename).stem, summary,
+                                             json.dumps(tags or [], ensure_ascii=False),
+                                             f"上传文件：{filename}", scope, "当前用户", "气动组", "",
+                                             lib.get("domain") or "知识库", "", "")
+        docs = knowledge_repo.count_entries(library_id)
+        vectors = knowledge_repo.count_chunks(library_id)
+        knowledge_repo.set_library_counts(library_id, docs, vectors)
+        _emit(library_id, fid, "ready", 100)
+        if ok == 0:
+            knowledge_repo.set_ingest_error(fid, "向量通道不可用，已写入 FTS 降级索引")
+        return {"file_id": fid, "library_id": library_id, "chunks": len(chunks), "vectors": ok,
+                "entry_id": entry_id, "step": "ready", "degraded": ok == 0}
+    except Exception as exc:
+        _emit(library_id, fid, "error", 0, str(exc))
+        raise err("VECTOR_INGEST_FAILED", f"入库失败：{exc}") from exc
