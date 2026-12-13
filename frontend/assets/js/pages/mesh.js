@@ -17,11 +17,11 @@
    ============================================================ */
 import {
   get, post, patch, esc, toast, modal, confirmBox, state, onEvent, onCleanup,
-  fmtTime, go, rerender, icon, mountListPagers, resetPager,
+  fmtTime, go, rerender, icon, mountListPagers, resetPager, defaultPath,
 } from '../core.js';
 import {
   wizard, graphEvidence, failureCardHTML, bindFailure,
-  applyGates, confBar, spark, empty,
+  applyGates, confBar, spark, empty, mdToHtml,
 } from '../ui.js';
 import { STAGES, STAGE_KEYS, stageIdx, STRATEGY, FARFIELD, DOMAIN_COLOR, dc, domStyle, DEMO_DIR, GEO_CHOICES, fmtSize, num, chip, nowHM, stChip } from './mesh-common.js';
 import { makeParts } from './mesh-parts.js';
@@ -278,7 +278,7 @@ export default async function (q) {
           <div class="form-grid-3">
             <label class="field span2"><span>模型所在文件夹</span><select class="select" id="ms-inf-model">
               ${(dirs.items || []).map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('') || '<option value="">暂无训练模型，请先训练</option>'}</select></label>
-            <label class="field span2"><span>数据集目录</span><input class="input" id="ms-inf-dataset" value="${esc(String.raw`E:\气动\智能平台\data\datasets\missile`)}"></label>
+            <label class="field span2"><span>数据集目录</span><input class="input" id="ms-inf-dataset" value="${esc(defaultPath('datasets_dir', 'data/datasets/missile'))}"></label>
             <label class="field"><span>范围</span><select class="select" id="ms-inf-scope"><option>全部图片</option><option>当前子目录</option></select></label>
           </div>
           <div class="toolbar mt8"><button class="btn small primary" type="button" id="ms-inf-run" data-gate="train">开始批量推理</button>
@@ -299,23 +299,81 @@ export default async function (q) {
     html,
     tab: active,
     async mount(root) {
-      const $ = s => root.querySelector(s);
+      // 优先查当前页 root；对于被活体搬运到 #modals 的单 id 容器，回退 document.getElementById，
+      // 防止弹窗打开期间训练进度/日志/版本等局部刷新静默失效。
+      const $ = s => root.querySelector(s) || (typeof s === 'string' && s[0] === '#' && !/[\s>+~[,]/.test(s) ? document.getElementById(s.slice(1)) : null);
       const $$ = s => [...root.querySelectorAll(s)];
       const setHTML = (id, h) => { const el = $('#' + id); if (el) el.innerHTML = h; };
       const setText = (id, t) => { const el = $('#' + id); if (el) el.textContent = t; };
       const switchTab = key => { const b = root.querySelector(`[data-tab="${key}"]`); if (b) b.click(); };
-      /* 局部重渲染：拉最新会话后重绘，不用 location.reload（会打断 SSE） */
-      async function reloadTask() {
-        if (!D.taskId) return;
+      /* 局部重渲染：拉最新会话后重绘，不用 location.reload（会打断 SSE）。
+         带单飞互斥与 SSE 防抖合并，避免 8 阶段 SSE 突发触发上百次并发 GET 风暴。 */
+      let _reloading = false;
+      let _reloadPending = false;
+      let _reloadNeedList = false;
+      let _reloadTimer = null;
+      let _meshUnmounted = false;
+      onCleanup(() => {
+        _meshUnmounted = true;
+        if (_reloadTimer) { clearTimeout(_reloadTimer); _reloadTimer = null; }
+      });
+      async function reloadTask(withList = true) {
+        if (!D.taskId || _meshUnmounted) return;
+        if (_reloading) {
+          _reloadPending = true;
+          if (withList) _reloadNeedList = true;
+          return;
+        }
+        _reloading = true;
+        const tid = D.taskId;
         try {
-          D.detail = await get('/tasks/' + D.taskId);
-          D.versions = await get(`/tasks/${D.taskId}/versions`).catch(() => ({ items: [], current: '' }));
+          const [detail, versions, t] = await Promise.all([
+            get('/tasks/' + encodeURIComponent(tid)),
+            get(`/tasks/${encodeURIComponent(tid)}/versions`).catch(() => ({ items: [], current: '' })),
+            withList ? get('/tasks?size=50').catch(() => null) : Promise.resolve(null),
+          ]);
+          if (_meshUnmounted || D.taskId !== tid) return;
+          D.detail = detail;
+          D.versions = versions;
           if (!D.resultVersion || !D.versions.items.some(v => v.version === D.resultVersion)) D.resultVersion = D.versions.current;
-          D.failure = D.detail.status === 'failed' ? await get(`/tasks/${D.taskId}/failure`).catch(() => null) : null;
-          const t = await get('/tasks?size=50').catch(() => null);
+          D.failure = D.detail.status === 'failed'
+            ? await get(`/tasks/${encodeURIComponent(tid)}/failure`).catch(() => null)
+            : null;
+          if (_meshUnmounted || D.taskId !== tid) return;
           if (t) { tasks.length = 0; tasks.push(...(t.items || [])); state.tasks = tasks; }
+          else {
+            const idx = tasks.findIndex(x => x.task_id === tid);
+            if (idx >= 0) tasks[idx] = { ...tasks[idx], status: detail.status, progress: detail.progress, updated_at: detail.updated_at };
+          }
           renderTasks(); renderDetail(); renderProgress(); renderResult(); renderBadges();
         } catch (e) { /* 任务可能已被清理，静默 */ }
+        finally {
+          _reloading = false;
+          if (_reloadPending && !_meshUnmounted) {
+            const needList = _reloadNeedList;
+            _reloadPending = false;
+            _reloadNeedList = false;
+            reloadTask(needList);
+          }
+        }
+      }
+      function scheduleReloadTask(immediate = false, withList = false) {
+        if (_meshUnmounted || !D.taskId) return;
+        if (withList) _reloadNeedList = true;
+        if (immediate) {
+          if (_reloadTimer) { clearTimeout(_reloadTimer); _reloadTimer = null; }
+          const needList = _reloadNeedList || withList;
+          _reloadNeedList = false;
+          reloadTask(needList);
+          return;
+        }
+        if (_reloadTimer) return;
+        _reloadTimer = setTimeout(() => {
+          _reloadTimer = null;
+          const needList = _reloadNeedList;
+          _reloadNeedList = false;
+          reloadTask(needList);
+        }, 250);
       }
 
       /* ================= 顶部流程条 / 回环 ================= */
@@ -593,8 +651,9 @@ export default async function (q) {
         evtList.unshift(ev);
         while (evtList.length > 60) evtList.pop();
         renderEvents();
-        // 阶段/任务事件到达时刷新详情与进度（不重拉列表，避免抖动）
-        if (/^task\.(stage|progress|completed|failed|gate)/.test(ev.event_type)) reloadTask();
+        // 阶段/任务事件到达时防抖合并刷新详情与进度；终态立即全量刷新
+        if (/^task\.(completed|failed)$/.test(ev.event_type)) scheduleReloadTask(true, true);
+        else if (/^task\.(stage|progress|gate)/.test(ev.event_type)) scheduleReloadTask(false, false);
       }
       function renderEvents() {
         const p = ev => ev.payload || {};
@@ -759,44 +818,17 @@ export default async function (q) {
         } catch (e) { toast(esc(e.message), 'err'); }
       }
 
-      /* 极简 Markdown 渲染（报告只有标题/段落/表格/代码，无外部依赖） */
-      function mdToHTML(md) {
-        const lines = String(md || '').split(/\r?\n/);
-        const out = [];
-        let tbl = null;
-        const inline = s => esc(s)
-          .replace(/`([^`]+)`/g, '<code>$1</code>')
-          .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
-        for (const ln of lines) {
-          if (/^\|/.test(ln)) {
-            const cells = ln.split('|').slice(1, -1).map(x => x.trim());
-            if (cells.every(c => /^:?-{2,}:?$/.test(c))) continue;
-            if (!tbl) { tbl = []; out.push('<table class="table-v3">'); }
-            const tag = tbl.length ? 'td' : 'th';
-            if (!tbl.length) out.push('<thead>');
-            out.push('<tr>' + cells.map(c => `<${tag}>${inline(c)}</${tag}>`).join('') + '</tr>');
-            if (!tbl.length) { out.push('</thead><tbody>'); tbl.push('head'); }
-            continue;
-          }
-          if (tbl) { out.push('</tbody></table>'); tbl = null; }
-          if (/^#\s/.test(ln)) out.push(`<h2>${inline(ln.slice(2))}</h2>`);
-          else if (/^##\s/.test(ln)) out.push(`<h3>${inline(ln.slice(3))}</h3>`);
-          else if (/^>\s?/.test(ln)) out.push(`<div class="banner blue" style="margin:8px 0">${inline(ln.replace(/^>\s?/, ''))}</div>`);
-          else if (ln.trim()) out.push(`<p>${inline(ln)}</p>`);
-        }
-        if (tbl) out.push('</tbody></table>');
-        return out.join('');
-      }
       async function loadReport() {
         const box = $('#ms-report');
         if (!box) return;
         box.innerHTML = empty('加载报告中…');
         try {
-          const r = await get(`/tasks/${D.taskId}/report${D.resultVersion ? '?version=' + encodeURIComponent(D.resultVersion) : ''}`);
-          const body = mdToHTML(r.content);
+          const r = await get(`/tasks/${encodeURIComponent(D.taskId)}/report${D.resultVersion ? '?version=' + encodeURIComponent(D.resultVersion) : ''}`);
+          // 统一复用 ui.js 的 mdToHtml（含 XSS 转义、表格/代码块/链接修复），移除重复 Markdown 解析器
+          const body = mdToHtml(r.content);
           const meta = `<div class="meta"><span>任务 ${esc(D.taskId)} · 版本 ${esc(r.version)}</span>
             <span class="mono">${esc(r.md_path)}</span></div>`;
-          box.innerHTML = `<div class="report-doc">${meta}${body}<div class="stamp">可追溯 · 已生成</div></div>
+          box.innerHTML = `<div class="report-doc">${meta}<div class="md">${body}</div><div class="stamp">可追溯 · 已生成</div></div>
             <div class="toolbar mt8"><a class="btn tiny" href="${esc(r.download_url)}">下载 Markdown</a></div>`;
         } catch (e) {
           box.innerHTML = `<div class="banner">${icon('alert', 14)}<div>${esc(e.message)}（${esc(e.code || '')}）</div></div>`;
@@ -1057,8 +1089,8 @@ export default async function (q) {
       parts.renderPart(); renderTasks(); renderDetail(); renderProgress(); renderResult(); renderModelsTab(); renderBadges();
       applyGates(root);
 
-      /* 历史事件回填：优先后端事件表，再合并本次 SSE 缓存 */
-      const hist = await get(`/tasks/${D.taskId}/events`).catch(() => ({ items: [] }));
+      /* 历史事件回填：优先后端事件表，再合并本次 SSE 缓存（无当前任务时跳过请求） */
+      const hist = D.taskId ? await get(`/tasks/${encodeURIComponent(D.taskId)}/events`).catch(() => ({ items: [] })) : { items: [] };
       const merged = [...(hist.items || []), ...state.events.filter(e => e.correlation_id === D.taskId)];
       const seen = new Set();
       merged.filter(e => e.correlation_id === D.taskId && !seen.has(e.seq) && seen.add(e.seq))

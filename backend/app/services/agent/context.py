@@ -58,10 +58,10 @@ class SmartContext:
         remaining = self.max_chars
 
         # 1. 计划快照（最高优先级；超预算时保留「当前焦点」行）
-        if planner is not None and planner.plan:
+        if planner is not None and planner.plan and remaining > 0:
             snap = planner.render_plan_snapshot()
             if snap:
-                budget = min(BUDGET_PLAN, remaining)
+                budget = max(0, min(BUDGET_PLAN, remaining))
                 if len(snap) > budget:
                     lines = snap.split("\n")
                     idx = next((i for i, ln in enumerate(lines) if "当前焦点" in ln), -1)
@@ -70,43 +70,46 @@ class SmartContext:
                     if len(snap) > budget:
                         snap = snap[:budget] + "\n..."
                 parts.append(snap)
-                remaining -= len(snap)
+                remaining = max(0, remaining - len(snap))
 
         # 2. 内部工具输出（read_skill 读到的 Skill 正文、计划操作回执）
         #    有知识/记忆时先预留保底额度，避免 Skill 正文把参数基线挤掉。
-        if internal_outputs:
+        if internal_outputs and remaining > 0:
             reserve = (KNOWLEDGE_FLOOR if knowledge_results else 0) + \
                       (MEMORY_FLOOR if memory_hints else 0)
-            budget = min(BUDGET_OUTPUTS, max(0, remaining - reserve))
-            text = internal_outputs[:budget]
+            budget = max(0, min(BUDGET_OUTPUTS, max(0, remaining - reserve)))
+            text = internal_outputs[:budget] if budget > 0 else ""
             if text:
                 parts.append(text)
-                remaining -= len(text)
+                remaining = max(0, remaining - len(text))
 
         # 3. 反思结论（全成功时 render 返回空串，不占预算）
-        if reflection_results:
+        if reflection_results and remaining > 0:
             loop = reflection_loop or ReflectionLoop(enabled=True)
             text = loop.render_reflection_context(reflection_results)
             if text:
-                budget = min(BUDGET_REFLECTION, remaining)
+                budget = max(0, min(BUDGET_REFLECTION, remaining))
                 if len(text) > budget:
                     text = text[:budget] + "\n..."
-                parts.append(text)
-                remaining -= len(text)
+                if budget > 0:
+                    parts.append(text)
+                    remaining = max(0, remaining - len(text))
 
         # 4. 知识库（平台 facets 的四组结构化知识）
-        if knowledge_results:
-            budget = min(BUDGET_KNOWLEDGE, remaining)
-            text = f"<knowledge>\n{knowledge_results[:budget]}\n</knowledge>"
-            parts.append(text)
-            remaining -= len(text)
+        if knowledge_results and remaining > 0:
+            budget = max(0, min(BUDGET_KNOWLEDGE, remaining))
+            if budget > 0:
+                text = f"<knowledge>\n{knowledge_results[:budget]}\n</knowledge>"
+                parts.append(text)
+                remaining = max(0, remaining - len(text))
 
         # 5. 长期记忆
-        if memory_hints:
-            budget = min(BUDGET_MEMORY, remaining)
-            text = f"<memory>\n{memory_hints[:budget]}\n</memory>"
-            parts.append(text)
-            remaining -= len(text)
+        if memory_hints and remaining > 0:
+            budget = max(0, min(BUDGET_MEMORY, remaining))
+            if budget > 0:
+                text = f"<memory>\n{memory_hints[:budget]}\n</memory>"
+                parts.append(text)
+                remaining = max(0, remaining - len(text))
 
         # 6. 进度提示
         if tool_calls_count > 0 and remaining > BUDGET_PROGRESS:
@@ -231,3 +234,47 @@ def render_knowledge(groups: dict, chunks: list[dict] | None = None,
                 continue
             lines.append(f"- [{lib} chunk_id={c.get('chunk_id')}] {txt[:700]}")
     return "\n".join(lines)
+
+
+def prune_messages_for_window(
+    messages: list[dict],
+    max_chars: int = 80000,
+    keep_recent_tool_results: int = 6,
+    folded_tool_chars: int = 400,
+) -> list[dict]:
+    """按上下文窗口字符预算折叠早期过长 role=tool 回执，保持 tool_calls↔tool 配对完整。
+
+    仅返回新列表与浅拷贝消息，绝不原地修改 session.history。
+    """
+    if not messages or max_chars <= 0:
+        return list(messages)
+
+    def _msg_len(m: dict) -> int:
+        c = m.get("content")
+        n = len(c) if isinstance(c, str) else len(str(c or ""))
+        tc = m.get("tool_calls")
+        if tc:
+            n += len(str(tc))
+        return n
+
+    total = sum(_msg_len(m) for m in messages)
+    if total <= max_chars:
+        return messages
+
+    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    protected = set(tool_indices[-keep_recent_tool_results:]) if keep_recent_tool_results > 0 else set()
+    out = list(messages)
+    for i in tool_indices:
+        if total <= max_chars:
+            break
+        if i in protected:
+            continue
+        content = out[i].get("content")
+        if not isinstance(content, str) or len(content) <= folded_tool_chars + 80:
+            continue
+        head = content[: folded_tool_chars // 2]
+        tail = content[-(folded_tool_chars // 2) :]
+        folded = f"[已折叠早期工具回执，原文 {len(content)} 字符]\n{head}\n...\n{tail}"
+        total -= len(content) - len(folded)
+        out[i] = {**out[i], "content": folded}
+    return out

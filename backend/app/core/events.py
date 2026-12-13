@@ -1,35 +1,47 @@
 ﻿from __future__ import annotations
-import json, threading
+import asyncio, json, threading
 from typing import Any
-from .db import execute, one, query, now, uid
+from .db import execute, one, query, now, uid, transaction
 
 _cond = threading.Condition()
 _seq_cache = {"seq": 0}
-
-
-def _next_seq() -> int:
-    with _cond:
-        row = one("SELECT COALESCE(MAX(seq),0) s FROM domain_event") or {"s": 0}
-        seq = int(row["s"]) + 1
-        _seq_cache["seq"] = seq
-        return seq
+# 纯异步 SSE 等待者集合：(event_loop, asyncio.Event)，由 publish() 跨线程唤醒，0 同步线程池占用
+_async_waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
 
 
 def publish(event_type: str, payload: dict | None = None, *, correlation_id: str | None = None,
             producer: str = "PlatformAPI", node_id: str | None = None, causation_id: str | None = None) -> dict:
-    seq = _next_seq()
+    # 将取号 MAX(seq)+1 与 INSERT 放入同一事务（db._lock 串行化），
+    # 彻底消除并发发布触发 UNIQUE(seq) 冲突及 _cond/db._lock 交叉死锁风险。
+    occurred = now()
+    event_id = uid("ev-")
+    pl = payload or {}
+    pl_json = json.dumps(pl, ensure_ascii=False)
+    corr = correlation_id or ""
+    caus = causation_id or ""
+    node = node_id or ""
+    with transaction():
+        row = one("SELECT COALESCE(MAX(seq),0) s FROM domain_event") or {"s": 0}
+        seq = int(row["s"]) + 1
+        execute("""INSERT INTO domain_event(event_id,seq,event_type,producer_id,producer_name,node_id,
+                   correlation_id,causation_id,payload,occurred_at) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (event_id, seq, event_type, "", producer, node, corr, caus, pl_json, occurred))
     ev = {
-        "event_id": uid("ev-"), "seq": seq, "type": event_type,
-        "occurred_at": now(), "producer": producer,
-        "correlation_id": correlation_id or "", "causation_id": causation_id or "",
-        "node_id": node_id or "", "payload": payload or {},
+        "event_id": event_id, "seq": seq, "type": event_type,
+        "occurred_at": occurred, "producer": producer,
+        "correlation_id": corr, "causation_id": caus,
+        "node_id": node, "payload": pl,
     }
-    execute("""INSERT INTO domain_event(event_id,seq,event_type,producer_id,producer_name,node_id,
-               correlation_id,causation_id,payload,occurred_at) VALUES(?,?,?,?,?,?,?,?,?,?)""",
-            (ev["event_id"], seq, event_type, "", producer, ev["node_id"], ev["correlation_id"],
-             ev["causation_id"], json.dumps(ev["payload"], ensure_ascii=False), ev["occurred_at"]))
     with _cond:
+        if seq > _seq_cache["seq"]:
+            _seq_cache["seq"] = seq
         _cond.notify_all()
+        waiters = list(_async_waiters)
+    for loop, aev in waiters:
+        try:
+            loop.call_soon_threadsafe(aev.set)
+        except Exception:
+            pass
     return ev
 
 
@@ -62,6 +74,24 @@ def wait_for_change(last_seq: int, timeout: float = 0.8) -> None:
     with _cond:
         if _seq_cache["seq"] <= last_seq:
             _cond.wait(timeout)
+
+
+async def async_wait_for_change(last_seq: int, timeout: float = 5.0) -> None:
+    """纯异步等待新事件（0 同步工作线程占用，由 publish() 经 call_soon_threadsafe 即时唤醒）。"""
+    loop = asyncio.get_running_loop()
+    aev = asyncio.Event()
+    pair = (loop, aev)
+    with _cond:
+        if _seq_cache["seq"] > last_seq:
+            return
+        _async_waiters.add(pair)
+    try:
+        await asyncio.wait_for(aev.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        pass
+    finally:
+        with _cond:
+            _async_waiters.discard(pair)
 
 
 def sse_frame(ev: dict) -> str:

@@ -18,6 +18,7 @@ NAME = "legacy_repair"
 def upgrade(c) -> None:
     # 旧行只有 note 文本（格式「人工修复 <文件> · <缺陷名> · <方法1>/<方法2>；<备注>」），
     # 按该格式反解出 file/type/methods，解不出的留空由前端兜底显示。
+    migrated_mf = False
     try:
         from app.services import defect_catalog as _dc
         for r in c.execute("SELECT * FROM defect_round WHERE round_id LIKE 'MF-%'").fetchall():
@@ -51,8 +52,13 @@ def upgrade(c) -> None:
             methods = [x.strip() for x in seg[2].split("/") if x.strip()] if len(seg) >= 3 else []
             c.execute("UPDATE defect_manual_fix SET file=?,type=?,methods_json=? WHERE fix_id=?",
                       (fname, tkey, json.dumps(methods, ensure_ascii=False), d["fix_id"]))
+        migrated_mf = True
     except Exception:
-        pass
-    c.execute("DELETE FROM defect_round WHERE round_id NOT LIKE 'dr-r%'")
+        # 搬迁失败绝不删 MF-* 原始行，防止历史人工修复记录永久丢失
+        migrated_mf = False
+    if migrated_mf:
+        c.execute("DELETE FROM defect_round WHERE round_id NOT LIKE 'dr-r%'")
+    else:
+        c.execute("DELETE FROM defect_round WHERE round_id NOT LIKE 'dr-r%' AND round_id NOT LIKE 'MF-%'")
     c.execute("UPDATE base_model SET version=substr(version, instr(version, ':') + 1) "
               "WHERE instr(version, ':') > 0")

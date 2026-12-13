@@ -2,9 +2,9 @@ from __future__ import annotations
 import hashlib, shutil
 from pathlib import Path
 from fastapi import APIRouter, Request
-from ..core.config import DATA_DIR, GRIDSTAR_AGENT_ROOT
+from ..core.config import DATA_DIR, GRIDSTAR_AGENT_ROOT, GS_ROOT
 from ..core.db import execute, query, now, uid
-from ..core.security import current_user, require
+from ..core.security import current_user, require, ensure_under_any, safe_path_under
 
 router = APIRouter(prefix="/api/v1", tags=["geometry"])
 
@@ -55,6 +55,7 @@ def geometry_import(body: dict, request: Request):
         p = Path(name)
         if not p.is_absolute():
             p = DEMO_DIR / name
+        p = ensure_under_any(p, (DEMO_DIR, DATA_DIR, GS_ROOT), label="几何文件")
         if not p.exists():
             out.append({**_meta(p), "imported": False, "error": "NOT_FOUND"})
             continue
@@ -75,6 +76,7 @@ def export_step(body: dict, request: Request):
         src = Path(name)
         if not src.is_absolute():
             src = DEMO_DIR / name
+        src = ensure_under_any(src, (DEMO_DIR, DATA_DIR, GS_ROOT), label="几何源文件")
         if not src.exists():
             rows.append({"source": str(src), "ok": False, "error": "NOT_FOUND"})
             continue
@@ -83,7 +85,7 @@ def export_step(body: dict, request: Request):
             out_name = f"clean_{stem}.step"
         else:
             out_name = src.name if src.suffix.lower() in (".step", ".stp") else f"{stem}.step"
-        out = EXPORT_DIR / out_name
+        out = safe_path_under(EXPORT_DIR, out_name, label="导出文件名")
         simulated = src.suffix.lower() not in (".step", ".stp")
         if simulated:
             out.write_text(

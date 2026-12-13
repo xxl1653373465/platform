@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from fastapi import APIRouter, Request
 import numpy as np
-from ..core.security import current_user, require
+from ..core.security import current_user, require, safe_path_under
 from ..core.db import now, uid
 from ..core.errors import err
 from ..core.config import DATA_DIR
@@ -123,7 +123,7 @@ def correct(rid: str, body: CorrectRequest, request: Request):
 
 
 def _append_label(row: dict):
-    d = DATA_DIR / "annotations" / row.get("domain", "mesh")
+    d = safe_path_under(DATA_DIR / "annotations", str(row.get("domain") or "mesh"), label="标注领域")
     d.mkdir(parents=True, exist_ok=True)
     with (d / "labels.jsonl").open("a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -191,10 +191,10 @@ def test_run(rid: str, request: Request):
     r = model_repo.get_run(rid)
     if not r or r["status"] != "completed":
         raise err("TRAINING_PARAM_INVALID", "训练未完成，不能测试")
-    out = train_svc.MODEL_ROOT / r["base_model"] / r["target_version"] / "weights.npz"
+    out = safe_path_under(train_svc.MODEL_ROOT, r["base_model"], r["target_version"], "weights.npz", label="模型权重")
     if not out.exists():
         raise err("MODEL_MISSING", "模型权重不存在")
-    z = np.load(out, allow_pickle=True)
+    z = np.load(out, allow_pickle=False)
     X, y, paths = train_svc._load_dataset(Path(r["dataset_dir"]))
     acc, f1, cm = train_svc._eval(X, y, z["W"], z["b"])
     failed = [str(p) for p in paths[:3]]
@@ -247,9 +247,13 @@ def datasets():
 
 
 @router.post("/datasets/demo")
-def make_demo(body: DemoDatasetRequest | None = None):
+def make_demo(body: DemoDatasetRequest | None = None, *, request: Request):
+    require(current_user(request), "train")
     b = body.model_dump(exclude_unset=True, by_alias=True) if body else {}
-    return train_svc.make_demo_dataset(int(b.get("n_per_class", 160)))
+    n = int(b.get("n_per_class", 160))
+    if not (1 <= n <= 1000):
+        raise err("VALIDATION_ERROR", "n_per_class 必须在 1..1000 之间")
+    return train_svc.make_demo_dataset(n)
 
 
 @router.post("/directories/pick")

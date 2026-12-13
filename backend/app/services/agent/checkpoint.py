@@ -84,6 +84,8 @@ def restore(session, ck_id: str = "") -> dict:
     row = agent_repo.get_checkpoint(ck_id) if ck_id else last(session.id)
     if not row:
         return {"ok": False, "message": "没有可用的断点快照", "turn": 0, "phase_id": ""}
+    if row.get("session_id") and row["session_id"] != session.id:
+        return {"ok": False, "message": "快照不属于当前会话，拒绝恢复", "turn": 0, "phase_id": ""}
     try:
         if row.get("plan_json"):
             session.planner.plan = session.planner._from_dict(json.loads(row["plan_json"]))

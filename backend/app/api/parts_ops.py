@@ -190,7 +190,7 @@ def parts_batch_state():
 @router.patch("/mesh/parts/batch")
 def parts_batch_patch(body: dict, request: Request):
     """勾选领域模型 / 数模、设置目录、复位会话。"""
-    current_user(request)  # 与 batch/run、judge 等工作流端点同口径：先解析身份
+    require(current_user(request), "train")
     s = _parts_batch_session()
     up = {}
     if "selected" in body:
@@ -267,6 +267,7 @@ def parts_batch_run(body: dict, request: Request):
     """批量 / 单个数模分部件识别（原型 runPartBatch）。
     file_ids 为空 → 跑所有已勾选数模；否则只跑指定数模。"""
     cu = current_user(request)
+    require(cu, "train")
     s = _parts_batch_session()
     if not s["selected"]:
         raise err("VALIDATION_ERROR", "未选择任何领域模型，无法识别")
@@ -304,6 +305,7 @@ def parts_batch_run(body: dict, request: Request):
 def parts_batch_judge(body: dict, request: Request):
     """逐数模人工判定（原型 pSetJudge）：ok / bad / fixed / none，再点同值 = 撤销。"""
     cu = current_user(request)
+    require(cu, "train")
     fid = body.get("file_id") or ""
     v = body.get("verdict") or ""
     if v not in ("ok", "bad", "fixed", "none"):
@@ -329,6 +331,7 @@ def parts_correct(body: dict, request: Request):
     """部件标注 / 纠正回流（原型 pAnnotate → 保存）：写 annotation_sample(domain='parts')。
     verdict: label(类别标错) / false(误检) / miss(漏检)。"""
     cu = current_user(request)
+    require(cu, "train")
     fid = body.get("file_id") or ""
     pname = body.get("part") or ""
     verdict = body.get("verdict") or "label"
@@ -486,6 +489,7 @@ def parts_annotate_launch(body: dict, request: Request):
     GridStar 未安装/启动失败时返回明确错误与降级建议，不伪报已调起。
     """
     cu = current_user(request)
+    require(cu, "train")
     from ..services import services_mgr
     fid = body.get("file_id") or ""
     s = _parts_batch_session()
@@ -532,6 +536,7 @@ def parts_annotate_launch(body: dict, request: Request):
 def parts_annotate_sync(body: dict, request: Request):
     """从 GridStar 读回分组，作为标注结果回填（部件标注的"保存"前半段）。"""
     cu = current_user(request)
+    require(cu, "train")
     fid = body.get("file_id") or ""
     s = _parts_batch_session()
     files = [dict(x) for x in s["files"]]
@@ -581,6 +586,7 @@ def parts_identify_incremental(body: dict, request: Request):
     只针对增量目标更新部件与置信度，结果并入会话。
     """
     cu = current_user(request)
+    require(cu, "train")
     s = _parts_batch_session()
     if not any(f.get("identified") for f in s["files"]):
         raise err("TASK_STATE_INVALID", "尚未执行分部件识别，请先做一次全量识别")
@@ -624,6 +630,7 @@ def parts_identify_incremental(body: dict, request: Request):
 def parts_again(body: dict, request: Request):
     """再识别一轮（原型 pt-again）：round+1，置信度按 pConf 每轮 +0.02，判定清零。"""
     cu = current_user(request)
+    require(cu, "train")
     s = _parts_batch_session()
     if not any(f.get("identified") for f in s["files"]):
         raise err("TASK_STATE_INVALID", "尚未执行分部件识别，无法再识别")
@@ -640,7 +647,7 @@ def parts_again(body: dict, request: Request):
 @router.post("/mesh/parts/batch/confirm")
 def parts_batch_confirm(body: dict | None = None, *, request: Request):
     """批量确认门控（原型 pt-confirm）：无待判定 / 无识别有误 / 无待标注部件，且有可见部件。"""
-    current_user(request)  # 确认闸门是工作流动作，与 judge/review 同口径解析身份
+    require(current_user(request), "train")
     s = _parts_batch_session()
     st = _parts_stats(s)
     if not st["identified_files"]:
@@ -686,7 +693,7 @@ _PART_COLS = {"model_path": "model_path", "domain": "domain", "judge": "judge",
 @router.patch("/mesh/parts/state")
 def parts_patch(body: dict, request: Request):
     """会话字段更新（前端复位 / 人工修正部件归属时使用）。"""
-    current_user(request)  # 与 identify/judge 等工作流端点同口径：先解析身份
+    require(current_user(request), "train")
     fields = {}
     for k, col in _PART_COLS.items():
         if k in body:
@@ -715,7 +722,7 @@ def _save_parts(model: str, domain: str, parts: list, raw_count: int,
 
 @router.post("/mesh/parts/identify")
 def parts_identify(body: dict, request: Request):
-    current_user(request)
+    require(current_user(request), "train")
     model = body.get("model_path") or ""
     domain = body.get("domain") or "missile"
 
@@ -768,6 +775,7 @@ def parts_identify(body: dict, request: Request):
 def parts_judge(body: dict, request: Request):
     """分部件人工判定门控：判「有误」才开放标注与内嵌训练。"""
     cu = current_user(request)
+    require(cu, "train")
     v = body.get("verdict") or ""
     if v not in ("ok", "bad"):
         raise err("VALIDATION_ERROR", "verdict 必须为 ok 或 bad")
@@ -780,7 +788,7 @@ def parts_judge(body: dict, request: Request):
 
 @router.post("/mesh/parts/confirm")
 def parts_confirm(body: dict | None = None, *, request: Request):
-    current_user(request)  # 确认闸门是工作流动作，与 judge/review 同口径解析身份
+    require(current_user(request), "train")
     s = _part_session()
     if not s["parts"]:
         raise err("TASK_STATE_INVALID", "尚未执行分部件识别，无法确认")

@@ -171,17 +171,48 @@ def delete_facet(fid: str) -> dict:
     return {"ok": True, "removed_tags": len(tids)}
 
 
+def _facet_subtree_entry_sets(rows: list[dict], pairs: list[dict]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """基于一次性拉取的标签表与有效 (tag_id, entry_id) 关联，在内存中计算各节点直连与含子孙去重条目集。"""
+    direct: dict[str, set[str]] = {}
+    for p in pairs:
+        direct.setdefault(p["tag_id"], set()).add(p["entry_id"])
+    children: dict[str, list[str]] = {}
+    for r in rows:
+        pid = r.get("parent_id")
+        if pid:
+            children.setdefault(pid, []).append(r["tag_id"])
+    memo: dict[str, set[str]] = {}
+
+    def collect(tid: str, visiting: set[str]) -> set[str]:
+        if tid in memo:
+            return memo[tid]
+        if tid in visiting:
+            return set(direct.get(tid, ()))
+        visiting.add(tid)
+        acc = set(direct.get(tid, ()))
+        for cid in children.get(tid, ()):
+            acc |= collect(cid, visiting)
+        visiting.remove(tid)
+        memo[tid] = acc
+        return acc
+
+    for r in rows:
+        collect(r["tag_id"], set())
+    return direct, memo
+
+
 def list_tags(facet_id: str = "") -> list[dict]:
+    """按维度取平铺标签列表；通过 2 次 SQL 批量聚合 entry_count 与 subtree_count，消除 2N 次查询。"""
     rows = facet_repo.list_tag_rows(facet_id)
+    pairs = facet_repo.tag_entry_pairs(facet_id)
+    direct, sub_sets = _facet_subtree_entry_sets(rows, pairs)
     for r in rows:
         r["aliases"] = json.loads(r.get("aliases") or "[]")
-        # 只统计**条目仍存在**的关联：条目被删后若 kb_entry_tag 残留孤儿行，
-        # 直接 COUNT 会让章节计数比 /kb/query 实际能取到的条数多（界面上表现为
-        # 「章节显示 12 条、点进去只有 11 条」）。这里与查询口径对齐。
-        r["entry_count"] = facet_repo.count_tag_entries(r["tag_id"])
-        # 平铺接口也给 subtree_count：分类详情卡用它显示「含子章节」的覆盖数，
-        # 缺这个字段时前端只能退化成 entry_count（不含子章节），口径会不一致。
-        r["subtree_count"] = _subtree_count(r["tag_id"])
+        tid = r["tag_id"]
+        # 只统计**条目仍存在**的关联（tag_entry_pairs 已 JOIN knowledge_entry），与 /kb/query 口径一致
+        r["entry_count"] = len(direct.get(tid, ()))
+        # 平铺接口也给 subtree_count：分类详情卡用它显示「含子章节」的覆盖数
+        r["subtree_count"] = len(sub_sets.get(tid, ()))
     return rows
 
 
@@ -196,8 +227,7 @@ def tag_tree(facet_id: str = "") -> list[dict]:
         out = []
         for t in by_parent.get(pid, []):
             t["children"] = build(t["tag_id"])
-            # 章节自身计数 + 所有子孙计数 = 该章节实际覆盖的条目数（去重）
-            t["subtree_count"] = _subtree_count(t["tag_id"])
+            # list_tags() 已算好 subtree_count，直接复用，不再重复跑 N 次递归 CTE
             out.append(t)
         return out
 
@@ -432,26 +462,30 @@ def view_entries(vid: str, search: str = "", limit: int = 200) -> dict:
         items = knowledge_repo.search_entries_by_ids(ids, f"%{search}%")
     else:
         items = knowledge_repo.entries_by_ids(ids, order_updated=True)
+    tags_map = facet_repo.entry_tags_of_many([e["entry_id"] for e in items])
     for e in items:
-        e["facets"] = entry_tags(e["entry_id"])
+        e["facets"] = tags_map.get(e["entry_id"], [])
     return {"view": {**v, "filters": filters}, "items": items, "total": len(items)}
 
 
 def facet_matrix() -> dict:
     """交叉统计矩阵：任意两个维度的条目分布，供界面「分类总览」热力表。
 
-    默认给 领域 × 性质，这是用户最关心的「哪个领域有多少失败教训」。
+    默认给 领域 × 性质，复用 4 次批量 SQL 在内存做子树归并并求交集，消除嵌套 N+1。
     """
-    def codes(fid: str) -> list[dict]:
-        return facet_repo.root_tags(fid)
-    rows_a, rows_b = codes("domain"), codes("nature")
+    dom_rows = facet_repo.list_tag_rows("domain")
+    nat_rows = facet_repo.list_tag_rows("nature")
+    _, dom_sets = _facet_subtree_entry_sets(dom_rows, facet_repo.tag_entry_pairs("domain"))
+    _, nat_sets = _facet_subtree_entry_sets(nat_rows, facet_repo.tag_entry_pairs("nature"))
+    rows_a = [r for r in dom_rows if not r.get("parent_id")]
+    rows_b = [r for r in nat_rows if not r.get("parent_id")]
     grid = []
     for a in rows_a:
-        row = {"code": a["code"], "name": a["name"], "cells": []}
-        for b in rows_b:
-            ia = set(_view_entry_ids({"domain": [a["code"]]}, limit=100000))
-            ib = set(_view_entry_ids({"nature": [b["code"]]}, limit=100000))
-            row["cells"].append({"code": b["code"], "name": b["name"], "count": len(ia & ib)})
+        ia = dom_sets.get(a["tag_id"], set())
+        row = {"code": a["code"], "name": a["name"], "cells": [
+            {"code": b["code"], "name": b["name"], "count": len(ia & nat_sets.get(b["tag_id"], set()))}
+            for b in rows_b
+        ]}
         grid.append(row)
     return {"rows": grid, "cols": [{"code": b["code"], "name": b["name"]} for b in rows_b]}
 
@@ -493,10 +527,13 @@ def resolve_for(domain: str = "", model: str = "", part: str = "", defect: str =
     q_strong = [t for t in q_terms if len(t) >= 3]
     q_weak = [t for t in q_terms if len(t) == 2]
 
+    # 一次批量拉取全部候选条目的分面标签，消除 score + 分组双轮循环中最高 800 次 N+1 SQL
+    tags_map = facet_repo.entry_tags_of_many([e["entry_id"] for e in items])
+
     def score(e: dict) -> int:
         blob = f"{e.get('title','')} {e.get('summary','')} {e.get('tags','')} {e.get('part','')}".lower()
         s = sum(2 for k in keys if k.lower() in blob)
-        tags = entry_tags(e["entry_id"])
+        tags = tags_map.get(e["entry_id"], [])
         s += sum(3 for t in tags if t["facet_id"] == "object" and any(k.lower() in (t["name"] + t["code"]).lower() for k in keys))
         if q_terms:
             s += sum(4 for t in q_strong if t in blob)
@@ -512,7 +549,7 @@ def resolve_for(domain: str = "", model: str = "", part: str = "", defect: str =
     # 这里每类各自保留 limit 条，保证四类都能注入。
     grouped: dict = {"method": [], "experience": [], "param": [], "gate": [], "reference": []}
     for e in items:
-        tags = entry_tags(e["entry_id"])
+        tags = tags_map.get(e["entry_id"], [])
         e["facets"] = tags
         e["match_score"] = scores.get(e["entry_id"], 0)
         nats = {t["code"] for t in tags if t["facet_id"] == "nature"}

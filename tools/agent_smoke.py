@@ -407,10 +407,10 @@ def test_recursive_import() -> None:
         check("资源清单可列出", cap.skill_resources(sid) == ["references/params.md"])
         r2 = tools_api.import_skills({"dir": str(root)}, req)
         check("递归导入同样幂等", r2["imported"] == 0 and r2["updated"] == 1)
-        content = tools_api.read_skill_resource(sid, "references/params.md")
+        content = tools_api.read_skill_resource(sid, "references/params.md", req)
         check("资源正文可读", "0.01mm" in content["content"])
         try:
-            tools_api.read_skill_resource(sid, "../../etc/passwd")
+            tools_api.read_skill_resource(sid, "../../etc/passwd", req)
             check("路径逃逸被拦截", False)
         except Exception as exc:
             check("路径逃逸被拦截", "非法" in str(exc) or "越出" in str(exc))

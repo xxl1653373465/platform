@@ -87,6 +87,17 @@ def list_tag_rows(facet_id: str = "") -> list[dict]:
     return query(sql, args)
 
 
+def tag_entry_pairs(facet_id: str = "") -> list[dict]:
+    """一次拉取有效 (tag_id, entry_id) 关联（JOIN knowledge_entry 排除孤儿），供批量聚合计数与矩阵计算。"""
+    if facet_id:
+        return query("""SELECT t.tag_id, t.entry_id FROM kb_entry_tag t
+                        JOIN kb_tag g ON g.tag_id=t.tag_id
+                        JOIN knowledge_entry e ON e.entry_id=t.entry_id
+                        WHERE g.facet_id=?""", (facet_id,))
+    return query("""SELECT t.tag_id, t.entry_id FROM kb_entry_tag t
+                    JOIN knowledge_entry e ON e.entry_id=t.entry_id""")
+
+
 def all_tags_ordered() -> list[dict]:
     return query("SELECT * FROM kb_tag ORDER BY facet_id, sort")
 
@@ -188,6 +199,27 @@ def entry_tags(entry_id: str) -> list[dict]:
                            g.code, g.parent_id, g.description
                     FROM kb_entry_tag t JOIN kb_tag g ON g.tag_id=t.tag_id
                     WHERE t.entry_id=? ORDER BY g.facet_id, g.sort""", (entry_id,))
+
+
+def entry_tags_of_many(entry_ids: list[str]) -> dict[str, list[dict]]:
+    """批量查多条知识条目的分面标签（500/批防超 SQLite 变量上限），消除 resolve_for/view_entries N+1。"""
+    uniq = list(dict.fromkeys(x for x in (entry_ids or []) if x))
+    if not uniq:
+        return {}
+    out: dict[str, list[dict]] = {eid: [] for eid in uniq}
+    for i in range(0, len(uniq), 500):
+        batch = uniq[i:i + 500]
+        rows = query(
+            f"""SELECT t.*, g.facet_id, g.name AS name, g.name AS tag_name,
+                       g.code, g.parent_id, g.description
+                FROM kb_entry_tag t JOIN kb_tag g ON g.tag_id=t.tag_id
+                WHERE t.entry_id IN ({_in(batch)})
+                ORDER BY g.facet_id, g.sort""",
+            batch,
+        )
+        for r in rows:
+            out.setdefault(r["entry_id"], []).append(r)
+    return out
 
 
 def delete_entry_tags(entry_id: str) -> None:

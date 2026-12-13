@@ -126,28 +126,38 @@ def delete_entry(entry_id: str) -> None:
     execute("DELETE FROM knowledge_entry WHERE entry_id=?", (entry_id,))
 
 
+def _batched(seq: list, size: int = 500):
+    for i in range(0, len(seq), size):
+        yield seq[i:i + size]
+
+
 def entries_by_ids(ids: list, order_updated: bool = False, limit: int | None = None) -> list[dict]:
-    """按 entry_id 集合取条目。order_updated/limit 供 facets 视图/执行期检索复用。"""
+    """按 entry_id 集合取条目（分批 IN 防超出 SQLite 变量上限）。"""
     if not ids:
         return []
-    ph = ",".join("?" * len(ids))
-    sql = f"SELECT * FROM knowledge_entry WHERE entry_id IN ({ph})"
-    args: list = list(ids)
+    out: list[dict] = []
+    for batch in _batched(list(dict.fromkeys(ids))):
+        ph = ",".join("?" * len(batch))
+        out.extend(query(f"SELECT * FROM knowledge_entry WHERE entry_id IN ({ph})", batch))
     if order_updated:
-        sql += " ORDER BY updated_at DESC"
+        out.sort(key=lambda r: r.get("updated_at") or "", reverse=True)
     if limit is not None:
-        sql += " LIMIT ?"; args.append(limit)
-    return query(sql, args)
+        out = out[:limit]
+    return out
 
 
 def search_entries_by_ids(ids: list, like: str) -> list[dict]:
     """facets.view_entries 搜索口径：title/summary/tags 三处 LIKE，按更新时间倒序，无 LIMIT。"""
     if not ids:
         return []
-    ph = ",".join("?" * len(ids))
-    return query(f"""SELECT * FROM knowledge_entry WHERE entry_id IN ({ph})
-                   AND (title LIKE ? OR summary LIKE ? OR tags LIKE ?) ORDER BY updated_at DESC""",
-                 (*ids, like, like, like))
+    out: list[dict] = []
+    for batch in _batched(list(dict.fromkeys(ids))):
+        ph = ",".join("?" * len(batch))
+        out.extend(query(f"""SELECT * FROM knowledge_entry WHERE entry_id IN ({ph})
+                       AND (title LIKE ? OR summary LIKE ? OR tags LIKE ?)""",
+                         (*batch, like, like, like)))
+    out.sort(key=lambda r: r.get("updated_at") or "", reverse=True)
+    return out
 
 
 def list_entry_ids(limit: int) -> list[str]:
@@ -159,10 +169,12 @@ def entry_ids_ordered(ids: list, limit: int) -> list[str]:
     """facets._view_entry_ids 末查口径：按 entry_id 集合取 entry_id，更新时间倒序 + LIMIT。"""
     if not ids:
         return []
-    ph = ",".join("?" * len(ids))
-    rows = query(f"SELECT entry_id FROM knowledge_entry WHERE entry_id IN ({ph}) ORDER BY updated_at DESC LIMIT ?",
-                 (*ids, limit))
-    return [r["entry_id"] for r in rows]
+    rows: list[dict] = []
+    for batch in _batched(list(dict.fromkeys(ids))):
+        ph = ",".join("?" * len(batch))
+        rows.extend(query(f"SELECT entry_id, updated_at FROM knowledge_entry WHERE entry_id IN ({ph})", batch))
+    rows.sort(key=lambda r: r.get("updated_at") or "", reverse=True)
+    return [r["entry_id"] for r in rows[:limit]]
 
 
 def update_entry_projection(entry_id: str, nature: str, discipline: str, stage: str, method_code: str) -> None:
@@ -200,6 +212,30 @@ def files_of_library(lid: str) -> list[dict]:
 
 def delete_files_of_library(lid: str) -> None:
     execute("DELETE FROM ingest_file WHERE library_id=?", (lid,))
+
+
+def delete_file(file_id: str) -> None:
+    execute("DELETE FROM ingest_file WHERE file_id=?", (file_id,))
+
+
+def find_file_by_name(lid: str, file_name: str) -> dict | None:
+    return one("SELECT * FROM ingest_file WHERE library_id=? AND file_name=? ORDER BY updated_at DESC LIMIT 1",
+               (lid, file_name))
+
+
+def chunk_ids_of_file_all(file_id: str) -> list[int]:
+    return [int(r["chunk_id"]) for r in query("SELECT chunk_id FROM kb_chunk WHERE file_id=?", (file_id,))]
+
+
+def delete_chunks_of_file(file_id: str) -> list[int]:
+    """删除某文件关联的全部 kb_chunk 与 kb_fts，返回被删的 chunk_id 列表（供删除 Milvus 向量）。"""
+    cids = chunk_ids_of_file_all(file_id)
+    if cids:
+        for batch in _batched(cids):
+            ph = ",".join("?" * len(batch))
+            execute(f"DELETE FROM kb_fts WHERE chunk_id IN ({ph})", batch)
+        execute("DELETE FROM kb_chunk WHERE file_id=?", (file_id,))
+    return cids
 
 
 # ---------------------------------------------------------------- 统一分类孤儿清理
@@ -253,11 +289,11 @@ def insert_fts_row(row: tuple) -> None:
 
 def insert_uploaded_entry(entry_id: str, library_id: str, title: str, summary: str, tags_json: str,
                           source: str, scope: str, owner: str, team: str, project: str,
-                          domain: str, model: str, part: str) -> None:
-    execute("""INSERT INTO knowledge_entry(entry_id,library_id,title,summary,tags,source,scope,owner,team,project,domain,model,part,updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                          domain: str, model: str, part: str, file_id: str = "") -> None:
+    execute("""INSERT INTO knowledge_entry(entry_id,library_id,title,summary,tags,source,scope,owner,team,project,domain,model,part,updated_at,file_id)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (entry_id, library_id, title, summary, tags_json, source, scope, owner, team, project,
-             domain, model, part, now()))
+             domain, model, part, now(), file_id))
 
 
 # ------------------------------------------------ v3.32：services/knowledge/retrieve.py 检索读路径收口

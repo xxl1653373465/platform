@@ -288,7 +288,7 @@ export function makeParts({
         scope.querySelectorAll('[data-ms-ven]').forEach(b => b.onclick = () => act(b.dataset.msVen, 'enable', '启用'));
         scope.querySelectorAll('[data-ms-vdis]').forEach(b => b.onclick = () => act(b.dataset.msVdis, 'disable', '停用'));
         scope.querySelectorAll('[data-ms-vrb]').forEach(b => b.onclick = async () => {
-          if (!await confirmBox('回滚版本', `将启用 ${b.dataset.msVrb}，同模型其余版本归档。确认回滚？`)) return;
+          if (!await confirmBox('回滚版本', `将启用 ${esc(b.dataset.msVrb)}，同模型其余版本归档。确认回滚？`)) return;
           act(b.dataset.msVrb, 'rollback', '回滚');
         });
         applyGates(scope);

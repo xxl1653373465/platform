@@ -11,6 +11,7 @@ import { get, post, patch, del, esc, toast, modal, paginate, pagerHTML, bindPage
 import { applyGates } from '../ui.js';
 
 export function makeCatalog({ DEFS, CAT, initialGroups, $ }) {
+  const safeColor = c => /^#[0-9a-fA-F]{3,8}$/.test(c || '') ? c : '#6b7280';
   let GROUPS = initialGroups || [];
   /* ================= v3.25 缺陷分类页签：横向分类 + 分页 ================= */
   let catGroup = GROUPS.length ? GROUPS[0].code : 'A';  // 当前选中分类
@@ -22,22 +23,24 @@ export function makeCatalog({ DEFS, CAT, initialGroups, $ }) {
     const tabsHTML = GROUPS.map(g => {
       const cnt = DEFS.filter(x => x.group === g.code).length;
       const active = g.code === catGroup;
-      return `<button class="btn sm ${active ? '' : 'ghost'}" data-cat-tab="${g.code}"
-        style="${active ? `background:${g.color};color:#fff;border-color:${g.color}` : `border-color:${g.color}66;color:${g.color}`}">
+      const col = safeColor(g.color);
+      return `<button class="btn sm ${active ? '' : 'ghost'}" data-cat-tab="${esc(g.code)}"
+        style="${active ? `background:${col};color:#fff;border-color:${col}` : `border-color:${col}66;color:${col}`}">
         ${esc(g.name)}<span style="opacity:.7;margin-left:4px;font-size:11px">${cnt}</span></button>`;
     }).join('');
     const curGroup = GROUPS.find(g => g.code === catGroup) || GROUPS[0] || { code: 'A', name: '未分类', color: '#6b7280', kind: 'defect' };
+    const curCol = safeColor(curGroup.color);
     const its = DEFS.filter(x => x.group === catGroup);
     // ---- 分页 ----
     const pg = paginate(its, 'dfcat', 6);
-    const cardsHTML = pg.pageItems.map(x => `<div class="card" style="border-left:3px solid ${curGroup.color};padding:12px">
+    const cardsHTML = pg.pageItems.map(x => `<div class="card" style="border-left:3px solid ${curCol};padding:12px">
       <div class="flex items-center gap8 mb6">
         <b style="font-size:14px">${esc(x.name)}</b>
         ${x.covered ? '<span class="chip green" style="font-size:11px">可识别</span>' : '<span class="chip" style="font-size:11px;background:#f3f4f6;color:#6b7280">待接入</span>'}
         ${x.kind === 'feature' ? '<span class="chip teal" style="font-size:11px">特征</span>' : ''}
         <span style="margin-left:auto;display:flex;gap:4px">
-          <button class="btn xs ghost" data-def-edit="${x.key}" title="编辑">✎</button>
-          ${x.builtin ? '' : `<button class="btn xs ghost" data-def-del="${x.key}" title="删除" style="color:#ef4444">✕</button>`}
+          <button class="btn xs ghost" data-def-edit="${esc(x.key)}" title="编辑">✎</button>
+          ${x.builtin ? '' : `<button class="btn xs ghost" data-def-del="${esc(x.key)}" title="删除" style="color:#ef4444">✕</button>`}
         </span>
       </div>
       <div class="muted" style="font-size:12px;line-height:1.5;margin-bottom:6px">${esc(x.definition || '')}</div>
@@ -73,7 +76,7 @@ export function makeCatalog({ DEFS, CAT, initialGroups, $ }) {
           ${ts.map(t => `<tr><td><b>${esc(t.name)}</b></td><td class="muted">${esc(t.model)}</td><td>${t.methods.length}</td>
             <td>${t.defaults.map(d => `<span class="chip teal" style="font-size:10px">${esc(d)}</span>`).join(' ')}</td>
             <td class="muted" style="font-size:12px">${esc(t.impact)}</td>
-            <td><button class="btn xs ghost" data-type-edit="${t.key}">✎</button>${t.builtin ? '' : `<button class="btn xs ghost" data-type-del="${t.key}" style="color:#ef4444">✕</button>`}</td></tr>`).join('')}
+            <td><button class="btn xs ghost" data-type-edit="${esc(t.key)}">✎</button>${t.builtin ? '' : `<button class="btn xs ghost" data-type-del="${esc(t.key)}" style="color:#ef4444">✕</button>`}</td></tr>`).join('')}
         </tbody></table>` : '<div class="muted" style="padding:12px">该分类下暂无执行层类型</div>');
     }
 
@@ -83,19 +86,19 @@ export function makeCatalog({ DEFS, CAT, initialGroups, $ }) {
     $('#df-group-edit') && ($('#df-group-edit').onclick = () => openGroupEdit(curGroup));
     $('#df-group-del') && ($('#df-group-del').onclick = async () => {
       if (!confirm(`确认删除分类「${curGroup.name}」？`)) return;
-      try { await del('/defect/groups/' + curGroup.code); toast('已删除', 'ok'); catGroup = GROUPS[0]?.code || 'A'; await refreshCatalog(); } catch (e) { toast(e.message, 'err'); }
+      try { await del('/defect/groups/' + encodeURIComponent(curGroup.code)); toast('已删除', 'ok'); catGroup = GROUPS[0]?.code || 'A'; await refreshCatalog(); } catch (e) { toast(e.message, 'err'); }
     });
     $('#df-def-add') && ($('#df-def-add').onclick = () => openDefEdit(null));
     $('#df-type-add') && ($('#df-type-add').onclick = () => openTypeEdit(null));
     box.querySelectorAll('[data-def-edit]').forEach(b => b.onclick = () => openDefEdit(DEFS.find(x => x.key === b.dataset.defEdit)));
     box.querySelectorAll('[data-def-del]').forEach(b => b.onclick = async () => {
       if (!confirm('确认删除该定义？')) return;
-      try { await del('/defect/definitions/' + b.dataset.defDel); toast('已删除', 'ok'); await refreshCatalog(); } catch (e) { toast(e.message, 'err'); }
+      try { await del('/defect/definitions/' + encodeURIComponent(b.dataset.defDel)); toast('已删除', 'ok'); await refreshCatalog(); } catch (e) { toast(e.message, 'err'); }
     });
     execBox && execBox.querySelectorAll('[data-type-edit]').forEach(b => b.onclick = () => openTypeEdit(CAT.find(t => t.key === b.dataset.typeEdit)));
     execBox && execBox.querySelectorAll('[data-type-del]').forEach(b => b.onclick = async () => {
       if (!confirm('确认删除该类型？')) return;
-      try { await del('/defect/types/' + b.dataset.typeDel); toast('已删除', 'ok'); await refreshCatalog(); } catch (e) { toast(e.message, 'err'); }
+      try { await del('/defect/types/' + encodeURIComponent(b.dataset.typeDel)); toast('已删除', 'ok'); await refreshCatalog(); } catch (e) { toast(e.message, 'err'); }
     });
     bindPager(box, 'dfcat', () => renderCatalog());
   }
@@ -122,7 +125,7 @@ export function makeCatalog({ DEFS, CAT, initialGroups, $ }) {
       <div class="form-grid">
         <label>分类名称<input id="ge-name" value="${esc(g.name)}"></label>
         <label>类型<select id="ge-kind"><option value="defect" ${g.kind==='defect'?'selected':''}>缺陷</option><option value="feature" ${g.kind==='feature'?'selected':''}>特征</option></select></label>
-        <label>颜色<input id="ge-color" type="color" value="${g.color || '#6b7280'}" style="height:36px;padding:2px"></label>
+        <label>颜色<input id="ge-color" type="color" value="${safeColor(g.color)}" style="height:36px;padding:2px"></label>
         ${isNew ? `<label>编码（可选，留空自动生成）<input id="ge-code" value="" placeholder="如 F"></label>` : ''}
       </div>
       <div class="pf-actions" style="justify-content:flex-end;margin-top:10px">
@@ -151,14 +154,14 @@ export function makeCatalog({ DEFS, CAT, initialGroups, $ }) {
     const m = modal(`<h3>${isNew ? '新增缺陷/特征定义' : '编辑定义 · ' + esc(d.name)}</h3>
       <div class="form-grid">
         <label>名称<input id="de-name" value="${esc(d.name)}"></label>
-        <label>所属分类<select id="de-group">${GROUPS.map(g => `<option value="${g.code}" ${d.group===g.code?'selected':''}>${esc(g.name)}</option>`).join('')}</select></label>
+        <label>所属分类<select id="de-group">${GROUPS.map(g => `<option value="${esc(g.code)}" ${d.group===g.code?'selected':''}>${esc(g.name)}</option>`).join('')}</select></label>
         <label>定义<textarea id="de-def" rows="2">${esc(d.definition||'')}</textarea></label>
         <label>判据<input id="de-criteria" value="${esc(d.criteria||'')}"></label>
         <label>产生原因<input id="de-cause" value="${esc(d.cause||'')}"></label>
         <label>影响机理<textarea id="de-impact" rows="2">${esc(d.impact||'')}</textarea></label>
         <label>处理技术族<input id="de-family" value="${esc(d.family||'')}"></label>
         <label>代表工具/命令<input id="de-tools" value="${esc(d.tools_text||'')}"></label>
-        <label>映射平台类型<select id="de-maps"><option value="">（无）</option>${CAT.map(t => `<option value="${t.key}" ${d.maps_to===t.key?'selected':''}>${esc(t.name)}</option>`).join('')}</select></label>
+        <label>映射平台类型<select id="de-maps"><option value="">（无）</option>${CAT.map(t => `<option value="${esc(t.key)}" ${d.maps_to===t.key?'selected':''}>${esc(t.name)}</option>`).join('')}</select></label>
       </div>
       <div class="pf-actions" style="justify-content:flex-end;margin-top:10px">
         <button class="btn" data-x>取消</button>
@@ -195,7 +198,7 @@ export function makeCatalog({ DEFS, CAT, initialGroups, $ }) {
     const m = modal(`<h3>${isNew ? '新增缺陷类型' : '编辑类型 · ' + esc(t.name)}</h3>
       <div class="form-grid">
         <label>名称<input id="te-name" value="${esc(t.name)}"></label>
-        <label>分类<select id="te-cat">${GROUPS.filter(g=>g.kind==='defect').map(g => `<option value="${g.code}" ${t.category===g.code?'selected':''}>${esc(g.name)}</option>`).join('')}</select></label>
+        <label>分类<select id="te-cat">${GROUPS.filter(g=>g.kind==='defect').map(g => `<option value="${esc(g.code)}" ${t.category===g.code?'selected':''}>${esc(g.name)}</option>`).join('')}</select></label>
         <label>识别模型名<input id="te-model" value="${esc(t.model||'')}"></label>
         <label>影响<input id="te-impact" value="${esc(t.impact||'')}"></label>
       </div>

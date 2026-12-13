@@ -126,7 +126,8 @@ def import_clients(body: dict, request: Request):
 
 
 @router.get("/mcp/clients")
-def clients():
+def clients(request: Request):
+    current_user(request)
     rows = tool_repo.list_clients()
     try:
         from ..services import taxonomy
@@ -134,6 +135,10 @@ def clients():
     except Exception:
         ft = {}
     for r in rows:
+        # 凭据脱敏：避免前端明文暴露 MCP token（与 llm_provider.api_key 同口径）
+        has_tok = bool((r.get("token") or "").strip())
+        r["has_token"] = has_tok
+        r["token"] = "********" if has_tok else ""
         r["tools"] = json.loads(r.get("discovered_tools_json") or "[]")
         r["facet_tags"] = ft.get(r["client_id"], [])
         # v3.24 #70 卡片要用的真实字段：启用态 + 逐工具停用名单 + 每个工具的 enabled。
@@ -154,16 +159,16 @@ def clients():
 
 @router.post("/mcp/clients/{cid}/test")
 def test_client(cid: str, request: Request):
-    # 测试连接会真实注册客户端并改写连接态，与其余客户端操作同口径 require config。
+    # 测试连接仅探测并刷新当前客户端状态，不再通过 register_client 重复插入「·测试」脏记录。
     cu = current_user(request)
     require(cu, "config")
     c = tool_repo.get_client(cid)
     if not c:
         raise err("NOT_FOUND", "客户端不存在")
-    r = mcp_bridge.register_client(c["name"] + "·测试", c["endpoint"], c["transport"], c["auth"], c.get("token") or "")
+    r = mcp_bridge.probe_tools(c["endpoint"], c["transport"], c.get("auth") or "none", c.get("token") or "")
     tool_repo.update_client_test(cid, r["status"], r["tools_count"],
                                  json.dumps(r["tools"], ensure_ascii=False), r["error"])
-    return r
+    return {**r, "client_id": cid, "name": c["name"]}
 
 
 @router.post("/mcp/clients/{cid}/stop")
@@ -388,7 +393,7 @@ def create_skill(body: dict, request: Request):
     tool_repo.insert_skill(sid, name, body.get("domain", "mesh"), body.get("trigger", ""),
                            body.get("description", ""), body.get("content", ""),
                            json.dumps(body.get("steps") or [], ensure_ascii=False),
-                           body.get("source", "manual"), body.get("source_path", ""),
+                           body.get("source", "manual"), "",
                            1 if body.get("enabled", True) else 0, body.get("version", "1.0.0"),
                            json.dumps(body.get("tags") or [], ensure_ascii=False))
     _apply_tags("skill", sid, body)
@@ -402,8 +407,9 @@ def edit_skill(skill_id: str, body: dict, request: Request):
     require(cu, "config")
     if not tool_repo.skill_exists(skill_id):
         raise err("NOT_FOUND", "Skill 不存在")
+    # source_path 仅由服务端 /skills/import 扫描受信任目录写入，禁止客户端任意修改以防资源读穿越
     allowed = {k: v for k, v in body.items()
-               if k in ("name", "domain", "trigger", "description", "content", "source_path", "version")}
+               if k in ("name", "domain", "trigger", "description", "content", "version")}
     if "steps" in body:
         allowed["steps_json"] = json.dumps(body["steps"] or [], ensure_ascii=False)
     if "tags" in body:
@@ -448,10 +454,16 @@ def import_skills(body: dict, request: Request):
     """
     cu = current_user(request)
     require(cu, "config")
+    import tempfile
     from pathlib import Path
+    from ..core.config import DATA_DIR, GS_ROOT, PLATFORM_ROOT
+    from ..core.security import ensure_under_any
     root = Path(body.get("dir") or "")
     if not root.exists() or not root.is_dir():
         raise err("NOT_FOUND", f"目录不存在：{root}")
+    root = ensure_under_any(root, (PLATFORM_ROOT, GS_ROOT, DATA_DIR, Path(tempfile.gettempdir())), label="Skill 导入目录")
+    if len(root.parts) <= 2:
+        raise err("VALIDATION_ERROR", "禁止扫描盘符根目录")
     default_domain = body.get("domain") or "mesh"
     limit = min(int(body.get("limit") or 200), 500)
     found, imported, updated = [], 0, 0
@@ -550,12 +562,13 @@ def skill_resources(skill_id: str):
 
 
 @router.get("/skills/{skill_id}/resources/read")
-def read_skill_resource(skill_id: str, path: str):
+def read_skill_resource(skill_id: str, path: str, request: Request):
     """读取 Skill 包内的一个资源文件。
 
     安全：只允许读 source_path 所在目录内的文件，
     拒绝 `..` 逃逸与绝对路径，避免变成任意文件读取漏洞。
     """
+    current_user(request)
     from pathlib import Path
     s = tool_repo.get_skill_source_path(skill_id)
     if not s or not s.get("source_path"):

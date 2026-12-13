@@ -12,7 +12,7 @@
    - 版本启用/停用/回滚走真实模型库 /models/{version}/enable|disable|rollback
    - 导出 STEP / 导出历史 / 轮次记录 / 回流明细 / 精度趋势全部真实落库
    ============================================================ */
-import { get, post, patch, del, esc, toast, modal, state, onEvent, onCleanup, fmtTime, go, paginate, pagerHTML, bindPager, resetPager, pageJump } from '../core.js';
+import { get, post, patch, del, esc, toast, modal, state, onEvent, onCleanup, fmtTime, go, paginate, pagerHTML, bindPager, resetPager, pageJump, defaultPath } from '../core.js';
 import { drawer, graphEvidence, failureCardHTML, bindFailure, applyGates } from '../ui.js';
 import { defectAnnotateTool } from '../defect-annotate.js';
 /* v3.40 拆出的子模块（原样搬移，见各模块头注释） */
@@ -626,8 +626,9 @@ export default async function (q) {
 
       function successHTML() {
         const n = cleanCount();
+        const repDir = defaultPath('reports_dir', 'data/geometry/reports');
         const list = (D.cleanFiles.length ? D.cleanFiles : existNames.filter(fileClean).map(cleanName)).map(name =>
-          `<tr><td class="mono">${esc(name)}</td><td class="mono tiny">PR-${esc(name.replace(/^clean_/, '').replace(/\.step$/, ''))} · E:\\气动\\智能平台\\data\\geometry\\reports\\</td></tr>`).join('');
+          `<tr><td class="mono">${esc(name)}</td><td class="mono tiny">PR-${esc(name.replace(/^clean_/, '').replace(/\.step$/, ''))} · ${esc(repDir)}</td></tr>`).join('');
         const lastClean = D.exports.find(x => x.kind === 'clean');
         const info = lastClean ? `<div class="df-clean-export-info"><span class="ic">✓</span><div><b>已导出干净 STEP：${esc(lastClean.out_name)}</b><span>${fmtSize(lastClean.size)} · ${lastClean.simulated ? '模拟口径（已标注）' : '真实复制'}</span><em>${esc(lastClean.out_path)}</em></div></div>` : '';
         return `<section class="card"><div class="card-body">

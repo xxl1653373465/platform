@@ -30,8 +30,6 @@ def seed_all() -> None:
     for u in USERS:
         execute("INSERT OR IGNORE INTO user(user_id,name,role,team,project,status,location,avatar,last_active_at) VALUES(?,?,?,?,?,'active',?,?,?)",
                 (u[0], u[1], u[2], u[3], u[4], u[5], u[6], now()))
-    execute("UPDATE user SET project='导弹 Ma6' WHERE user_id IN ('u-expert','u-eng1','u-ext')")
-    execute("UPDATE user SET project='飞机 F6' WHERE user_id='u-eng2'")
 
     services = [
         ("geom", "CAD 几何处理", "GeometryCAD", "geometry", "", "not_implemented", 0),
@@ -70,7 +68,8 @@ def seed_all() -> None:
                 (e[0], e[1], e[2], e[3], e[4], "初始知识", "全平台", "李工", "气动组", e[5].replace(" Ma6", ""), e[5], e[5], e[6], now()))
     for lid in ("lib-mesh", "lib-tools"):
         docs = (one("SELECT COUNT(*) c FROM knowledge_entry WHERE library_id=?", (lid,)) or {"c": 0})["c"]
-        execute("UPDATE knowledge_library SET docs=?,vectors=? WHERE library_id=?", (docs, docs * 3, lid))
+        chunks = (one("SELECT COUNT(*) c FROM kb_chunk WHERE library_id=?", (lid,)) or {"c": 0})["c"]
+        execute("UPDATE knowledge_library SET docs=?,vectors=? WHERE library_id=?", (docs, chunks, lid))
 
     params = [
         ("mp-1", "target_size", "0.05", "全平台", "T-45217", 0.93, "导弹 Ma6", "弹身"),

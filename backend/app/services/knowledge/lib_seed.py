@@ -152,11 +152,11 @@ def ensure_proto_libraries() -> dict:
                                   "李工", "气动组", "", _domain_name(code), model, part, ts)
         added_entries += 1
 
-    # 4) 文档/向量计数按真实条目数回填（direct 直读库不产生向量）
+    # 4) 文档/向量计数按真实条目数与真实分块数回填（不再伪造 docs*3 锁死无向量库切换 embed_model）
     for r in knowledge_repo.library_id_mode_rows():
         docs = knowledge_repo.count_entries(r["library_id"])
         chunks = knowledge_repo.count_chunks(r["library_id"])
-        vec = 0 if r.get("mode") == "direct" else max(chunks, docs * 3)
+        vec = 0 if r.get("mode") == "direct" else chunks
         knowledge_repo.backfill_library_counts(r["library_id"], docs, vec)
 
     # 5) 统一分类：库挂共用章节。

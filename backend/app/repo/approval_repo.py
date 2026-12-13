@@ -54,6 +54,16 @@ def mark_approved(uid: str, by: str) -> None:
             (now(), by, uid))
 
 
+def claim_pending_approved(uid: str, by: str) -> bool:
+    """原子抢占 pending → approved（WHERE status='pending'），返回 True 表示抢占成功，杜绝并发双重批准。"""
+    cur = execute(
+        "UPDATE approval_item SET status='approved', decided_at=?, decided_by=?, reason='' "
+        "WHERE uid=? AND status='pending'",
+        (now(), by, uid),
+    )
+    return (cur.rowcount or 0) == 1
+
+
 def mark_rejected(uid: str, reason: str, by: str) -> None:
     execute("UPDATE approval_item SET status='rejected', reason=?, decided_at=?, decided_by=? WHERE uid=?",
             (reason, now(), by, uid))
@@ -77,8 +87,21 @@ def update_fields(uid: str, fields: dict) -> bool:
 
 
 def transfer_item(uid: str, target_module: str, moved_from: str) -> None:
-    execute("UPDATE approval_item SET module=?, moved_from=?, moved_at=? WHERE uid=?",
-            (target_module, moved_from, now(), uid))
+    if target_module == "knowledge":
+        execute(
+            "UPDATE approval_item SET module=?, moved_from=?, moved_at=?, "
+            "type='knowledge', target=CASE WHEN target='' OR target='memory' OR target LIKE 'mp-%' THEN 'lib-mesh' ELSE target END "
+            "WHERE uid=?",
+            (target_module, moved_from, now(), uid),
+        )
+    else:
+        execute(
+            "UPDATE approval_item SET module=?, moved_from=?, moved_at=?, "
+            "type=CASE WHEN type='knowledge' THEN 'experience' ELSE type END, "
+            "target=CASE WHEN target LIKE 'lib-%' OR target='' THEN 'memory' ELSE target END "
+            "WHERE uid=?",
+            (target_module, moved_from, now(), uid),
+        )
 
 
 def stats_rows() -> list[dict]:

@@ -3,7 +3,7 @@ import json, re
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 from ..core.security import current_user
-from ..core.db import query, one, execute, now, uid
+from ..core.db import query, one, execute, now, uid, transaction
 from ..core.errors import err
 from ..core import events
 from ..repo import chat_repo
@@ -64,24 +64,25 @@ def sessions(task_id: str = ""):
     waiting = set()
     if sids:
         ph = ",".join("?" * len(sids))
-        arows = query(f"SELECT session_id, meta FROM chat_message WHERE role='assistant' "
-                      f"AND session_id IN ({ph}) "
-                      f"AND TRIM(COALESCE(content,''))<>'' "
-                      f"AND COALESCE(json_extract(meta,'$.internal'),0)=0 "
-                      f"AND COALESCE(json_extract(meta,'$.superseded'),0)=0 "
-                      f"ORDER BY seq DESC", sids)
-        seen = set()
+        # 窗口函数每会话只取最新 1 条可见 assistant 消息的 stop_reason，
+        # 不再把 30 个会话的全部历史与巨型 meta.pipeline 搬进 Python 内存。
+        arows = query(
+            f"""SELECT session_id, stop_reason FROM (
+                    SELECT session_id,
+                           json_extract(meta, '$.stop_reason') AS stop_reason,
+                           ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY seq DESC) AS rn
+                    FROM chat_message
+                    WHERE role='assistant'
+                      AND session_id IN ({ph})
+                      AND TRIM(COALESCE(content,''))<>''
+                      AND COALESCE(json_extract(meta,'$.internal'),0)=0
+                      AND COALESCE(json_extract(meta,'$.superseded'),0)=0
+                ) WHERE rn=1""",
+            sids,
+        )
         for a in arows:
-            s = a["session_id"]
-            if s in seen:
-                continue
-            seen.add(s)
-            try:
-                mt = json.loads(a.get("meta") or "{}")
-            except Exception:
-                mt = {}
-            if mt.get("stop_reason") == "waiting_user":
-                waiting.add(s)
+            if a.get("stop_reason") == "waiting_user":
+                waiting.add(a["session_id"])
     for r in rows:
         s = r["session_id"]
         r["status"] = "running" if chat_runs.is_running(s) else ("pending" if s in waiting else "done")
@@ -132,13 +133,18 @@ def delete_session(sid: str, request: Request):
     子智能体独立会话 id 形如 `{sid}--{agent_id}`，用前缀匹配一并删除，避免留孤儿。
     进行中的运行登记（chat_runs）也同步移除，防止徽章残留「进行中」。
     """
-    current_user(request)
+    cu = current_user(request)
     row = _session(sid)
+    owner = (row.get("owner") or "").strip()
+    is_owner = bool(owner) and owner in (cu.get("name"), cu.get("user_id"))
+    if not (is_owner or cu.get("permissions", {}).get("user_admin") or (not owner and cu.get("permissions", {}).get("knowledge_write"))):
+        raise err("PERMISSION_DENIED", "无权删除他人会话或当前角色为只读")
+    # 先取消进行中的后台任务（智能体 pump / RAG 流线程），防止删会话后继续往已删会话写消息
+    chat_runs.cancel(sid)
     for p, op in ((sid, "="), (sid + "--%", " LIKE ")):
         for tbl in ("chat_message", "session_memory", "capture_card",
                     "agent_plan", "agent_checkpoint", "agent_tool_call", "chat_session"):
             execute(f"DELETE FROM {tbl} WHERE session_id{op}?", (p,))
-    chat_runs.finish(sid)
     events.publish("chat.session.deleted", {"session_id": sid, "title": row.get("title")},
                    producer="Chat")
     return {"ok": True, "session_id": sid}
@@ -360,11 +366,17 @@ def _persist_reply(sid: str, s: dict, content: str, agent: str, seq1: int,
         meta["task_id"] = task["task_id"]
         chips.append({"label": "ImportCADFile", "status": "pending"})
     meta["chips"] = chips
-    execute("INSERT INTO chat_message(message_id,session_id,role,agent,content,meta,created_at,seq) VALUES(?,?,?,?,?,?,?,?)",
-            (uid("msg-"), sid, "assistant", agent, reply, json.dumps(meta, ensure_ascii=False), now(), seq1))
-    execute("UPDATE chat_session SET updated_at=? WHERE session_id=?", (now(), sid))
-    if not s.get("title") or s["title"] == "新会话":
-        execute("UPDATE chat_session SET title=? WHERE session_id=?", (content[:24], sid))
+    mid = uid("msg-")
+    with transaction():
+        # 原子取 MAX(seq)+1 替代硬编码 seq0+2，避免并发请求产生重复 seq
+        real_seq = (one("SELECT COALESCE(MAX(seq),0) m FROM chat_message WHERE session_id=?",
+                        (sid,)) or {"m": 0})["m"] + 1
+        execute("INSERT INTO chat_message(message_id,session_id,role,agent,content,meta,created_at,seq) VALUES(?,?,?,?,?,?,?,?)",
+                (mid, sid, "assistant", agent, reply, json.dumps(meta, ensure_ascii=False), now(), real_seq))
+        execute("UPDATE chat_session SET updated_at=? WHERE session_id=?", (now(), sid))
+        if not s.get("title") or s["title"] == "新会话":
+            execute("UPDATE chat_session SET title=? WHERE session_id=?", (content[:24], sid))
+    seq1 = real_seq
     # v3.26：会话记忆提取（纯规则，零 LLM 开销）——让后续轮次能理解指代
     try:
         from ..services import chat_memory
@@ -381,7 +393,7 @@ def _persist_reply(sid: str, s: dict, content: str, agent: str, seq1: int,
             judged = {"skip": True, "reason": f"判定失败：{exc}"}
     events.publish("chat.message", {"session_id": sid, "role": "assistant", "content": reply[:200],
                                     "task_id": (task or {}).get("task_id")}, producer="ChatService")
-    return {"message": {"message_id": uid("msg-"), "role": "assistant", "agent": agent, "content": reply,
+    return {"message": {"message_id": mid, "role": "assistant", "agent": agent, "content": reply,
                         "meta": meta, "seq": seq1},
             "sources": meta.get("sources", []), "task_id": (task or {}).get("task_id"),
             "capture": judged, "llm_error": llm_error}
@@ -424,7 +436,7 @@ def send(sid: str, body: dict, request: Request):
 
 
 @router.post("/chat/sessions/{sid}/messages/stream")
-def send_stream(sid: str, body: dict, request: Request):
+async def send_stream(sid: str, body: dict, request: Request):
     """流式问答（NDJSON 逐行）。前端 fetch + ReadableStream 逐帧渲染。
 
     帧格式（每行一个 JSON）：
@@ -436,6 +448,7 @@ def send_stream(sid: str, body: dict, request: Request):
     与 send() 共用 _build_context / _build_meta / _persist_reply，
     因此「检索了什么、沉淀判定、建任务、事件广播」两条路线一字不差。
     """
+    import asyncio, threading
     cu = current_user(request)
     s = _session(sid)
     content, agent, seq0 = _accept_user(sid, s, body)
@@ -446,12 +459,17 @@ def send_stream(sid: str, body: dict, request: Request):
     # 落库/气泡显示的署名：选了注册智能体就用它的中文名，否则沿用旧 Agent 名
     agent_label = (ag or {}).get("name") or agent
 
-    # v3.49 问题1：登记进行中（供会话状态徽章）；gen 放到后台线程跑完，
-    # 客户端断连（刷新/关页）也不中断落库，切回/刷新仍能看到本轮回答。
-    chat_runs.start(sid, route="rag", message=content)
+    cancel_ev = threading.Event()
+    run_id = chat_runs.try_start(sid, route="rag", message=content, cancel_cb=cancel_ev.set)
+    if run_id is None:
+        raise err("TASK_STATE_INVALID", "当前会话已有对话正在生成中，请等待完成或先取消")
 
     def gen():
+        if cancel_ev.is_set():
+            return
         c = _build_context(content, ag)
+        if cancel_ev.is_set():
+            return
         # v3.26：注入会话历史 + 压缩 + 会话记忆
         from ..services import chat_memory
         messages = chat_memory.build_messages(sid, sys_prompt, c["prompt"], model_id=model_id)
@@ -478,12 +496,16 @@ def send_stream(sid: str, body: dict, request: Request):
         try:
             for ev in llm.chat_stream(messages, model_id=model_id, temperature=0.25,
                                       max_tokens=900, timeout=90):
+                if cancel_ev.is_set():
+                    return
                 if ev["kind"] == "delta":
                     yield json.dumps({"step": "delta", "text": ev["text"]}, ensure_ascii=False) + "\n"
                 else:
                     final = ev
         except Exception as exc:
             err_msg = str(exc)
+        if cancel_ev.is_set():
+            return
         if err_msg or final is None:
             reply = "LLM 调用失败：" + (err_msg or "无返回") + "\n\n（本次未生成回答，请检查 LLM 配置或网络。）"
             meta = {"error": err_msg or "no result", "sources": []}
@@ -494,24 +516,43 @@ def send_stream(sid: str, body: dict, request: Request):
         out = _persist_reply(sid, s, content, agent_label, seq0 + 2, final["content"], meta, cu, None)
         yield json.dumps({"step": "done", **out}, ensure_ascii=False) + "\n"
 
-    # gen 是同步生成器：放后台线程驱动到自然结束（_persist_reply 必然执行），
-    # 帧经线程安全队列喂给异步消费者；断连只取消消费者，produce 仍跑完落库。
-    import asyncio, queue as _queue, threading
-    q: _queue.Queue = _queue.Queue()
+    # 用 loop.call_soon_threadsafe + 有界 asyncio.Queue 替代 to_thread(q.get)，
+    # 彻底消除客户端断连后的阻塞线程泄漏与无限队列 OOM。
+    loop = asyncio.get_running_loop()
+    async_q: asyncio.Queue = asyncio.Queue(maxsize=512)
     _SENTINEL = object()
     alive = True
+
+    def _enqueue(item, critical: bool = False) -> None:
+        if not alive and not critical:
+            return
+        if async_q.full():
+            try:
+                async_q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            async_q.put_nowait(item)
+        except asyncio.QueueFull:
+            pass
+
+    def _safe_push(item, critical: bool = False) -> None:
+        try:
+            loop.call_soon_threadsafe(_enqueue, item, critical)
+        except RuntimeError:
+            pass
 
     def produce():
         try:
             for frame in gen():
                 if alive:
-                    q.put(frame)
+                    _safe_push(frame)
         except Exception as exc:
             if alive:
-                q.put(json.dumps({"step": "error", "error": str(exc)}, ensure_ascii=False) + "\n")
+                _safe_push(json.dumps({"step": "error", "error": str(exc)}, ensure_ascii=False) + "\n", critical=True)
         finally:
-            chat_runs.finish(sid)
-            q.put(_SENTINEL)
+            chat_runs.finish(sid, run_id)
+            _safe_push(_SENTINEL, critical=True)
 
     threading.Thread(target=produce, daemon=True).start()
 
@@ -519,7 +560,7 @@ def send_stream(sid: str, body: dict, request: Request):
         nonlocal alive
         try:
             while True:
-                frame = await asyncio.to_thread(q.get)
+                frame = await async_q.get()
                 if frame is _SENTINEL:
                     break
                 yield frame

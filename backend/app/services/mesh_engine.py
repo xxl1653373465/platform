@@ -116,8 +116,10 @@ def create_task(payload: dict, owner: str, source: str = "ui") -> dict:
         "strategy_scale": STRATEGY[strategy]["scale"],
         "geo_choice": payload.get("geo_choice", ""),
     }
+    from ..core.security import safe_segment
+    proj_id = safe_segment(payload.get("project_id") or ("missile-ma6-" + tid[-5:]), label="project_id")
     mesh_task_repo.insert_task(tid, payload.get("title") or "导弹 Ma6 网格生成",
-                               payload.get("project_id") or "missile-ma6-" + tid[-5:],
+                               proj_id,
                                params["pipeline"], payload.get("priority", "P1"), owner, source,
                                params["model_path"], json.dumps(params, ensure_ascii=False))
     create_stages(tid)
@@ -187,6 +189,7 @@ def retry(task_id: str, mode: str = "resume", overrides: dict | None = None) -> 
         from_key = STAGES[0]["key"]
     elif failed:
         mesh_task_repo.reset_failed_stages(task_id, failed["seq"])
+    _cancel.discard(task_id)
     _emit(task_id, "task.retried", {"task_id": task_id, "attempt": attempt, "max": 3,
                                     "from_stage": from_key, "mode": mode, "changed_params": changed})
     threading.Thread(target=_run_guarded, args=(task_id,), daemon=True).start()
@@ -368,11 +371,12 @@ def _run(task_id: str):
 
     # final artifacts + quality gates
     gates = quality_gates(params, {**metrics, "export_ok": True})
+    from ..core.security import safe_path_under
     proj = task.get("project_id") or ("proj-" + task_id)
     # 产物版本：每次成功运行（含重试）产出新版本目录 v1/v2/v3…，旧版保留可回看
     vnum = int(task.get("attempt") or 0) + 1
     ver = f"v{vnum}"
-    outdir = DATA_DIR / "projects" / proj / "03_mesh" / ver
+    outdir = safe_path_under(DATA_DIR / "projects", proj, "03_mesh", ver, label="产物目录")
     outdir.mkdir(parents=True, exist_ok=True)
     quality_path = outdir / "quality.json"
     report_path = outdir / "mesh-report.md"
@@ -603,7 +607,10 @@ def _execute_stage(task_id: str, task: dict, params: dict, s: dict, sandbox: boo
             bad = [g["gate"] for g in gates if not g["pass"]]
             return {"ok": False, "code": "MESH_QUALITY_GATE", "message": "质量闸门未过：" + "、".join(bad), "retryable": True, "evidence": gates}
         if not sandbox:
-            out = DATA_DIR / "projects" / (task.get("project_id") or tid) / "03_mesh" / "v1" / "mesh.v1.cgns"
+            from ..core.security import safe_path_under
+            proj = task.get("project_id") or ("proj-" + tid)
+            ver = f"v{int(task.get('attempt') or 0) + 1}"
+            out = safe_path_under(DATA_DIR / "projects", proj, "03_mesh", ver, f"mesh.{ver}.cgns", label="导出路径")
             out.parent.mkdir(parents=True, exist_ok=True)
             r = mcp_bridge.call_tool("ExportGrid", {"outType": "CGNS_3.21", "objType": "Block", "name": str(out),
                                                    "outIDs": metrics.get("block_ids") or "", "dataType": 0,

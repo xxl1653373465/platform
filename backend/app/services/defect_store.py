@@ -147,17 +147,25 @@ def definitions_summary() -> dict:
 # ==================== CRUD：缺陷类型 ====================
 
 def create_type(data: dict) -> dict:
+    name = (data.get("name") or "").strip()
+    if not name:
+        raise ValueError("类型名称不能为空")
     key = data.get("key") or uid("dt-")
     if repo.type_key_exists(key):
         raise ValueError(f"类型 key '{key}' 已存在")
-    repo.insert_type(key, data.get("category", "A"), data["name"], data.get("model", ""),
-                     data.get("ver", "v1.0"), data.get("acc", 0), data.get("f1", 0),
-                     data.get("samples", 0), data.get("impact", ""),
-                     1 if data.get("enabled", True) else 0, 0, data.get("sort", 99))
-    # 同时创建方法
-    for i, m in enumerate(data.get("methods", [])):
-        repo.insert_method(key, m.get("key", uid("m-")), m["name"],
-                           1 if m.get("default") else 0, m.get("desc", ""), i)
+    methods = data.get("methods") or []
+    for m in methods:
+        if not isinstance(m, dict) or not (m.get("name") or "").strip():
+            raise ValueError("处理方法名称不能为空")
+    with transaction():
+        repo.insert_type(key, data.get("category", "A"), name, data.get("model", ""),
+                         data.get("ver", "v1.0"), data.get("acc", 0), data.get("f1", 0),
+                         data.get("samples", 0), data.get("impact", ""),
+                         1 if data.get("enabled", True) else 0, 0, data.get("sort", 99))
+        # 同时创建方法
+        for i, m in enumerate(methods):
+            repo.insert_method(key, m.get("key", uid("m-")), m["name"].strip(),
+                               1 if m.get("default") else 0, m.get("desc", ""), i)
     return _must(get_type(key))
 
 
@@ -179,13 +187,18 @@ def update_type(key: str, data: dict) -> dict:
             fields[col] = data[col]
     if "enabled" in data:
         fields["enabled"] = 1 if data["enabled"] else 0
-    repo.update_type(key, fields)
-    # 如果传了 methods，整体替换
     if "methods" in data:
-        repo.delete_methods_of(key)
-        for i, m in enumerate(data["methods"]):
-            repo.insert_method(key, m.get("key", uid("m-")), m["name"],
-                               1 if m.get("default") else 0, m.get("desc", ""), i)
+        for m in data["methods"] or []:
+            if not isinstance(m, dict) or not (m.get("name") or "").strip():
+                raise ValueError("处理方法名称不能为空")
+    with transaction():
+        repo.update_type(key, fields)
+        # 如果传了 methods，整体替换
+        if "methods" in data:
+            repo.delete_methods_of(key)
+            for i, m in enumerate(data["methods"] or []):
+                repo.insert_method(key, m.get("key", uid("m-")), m["name"].strip(),
+                                   1 if m.get("default") else 0, m.get("desc", ""), i)
     return _must(get_type(key))
 
 
@@ -203,10 +216,13 @@ def delete_type(key: str) -> None:
 # ==================== CRUD：定义层 ====================
 
 def create_definition(data: dict) -> dict:
+    name = (data.get("name") or "").strip()
+    if not name:
+        raise ValueError("定义名称不能为空")
     key = data.get("key") or uid("dd-")
     if repo.def_key_exists(key):
         raise ValueError(f"定义 key '{key}' 已存在")
-    repo.insert_definition(key, data.get("group", "A"), data["name"], data.get("definition", ""),
+    repo.insert_definition(key, data.get("group", "A"), name, data.get("definition", ""),
                            data.get("criteria", ""), data.get("cause", ""), data.get("impact", ""),
                            data.get("family", ""), data.get("tools_text", ""), data.get("maps_to", ""),
                            1 if data.get("enabled", True) else 0, 0, data.get("sort", 99))
@@ -256,10 +272,13 @@ def list_groups() -> list[dict]:
 
 
 def create_group(data: dict) -> dict:
+    name = (data.get("name") or "").strip()
+    if not name:
+        raise ValueError("分类名称不能为空")
     code = data.get("code") or uid("G-")
     if repo.group_code_exists(code):
         raise ValueError(f"分类 code '{code}' 已存在")
-    repo.insert_group(code, data["name"], data.get("kind", "defect"), data.get("color", "#6b7280"),
+    repo.insert_group(code, name, data.get("kind", "defect"), data.get("color", "#6b7280"),
                       data.get("sort", 99), 0)
     return _must(repo.get_group_row(code))
 

@@ -100,16 +100,20 @@ async def stream_chat(
     logger.info("LLM 请求 %s 模型=%s 消息=%d 工具=%d",
                 url, api_model, len(body["messages"]), len(tools or []))
 
-    tool_states: dict[int, dict] = {}      # index → {id, name, args_raw}
-    usage_info = {"input": 0, "output": 0, "total": 0}
-    stop_reason = "stop"
     retry_count = 0
     max_retries = 2
 
     while retry_count <= max_retries:
+        # 每次重试必须重置流式聚合态，防止中途断流重连后新旧工具参数片段拼接成非法 JSON
+        tool_states: dict[int, dict] = {}      # index → {id, name, args_raw}
+        usage_info = {"input": 0, "output": 0, "total": 0}
+        stop_reason = "stop"
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=30.0)) as client:
-                async with client.stream("POST", url, json=body, headers=headers) as response:
+            from contextlib import nullcontext
+            from ...core import http_pool
+            async with nullcontext(http_pool.async_client()) as client:
+                async with client.stream("POST", url, json=body, headers=headers,
+                                         timeout=httpx.Timeout(timeout, connect=30.0)) as response:
                     if response.status_code >= 400:
                         error_body = (await response.aread()).decode("utf-8", "replace")[:800]
                         logger.error("LLM HTTP %s: %s", response.status_code, error_body)

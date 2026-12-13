@@ -21,7 +21,6 @@ SQL 已下沉 repo/llm_repo；本层只留 httpx 裸调、鉴权头、embedding/
 """
 from __future__ import annotations
 import json
-import httpx
 from ..core.db import uid, transaction
 from ..core.errors import err
 from ..core import config
@@ -157,10 +156,10 @@ def discover_models(provider_id: str) -> list[str]:
     cfg = {"base_url": p["base_url"].rstrip("/"), "api_key": p["api_key"],
            "api": p["api"], "headers": json.loads(p.get("headers_json") or "{}")}
     try:
-        with httpx.Client(timeout=20) as client:
-            r = client.get(cfg["base_url"] + "/models", headers=auth_headers(cfg))
-            r.raise_for_status()
-            return [m["id"] for m in r.json().get("data", [])]
+        from ..core.http_pool import sync_client
+        r = sync_client().get(cfg["base_url"] + "/models", headers=auth_headers(cfg), timeout=20)
+        r.raise_for_status()
+        return [m["id"] for m in r.json().get("data", [])]
     except Exception as exc:
         raise err("LLM_UNAVAILABLE", f"模型发现失败：{type(exc).__name__}: {exc}") from exc
 
@@ -195,14 +194,42 @@ def test_model(model_id: str) -> dict:
 # ---------------------------------------------------------------- 远程 embedding
 def embed_via_api(cfg: dict, text: str) -> list[float]:
     """OpenAI 兼容 /embeddings；返回归一化向量。失败抛异常由调用方降级。"""
-    with httpx.Client(timeout=60) as client:
-        r = client.post(cfg["base_url"] + "/embeddings", headers=auth_headers(cfg),
-                        json={"model": cfg["model"], "input": text})
+    from ..core.http_pool import sync_client
+    r = sync_client().post(cfg["base_url"] + "/embeddings", headers=auth_headers(cfg),
+                           json={"model": cfg["model"], "input": text}, timeout=60)
     if r.status_code >= 400:
         raise err("LLM_UNAVAILABLE", f"embedding HTTP {r.status_code}: {r.text[:300]}")
     vec = r.json()["data"][0]["embedding"]
     norm = sum(x * x for x in vec) ** 0.5 or 1.0
     return [float(x / norm) for x in vec]
+
+
+def embed_batch_via_api(cfg: dict, texts: list[str], batch_size: int = 16) -> list[list[float]]:
+    """OpenAI 兼容批量 /embeddings（复用长连接，按 batch_size 切片发送，遇网关不支持数组时自动降级单条）。"""
+    if not texts:
+        return []
+    from ..core.http_pool import sync_client
+    cli = sync_client()
+    out: list[list[float]] = []
+    for start in range(0, len(texts), batch_size):
+        chunk = texts[start:start + batch_size]
+        r = cli.post(cfg["base_url"] + "/embeddings", headers=auth_headers(cfg),
+                     json={"model": cfg["model"], "input": chunk}, timeout=60)
+        if r.status_code >= 400:
+            # 某些非标准网关不接受数组 input：退回逐条复用同一长连接
+            for t in chunk:
+                out.append(embed_via_api(cfg, t))
+            continue
+        rows = sorted(r.json().get("data") or [], key=lambda x: x.get("index", 0))
+        if len(rows) != len(chunk):
+            for t in chunk:
+                out.append(embed_via_api(cfg, t))
+            continue
+        for item in rows:
+            vec = item["embedding"]
+            norm = sum(x * x for x in vec) ** 0.5 or 1.0
+            out.append([float(x / norm) for x in vec])
+    return out
 
 
 # ---------------------------------------------------------------- 远程 reranker
@@ -213,11 +240,11 @@ def rerank_via_api(cfg: dict, query_text: str, documents: list[str], top_n: int 
     返回：[{index, relevance_score}] 按分数降序。
     内网部署的 bge-reranker / gte-reranker 等通常走 TEI /rerank 或 OpenAI 兼容 /rerank。
     """
+    from ..core.http_pool import sync_client
     body: dict = {"model": cfg["model"], "query": query_text, "documents": documents}
     if top_n:
         body["top_n"] = top_n
-    with httpx.Client(timeout=60) as client:
-        r = client.post(cfg["base_url"] + "/rerank", headers=auth_headers(cfg), json=body)
+    r = sync_client().post(cfg["base_url"] + "/rerank", headers=auth_headers(cfg), json=body, timeout=60)
     if r.status_code >= 400:
         raise err("LLM_UNAVAILABLE", f"rerank HTTP {r.status_code}: {r.text[:300]}")
     data = r.json()

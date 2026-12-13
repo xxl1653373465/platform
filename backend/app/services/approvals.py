@@ -1,6 +1,6 @@
 ﻿from __future__ import annotations
 import json, re
-from ..core.db import uid
+from ..core.db import uid, transaction
 from ..core.errors import err
 from ..core import events
 from ..repo import approval_repo as repo
@@ -85,49 +85,68 @@ def create_pending(module: str, *, title: str, summary: str, tags: list[str] | N
 
 
 def approve(item_uid: str, by: str) -> dict:
-    a = repo.get_item(item_uid)
-    if not a:
-        raise err("NOT_FOUND", "待审项不存在")
-    if a["status"] != "pending":
-        raise err("TASK_STATE_INVALID", "该待审项已处理")
-    tags = json.loads(a.get("tags") or "[]")
-    if a["module"] == "knowledge":
-        lib = a.get("target") or "lib-mesh"
-        eid = uid("ke-")
-        repo.insert_knowledge_entry(eid, lib, a["title"], a["summary"],
-                                    json.dumps(tags, ensure_ascii=False), a["source"] or "审批入库",
-                                    a["scope"], by, a.get("model") or "", a.get("domain") or "",
-                                    a.get("model") or "", a.get("part") or "")
-        repo.bump_library(lib)
-    elif a.get("type") == "param" and a.get("target") and a["target"] != "memory":
-        # 参数记忆：提交时已建好 memory_param 行（target=参数 id），批准只改状态，
-        # 不能再插一条经验，否则同一次提交会在两个页签里各出现一次。
-        eid = a["target"]
-        repo.publish_param(eid)
-    else:
-        eid = uid("EX-")
-        repo.insert_experience(eid, a["title"], a["summary"], a["source"], a["scope"],
-                               a.get("domain") or "", a.get("model") or "", a.get("part") or "",
-                               by, a.get("model") or "")
-    # 把提交时选的统一分类挂到正式对象上（知识条目 / 经验记忆）
-    try:
-        from . import taxonomy
-        pend = repo.staged_tags(item_uid)
-        etype = ("kb_entry" if a["module"] == "knowledge"
-                 else "memory_param" if a.get("type") == "param" else "memory_experience")
-        if pend:
-            taxonomy.set_tags(etype, eid, pend)
-        repo.clear_staged(item_uid)
-    except Exception:
-        pass
-    if a.get("convert_from") == "experience" and a.get("convert_experience_id"):
-        memory_repo.delete_experience(a["convert_experience_id"])
-    if a.get("convert_from") == "knowledge" and a.get("convert_entry_id"):
-        src = repo.get_knowledge_entry(a["convert_entry_id"])
-        if src:
-            repo.delete_knowledge_entry(a["convert_entry_id"])
-            repo.decrement_library(src["library_id"])
-    repo.mark_approved(item_uid, by)
+    # 全链路包入单事务，并以 WHERE status='pending' 原子抢占杜绝并发双重批准（TOCTOU）
+    with transaction():
+        a = repo.get_item(item_uid)
+        if not a:
+            raise err("NOT_FOUND", "待审项不存在")
+        if a["status"] != "pending" or not repo.claim_pending_approved(item_uid, by):
+            raise err("TASK_STATE_INVALID", "该待审项已处理")
+        tags = json.loads(a.get("tags") or "[]")
+        if a["module"] == "knowledge":
+            lib = a.get("target") or "lib-mesh"
+            if lib == "memory" or lib.startswith("mp-"):
+                lib = "lib-mesh"
+            eid = uid("ke-")
+            repo.insert_knowledge_entry(eid, lib, a["title"], a["summary"],
+                                        json.dumps(tags, ensure_ascii=False), a["source"] or "审批入库",
+                                        a["scope"], by, a.get("model") or "", a.get("domain") or "",
+                                        a.get("model") or "", a.get("part") or "")
+            repo.bump_library(lib)
+        elif a.get("type") == "param" and a.get("target") and a["target"] != "memory":
+            # 参数记忆：提交时已建好 memory_param 行（target=参数 id），批准只改状态，
+            # 不能再插一条经验，否则同一次提交会在两个页签里各出现一次。
+            eid = a["target"]
+            repo.publish_param(eid)
+        else:
+            eid = uid("EX-")
+            repo.insert_experience(eid, a["title"], a["summary"], a["source"], a["scope"],
+                                   a.get("domain") or "", a.get("model") or "", a.get("part") or "",
+                                   by, a.get("model") or "")
+        # 把提交时选的统一分类挂到正式对象上（知识条目 / 经验记忆）
+        try:
+            from . import taxonomy
+            pend = repo.staged_tags(item_uid)
+            etype = ("kb_entry" if a["module"] == "knowledge"
+                     else "memory_param" if a.get("type") == "param" else "memory_experience")
+            if pend:
+                taxonomy.set_tags(etype, eid, pend)
+            repo.clear_staged(item_uid)
+        except Exception:
+            pass
+        if a.get("convert_from") == "experience" and a.get("convert_experience_id"):
+            memory_repo.delete_experience(a["convert_experience_id"])
+            try:
+                from . import taxonomy
+                taxonomy.clear_entity("memory_experience", a["convert_experience_id"])
+            except Exception:
+                pass
+        if a.get("convert_from") == "knowledge" and a.get("convert_entry_id"):
+            src = repo.get_knowledge_entry(a["convert_entry_id"])
+            if src:
+                repo.delete_knowledge_entry(a["convert_entry_id"])
+                repo.decrement_library(src["library_id"])
+                try:
+                    from . import taxonomy
+                    taxonomy.clear_entity("kb_entry", a["convert_entry_id"])
+                except Exception:
+                    pass
+    if a["module"] == "knowledge" or a.get("convert_from") == "knowledge":
+        try:
+            from .knowledge import catalog
+            catalog.invalidate()
+        except Exception:
+            pass
     events.publish("approval.approved", {"uid": item_uid, "module": a["module"], "entry_id": eid, "by": by,
                                          "convert_from": a.get("convert_from") or ""}, producer="ApprovalService")
     return {"ok": True, "uid": item_uid, "entry_id": eid, "module": a["module"]}

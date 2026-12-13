@@ -124,10 +124,9 @@ class ReflectionLoop:
         return rr
 
     def should_stop(self) -> bool:
-        """主循环每轮查询：连续失败是否已达上限。
-
-        这是原 DeepAgent 缺失的接线——配置里的 max_reflection_rounds 现在真正生效。
-        """
+        """主循环每轮查询：连续失败是否已达上限（auto_correct=False 时首次失败即停）。"""
+        if not self.auto_correct and self._consecutive_failures >= 1:
+            return True
         return self._consecutive_failures >= self.max_rounds
 
     def failure_streak(self) -> int:

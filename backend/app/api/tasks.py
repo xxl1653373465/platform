@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse
-from ..core.security import current_user, require
+from ..core.security import current_user, require, safe_path_under
 from ..core.db import query, one, execute
 from ..core.config import DATA_DIR
 from ..core.errors import err
@@ -21,9 +21,11 @@ def _task_out(t: dict, detail: bool = False) -> dict:
         params = {}
     out = {**t, "params": params, "id": t["task_id"]}
     if detail:
-        out["stages"] = query("SELECT * FROM mesh_stage WHERE task_id=? ORDER BY seq", (t["task_id"],))
+        stages = query("SELECT * FROM mesh_stage WHERE task_id=? ORDER BY seq", (t["task_id"],))
+        stage_status = {st["stage_key"]: st["status"] for st in stages}
+        out["stages"] = stages
         out["dag"] = [{"key": s["key"], "name": s["name"], "agent": s["agent"],
-                       "status": (one("SELECT status FROM mesh_stage WHERE task_id=? AND stage_key=?", (t["task_id"], s["key"])) or {"status": "pending"})["status"]}
+                       "status": stage_status.get(s["key"], "pending")}
                       for s in STAGES]
         out["quality_rows"] = json.loads(t.get("quality") or "[]") if t.get("quality") else []
         out["artifacts"] = _artifacts(t)
@@ -39,7 +41,10 @@ def _task_out(t: dict, detail: bool = False) -> dict:
 
 def _artifacts(t: dict) -> list[dict]:
     proj = t.get("project_id") or ("proj-" + t["task_id"])
-    root = DATA_DIR / "projects" / proj
+    try:
+        root = safe_path_under(DATA_DIR / "projects", proj, label="project_id")
+    except Exception:
+        return []
     out = []
     if root.exists():
         for p in sorted(root.rglob("*")):
@@ -65,6 +70,7 @@ def list_tasks(status: str | None = None, page: int = 1, size: int = 50):
 @router.post("/tasks")
 def create(body: dict, request: Request):
     cu = current_user(request)
+    require(cu, "train")
     return mesh_engine.create_task(body, cu["name"], source=body.get("source", "ui"))
 
 
@@ -85,7 +91,7 @@ def approve(task_id: str, request: Request):
 
 @router.post("/tasks/{task_id}/retry")
 def retry(task_id: str, body: dict | None = None, *, request: Request):
-    current_user(request)
+    require(current_user(request), "train")
     b = body or {}
     return mesh_engine.retry(task_id, b.get("mode", "resume"), b.get("params") or None)
 
@@ -93,13 +99,13 @@ def retry(task_id: str, body: dict | None = None, *, request: Request):
 @router.post("/tasks/{task_id}/rerun")
 def rerun(task_id: str, body: dict | None = None, *, request: Request):
     """调参重跑（全阶段），产出新的产物版本；旧版本保留可回看。"""
-    current_user(request)
+    require(current_user(request), "train")
     return mesh_engine.rerun(task_id, (body or {}).get("params") or None)
 
 
 @router.post("/tasks/{task_id}/cancel")
 def cancel(task_id: str, request: Request):
-    current_user(request)
+    require(current_user(request), "train")
     return mesh_engine.cancel(task_id)
 
 
@@ -170,7 +176,7 @@ def report(task_id: str, version: str = ""):
     if not version:
         v = one("SELECT version FROM mesh_artifact_version WHERE task_id=? ORDER BY attempt DESC LIMIT 1", (task_id,))
         version = (v or {}).get("version") or "v1"
-    p = DATA_DIR / "projects" / proj / "03_mesh" / version / "mesh-report.md"
+    p = safe_path_under(DATA_DIR / "projects", proj, "03_mesh", version, "mesh-report.md", label="报告版本")
     if not p.exists():
         raise err("NOT_FOUND", f"报告尚未生成（版本 {version}）")
     return {"version": version, "md_path": str(p),
@@ -201,6 +207,7 @@ def failure(task_id: str):
 @router.post("/tasks/{task_id}/escalate")
 def escalate(task_id: str, body: dict, request: Request):
     cu = current_user(request)
+    require(cu, "train")
     from ..services.approvals import create_pending
     a = create_pending("memory", title="任务求助：" + (body.get("question") or "")[:40],
                        summary=(body.get("question") or "") + "\n选项：" + json.dumps(body.get("options") or [], ensure_ascii=False),

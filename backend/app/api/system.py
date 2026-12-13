@@ -2,9 +2,12 @@
 import asyncio, re, time
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
-from ..core.config import APP_NAME, APP_VERSION, LLM_BASE_URL, LLM_MODEL, DATA_DIR
+from ..core.config import (
+    APP_NAME, APP_VERSION, LLM_BASE_URL, LLM_MODEL, DATA_DIR, GRIDSTAR_AGENT_ROOT,
+)
 from ..core.db import one
 from ..core import events
+from ..core.security import current_user, require
 from ..services import llm, llm_config
 from ..services.knowledge import embed as embed_mod
 from ..services.knowledge import vector_store
@@ -34,6 +37,16 @@ def meta():
             "llm": {"base_url": cfg.get("base_url") or LLM_BASE_URL,
                     "model": cfg.get("model") or LLM_MODEL,
                     "configured": bool(cfg.get("api_key"))},
+            "paths": {
+                "data_dir": str(DATA_DIR),
+                "exports_dir": str(DATA_DIR / "geometry" / "exports"),
+                "annotations_dir": str(DATA_DIR / "annotations" / "defect"),
+                "reports_dir": str(DATA_DIR / "geometry" / "reports"),
+                "knowledge_dir": str(DATA_DIR / "knowledge"),
+                "datasets_dir": str(DATA_DIR / "datasets" / "missile"),
+                "demo_dir": str(GRIDSTAR_AGENT_ROOT / "res" / "demo"),
+                "skills_dir": str(GRIDSTAR_AGENT_ROOT / "skills"),
+            },
             "embedding": embed_mod.status(), "vector": vector_store.status(), "graph": graph.status()}
 
 
@@ -82,13 +95,14 @@ async def sse(request: Request, stream: str = "all", last_event_id: int | None =
                 if time.time() - last_ping > 15:
                     yield ": ping\n\n"
                     last_ping = time.time()
-                await asyncio.to_thread(events.wait_for_change, seq, 0.7)
+                await events.async_wait_for_change(seq, 5.0)
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @router.get("/logs/download")
-def download_log(name: str = "app"):
+def download_log(request: Request, name: str = "app"):
+    require(current_user(request), "config")
     # name 只允许日志基名（字母数字_-）：原来直接拼路径，
     # ?name=../../xxx 可跳出 logs 目录读取任意 .log 后缀文件。
     if not re.fullmatch(r"[A-Za-z0-9_\-]+", name or ""):

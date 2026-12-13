@@ -155,14 +155,16 @@ def list_skills(domain: str = "", only_enabled: bool = True) -> list[dict]:
     return rows
 
 
-def match_skills(text: str, limit: int = 3) -> list[dict]:
+def match_skills(text: str, limit: int = 3, skills: list[dict] | None = None) -> list[dict]:
     """按用户问题匹配 Skill：触发词命中优先，其次名称/标签/描述。
 
     纯规则、可解释、离线；命中即返回证据词，便于界面展示「为什么选它」。
+    支持外部传入已查好的 skills 列表以消除 discover() 内的重复全表查询。
     """
     hay = (text or "").lower()
     scored = []
-    for s in list_skills():
+    pool = skills if skills is not None else list_skills()
+    for s in pool:
         score, ev = 0, []
         for trig in re.split(r"[,，;；\s]+", s.get("trigger") or ""):
             t = trig.strip().lower()
@@ -212,17 +214,17 @@ def _skill_tool_names(skills: list[dict]) -> set[str]:
     """
     names: set[str] = set()
     for s in skills or []:
-        sid = s.get("skill_id")
-        body = {}
-        if sid:
+        # list_skills() 本身已带完整 content/steps；仅当调用方传入轻量对象缺正文时才回退查库，消除 N+1
+        body: dict = {}
+        if not (s.get("content") or s.get("steps")) and s.get("skill_id"):
             try:
-                body = skill_body(sid) or {}
+                body = skill_body(s["skill_id"]) or {}
             except Exception:
                 body = {}
         blob = " ".join([
-            str(body.get("content") or s.get("content") or ""),
-            str(body.get("description") or s.get("description") or ""),
-            " ".join(str(x) for x in (body.get("steps") or s.get("steps") or [])),
+            str(s.get("content") or body.get("content") or ""),
+            str(s.get("description") or body.get("description") or ""),
+            " ".join(str(x) for x in (s.get("steps") or body.get("steps") or [])),
         ])
         for w in re.findall(r"(?<![A-Za-z0-9])[A-Z][A-Za-z0-9]{5,}(?![A-Za-z0-9])", blob):
             if any(c.islower() for c in w) and any(c.isupper() for c in w[1:]):
@@ -252,7 +254,7 @@ def discover(query_text: str = "", domain: str = "", top_tools: int = 12,
     except Exception:
         skills = []; degraded.append("skills_unavailable")
     try:
-        matched = match_skills(query_text, top_skills) if query_text else []
+        matched = match_skills(query_text, top_skills, skills=skills) if query_text else []
     except Exception:
         matched = []
 
@@ -331,19 +333,20 @@ def build_capability_prompt(d: dict) -> str:
     remote_all = d.get("remote_all_names") or [t["tool_id"] for t in (d.get("remote_tools") or [])]
     if remote_all:
         loaded = [t.get("remote_name") or t["tool_id"] for t in (d.get("remote_tools") or [])]
+        loaded_set = set(loaded)
+        rest = [n for n in remote_all if n not in loaded_set]
         lines.append("【MCP 远程工具（共 %d 个，**全部真实可用**）】" % d.get("remote_total", len(remote_all)))
-        lines.append("全量清单：" + "、".join(remote_all))
-        lines.append("本轮已加载调用 schema（%d 个，可直接调用）：%s"
-                     % (len(loaded), "、".join(loaded)))
-        rest = [n for n in remote_all if n not in set(loaded)]
+        if loaded:
+            lines.append("本轮已加载调用 schema（%d 个，可直接调用）：%s"
+                         % (len(loaded), "、".join(loaded)))
         if rest:
-            lines.append("尚未加载 schema（%d 个，**不是不存在**）：%s"
+            lines.append("其余已纳管工具（%d 个，尚未加载 schema，**不是不存在**）：%s"
                          % (len(rest), "、".join(rest)))
     if not lines:
         return ""
     lines.append(
-        "注意：以上为**实时查询**结果。全量清单里的工具都真实存在——"
-        "若需要的工具在清单里但不在「已加载 schema」中，用 load_tools 按名加载后即可调用，"
+        "注意：以上为**实时查询**结果。上述已加载与其余已纳管清单里的工具都真实存在——"
+        "若需要的工具尚未加载 schema，用 load_tools 按名加载后即可调用，"
         "**不要声称「缺少工具」或「工具不可用」**。只有清单外的名字才视为不存在，不要编造。")
     return "\n".join(lines)
 

@@ -1,5 +1,8 @@
 export const API = '/api/v1';
-export const state = { me:null, users:[], services:[], tasks:[], approvals:[], events:[], pending:0, offline:false, chatSid:null };
+export const state = { me:null, users:[], services:[], tasks:[], approvals:[], events:[], pending:0, offline:false, chatSid:null, paths:{} };
+export function defaultPath(key, fallback=''){
+  return (state.paths && state.paths[key]) || fallback;
+}
 
 /* 页面级状态仓库：切换页签/路由不再丢失识别结果、方案选择、轮次等。
    原型用 localStorage 保存演示态；平台把权威态放后端，这里只缓存 UI 态。 */
@@ -132,7 +135,7 @@ export function confirmBox(title, body, okText='确定'){
 }
 
 export function taskCard(t){
-  return `<a class="pf-sec" style="display:block;color:inherit" href="#/mesh?task=${t.task_id}">
+  return `<a class="pf-sec" style="display:block;color:inherit" href="#/mesh?task=${encodeURIComponent(t.task_id||'')}">
     <div class="pf-between"><b style="font-size:13px">${esc(t.title||t.task_id)}</b>${statusChip(t.status)}</div>
     <div class="pf-mini" style="margin:4px 0 8px">${esc(t.task_id)} · ${esc(t.priority||'P1')} · ${esc(t.owner||'')}</div>
     <div class="pf-progress"><i style="width:${Number(t.progress||0)}%"></i></div>
@@ -140,6 +143,7 @@ export function taskCard(t){
 }
 
 const _captureShown=new Set();
+let _captureTimer=null;
 export function capturePrompt(c){
   if(!c || !c.type || c.skip || c.action) return;
   // v3.49 问题4：只给「当前正在查看的会话」弹沉淀卡。SSE 会把所有会话的 capture.judged
@@ -160,7 +164,8 @@ export function capturePrompt(c){
     <div class="pf-mini">已自动转入待审批，无需手动操作。</div>
   </div></div>`;
   refreshBadges();
-  setTimeout(()=>{ root.innerHTML=''; },5000);
+  if(_captureTimer) clearTimeout(_captureTimer);
+  _captureTimer=setTimeout(()=>{ root.innerHTML=''; _captureTimer=null; },5000);
 }
 
 export function shell(){
@@ -185,7 +190,7 @@ export function shell(){
       <a class="top-pill ${connected?'ok':'warn'}" href="#/tools"><span class="dot ${connected?'ok':'warn'}"></span><span>服务 ${connected}/${state.services.filter(s=>s.integrated).length}</span></a>
       <a class="top-pill approval" href="#/knowledge?tab=pending" title="模块内待审">${icon('alert',13)}<span>待审 <b id="top-pending">${state.pending||0}</b></span></a>
       <div class="user-switch"><span class="us-av">${esc((user.name||'U').slice(0,1))}</span><span class="us-meta"><b>${esc(user.name)}</b><span>${esc(user.role_label)} · ${esc(user.location||'')}</span></span>
-        ${user.switch_allowed?`<select id="user-switch" aria-label="切换当前用户">${state.users.map(u=>`<option value="${u.user_id}" ${u.user_id===user.user_id?'selected':''}>${esc(u.name)} · ${esc(roleLabel(u.role))}</option>`).join('')}</select>`:'<span class="pf-mini" style="margin-left:6px">身份切换需管理员</span>'}</div>
+        ${user.switch_allowed?`<select id="user-switch" aria-label="切换当前用户">${state.users.map(u=>`<option value="${esc(u.user_id)}" ${u.user_id===user.user_id?'selected':''}>${esc(u.name)} · ${esc(roleLabel(u.role))}</option>`).join('')}</select>`:'<span class="pf-mini" style="margin-left:6px">身份切换需管理员</span>'}</div>
       <a class="btn tiny nav-home" href="#/index">导航</a>
     </div>`;
   const sel=document.getElementById('user-switch');
@@ -230,8 +235,9 @@ export async function refreshBadges(){
 }
 
 export async function bootstrapAuth(){
-  const [me,us]=await Promise.all([get('/users/me'),get('/users')]);
+  const [me,us,meta]=await Promise.all([get('/users/me'),get('/users'),get('/meta').catch(()=>null)]);
   state.me=me; state.users=us.items||[];
+  if(meta && meta.paths) state.paths=meta.paths;
 }
 
 /* 事件分发：统一走 emit()，同时投递到 document 与 window，
@@ -433,8 +439,9 @@ let _renderPending=false;
 export async function render(){
   if(_rendering){ _renderPending=true; return; }
   _rendering=true;
-  // 离开上一页前执行清理（定时器 / 事件订阅），避免泄漏与重复订阅
+  // 离开上一页前执行清理（定时器 / 事件订阅 / 残留弹窗），避免泄漏与遮罩滞留
   _cleanup.forEach(f=>{try{f()}catch{}}); _cleanup=[];
+  const modalRoot=document.getElementById('modals'); if(modalRoot) modalRoot.innerHTML='';
   const {page,q}=currentRoute();
   shell();
   const view=document.getElementById('view');

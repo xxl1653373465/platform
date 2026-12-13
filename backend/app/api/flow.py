@@ -11,7 +11,15 @@ router = APIRouter(prefix="/api/v1", tags=["flow"])
 
 def _ctx() -> dict:
     r = flow_repo.get_context_row()
-    r["cleanFiles"] = json.loads(r.get("clean_files") or "[]")
+    raw_clean = r.get("clean_files") or "[]"
+    try:
+        parsed_clean = json.loads(raw_clean)
+        # 兼容历史双重 json.dumps 残留的字符串值
+        if isinstance(parsed_clean, str):
+            parsed_clean = json.loads(parsed_clean)
+    except Exception:
+        parsed_clean = []
+    r["cleanFiles"] = parsed_clean if isinstance(parsed_clean, list) else []
     r["cleanDir"] = r.get("clean_dir") or ""
     r["partsConfirmed"] = bool(r.get("parts_confirmed"))
     r["planExecuted"] = bool(r.get("plan_executed"))
@@ -54,8 +62,6 @@ def patch_context(body: FlowContextPatch, request: Request):
             v = data[k]
             if k == "cleanFiles":
                 v = json.dumps(v or [], ensure_ascii=False)
-                if v != "[]":
-                    v = json.dumps(v) if isinstance(v, str) else v
             if isinstance(v, bool):
                 v = 1 if v else 0
             fields[col] = v

@@ -1,8 +1,8 @@
 ﻿from __future__ import annotations
 import json
 import time
-import httpx
 from ..core.errors import err
+from ..core.http_pool import sync_client
 from . import llm_config
 
 
@@ -29,8 +29,7 @@ def chat(messages: list[dict], *, model: str | None = None, model_id: str | None
     if json_mode:
         body["response_format"] = {"type": "json_object"}
     try:
-        with httpx.Client(timeout=timeout) as client:
-            r = client.post(url, headers=llm_config.auth_headers(cfg), json=body)
+        r = sync_client().post(url, headers=llm_config.auth_headers(cfg), json=body, timeout=timeout)
     except Exception as exc:
         raise err("LLM_UNAVAILABLE", f"LLM 请求异常：{type(exc).__name__}: {exc}") from exc
     if r.status_code >= 400:
@@ -84,8 +83,7 @@ def chat_stream(messages: list[dict], *, model_id: str | None = None,
     usage: dict = {}
     model_name = api_model
     try:
-        with httpx.Client(timeout=timeout) as client:
-            with client.stream("POST", url, headers=llm_config.auth_headers(cfg), json=body) as r:
+        with sync_client().stream("POST", url, headers=llm_config.auth_headers(cfg), json=body, timeout=timeout) as r:
                 if r.status_code >= 400:
                     detail = r.read().decode("utf-8", errors="ignore")[:500]
                     raise err("LLM_UNAVAILABLE", f"LLM HTTP {r.status_code}: {detail}")
@@ -146,8 +144,7 @@ def _anthropic(cfg: dict, messages: list[dict], api_model: str, temperature: flo
     if system:
         body["system"] = system
     try:
-        with httpx.Client(timeout=timeout) as client:
-            r = client.post(cfg["base_url"] + "/messages", headers=llm_config.auth_headers(cfg), json=body)
+        r = sync_client().post(cfg["base_url"] + "/messages", headers=llm_config.auth_headers(cfg), json=body, timeout=timeout)
     except Exception as exc:
         raise err("LLM_UNAVAILABLE", f"LLM 请求异常：{type(exc).__name__}: {exc}") from exc
     if r.status_code >= 400:
@@ -168,9 +165,8 @@ def models() -> list[str]:
     if not cfg["api_key"]:
         return []
     try:
-        with httpx.Client(timeout=20) as client:
-            r = client.get(cfg["base_url"] + "/models", headers=llm_config.auth_headers(cfg))
-            r.raise_for_status()
-            return [m["id"] for m in r.json().get("data", [])]
+        r = sync_client().get(cfg["base_url"] + "/models", headers=llm_config.auth_headers(cfg), timeout=20)
+        r.raise_for_status()
+        return [m["id"] for m in r.json().get("data", [])]
     except Exception:
         return []

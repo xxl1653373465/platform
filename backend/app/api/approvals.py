@@ -30,6 +30,7 @@ def stats():
 def create(body: dict, request: Request):
     cu = current_user(request)
     module = body.get("module") or ("knowledge" if body.get("type") != "memory" else "memory")
+    require(cu, "knowledge_write" if module == "knowledge" else "memory_write")
     target = body.get("target") or ("lib-mesh" if module == "knowledge" else "memory")
     r = svc.create_pending(module, title=body.get("title", "对话沉淀"),
                            summary=body.get("summary", ""), tags=body.get("tags") or [],
@@ -52,6 +53,8 @@ def approve(uid: str, request: Request):
 @router.post("/approvals/{uid}/reject")
 def reject(uid: str, body: dict, request: Request):
     cu = current_user(request)
+    mod = approval_repo.get_module(uid)
+    require(cu, "knowledge_approve" if mod == "knowledge" else "memory_approve")
     return svc.reject(uid, body.get("reason", ""), cu["name"])
 
 
@@ -85,13 +88,16 @@ def delete(uid: str, request: Request):
 @router.post("/approvals/{uid}/edit")
 def edit(uid: str, body: dict, request: Request):
     cu = current_user(request)
-    require(cu, "knowledge_approve")
+    mod = approval_repo.get_module(uid)
+    require(cu, "knowledge_approve" if mod == "knowledge" else "memory_approve")
     return svc.edit(uid, body)
 
 
 @router.post("/approvals/{uid}/transfer")
 def transfer(uid: str, body: dict, request: Request):
     cu = current_user(request)
+    mod = approval_repo.get_module(uid)
+    require(cu, "knowledge_approve" if mod == "knowledge" else "memory_approve")
     res = svc.transfer(uid, body.get("target_module", "memory"), bool(body.get("force")), cu["name"])
     if not res.get("ok"):
         return JSONResponse({**res, "error": {"code": res.get("code", "DUPLICATE_FOUND"), "message": "目标模块存在相似条目"}},

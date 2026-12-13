@@ -137,17 +137,19 @@ def put_entry_tags(entry_id: str, body: dict, request: Request):
 
 @router.post("/kb/entries/{entry_id}/tags")
 def post_entry_tags(entry_id: str, body: dict, request: Request):
-    """增量追加分类（自动打标采纳）。"""
+    """增量追加分类（自动打标采纳）：统一走 taxonomy 同步双表。"""
     cu = current_user(request)
     require(cu, "knowledge_write")
-    return facets.add_entry_tags(entry_id, body.get("tag_ids") or [], body.get("origin", "manual"))
+    from ..services import taxonomy
+    return taxonomy.add_tags("kb_entry", entry_id, body.get("tag_ids") or [], body.get("origin", "manual"))
 
 
 @router.delete("/kb/entries/{entry_id}/tags/{tag_id}")
 def del_entry_tag(entry_id: str, tag_id: str, request: Request):
     cu = current_user(request)
     require(cu, "knowledge_write")
-    return facets.remove_entry_tag(entry_id, tag_id)
+    from ..services import taxonomy
+    return taxonomy.remove_tag("kb_entry", entry_id, tag_id)
 
 
 @router.post("/kb/suggest")
@@ -171,11 +173,19 @@ def auto_tag(entry_id: str, body: dict | None = None, *, request: Request):
     e = one("SELECT * FROM knowledge_entry WHERE entry_id=?", (entry_id,))
     if not e:
         raise err("NOT_FOUND", "条目不存在")
-    chunk = one("""SELECT c.text FROM kb_chunk c JOIN ingest_file f ON f.file_id=c.file_id
-                   WHERE f.library_id=? AND c.seq=0 LIMIT 1""", (e["library_id"],)) or {}
+    # 优先按条目绑定的 file_id 查该文件首块，避免多文件库拿错第一个文件的正文
+    chunk: dict = {}
+    if e.get("file_id"):
+        chunk = one("SELECT text FROM kb_chunk WHERE file_id=? ORDER BY seq LIMIT 1", (e["file_id"],)) or {}
+    elif (e.get("source") or "").startswith("上传文件："):
+        fname = (e.get("source") or "")[len("上传文件："):].strip()
+        chunk = one("""SELECT c.text FROM kb_chunk c JOIN ingest_file f ON f.file_id=c.file_id
+                       WHERE f.library_id=? AND f.file_name=? AND c.seq=0 LIMIT 1""",
+                    (e["library_id"], fname)) or {}
     sug = facets.suggest_tags(chunk.get("text", "") or e.get("summary", ""), e.get("title", ""))
     if (body or {}).get("apply"):
-        facets.add_entry_tags(entry_id, [s["tag_id"] for s in sug], origin="auto")
+        from ..services import taxonomy
+        taxonomy.add_tags("kb_entry", entry_id, [s["tag_id"] for s in sug], origin="auto")
     return {"items": sug, "applied": bool((body or {}).get("apply"))}
 
 

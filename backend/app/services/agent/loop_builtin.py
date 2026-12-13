@@ -1,0 +1,375 @@
+"""智能体内置工具定义与分派子模块（自 loop.py 拆分）。
+
+包含：
+- INTERNAL_TOOLS / CALL_AGENT_TOOL 声明与 is_internal_tool()
+- _handle_internal()：计划管理、Skill 正文与资源读取、知识检索/详读、长期记忆召回
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Callable
+
+from ...repo import tool_repo
+from .. import capability
+from .loop_knowledge import _group_libs, _knowledge_cached
+from .session import AgentSession
+
+# ---------------------------------------------------------------- 内部工具声明
+INTERNAL_TOOLS = [
+    {"type": "function", "function": {
+        "name": "update_plan",
+        "description": ("建立分层任务计划（计划→阶段→步骤）。**整个任务只调用一次**："
+                        "确定为多步任务后立即建立，之后推进状态一律用 update_node_status。"
+                        "重复调用不会重建计划：系统按 id/标题合并并保留已完成进度，"
+                        "结构未变时直接忽略。不要为了「更新状态」而重提计划。"),
+        "parameters": {"type": "object", "properties": {
+            "plan_id": {"type": "string", "description": "计划唯一标识，建立后保持不变"},
+            "title": {"type": "string", "description": "计划标题"},
+            "phases": {"type": "array", "description": "阶段列表", "items": {
+                "type": "object", "properties": {
+                    "id": {"type": "string"}, "title": {"type": "string"},
+                    "note": {"type": "string"},
+                    "status": {"type": "string",
+                               "enum": ["pending", "in_progress", "done", "failed", "skipped"],
+                               "description": "可选。已完成的阶段可直接标 done；只允许前进，不会把已完成改回待开始"},
+                    "children": {"type": "array", "description": "该阶段的步骤", "items": {
+                        "type": "object", "properties": {
+                            "id": {"type": "string"}, "title": {"type": "string"},
+                            "note": {"type": "string"},
+                            "status": {"type": "string",
+                                       "enum": ["pending", "in_progress", "done", "failed", "skipped"],
+                                       "description": "可选。已做完的步骤可直接标 done"}},
+                        "required": ["id", "title"]}}},
+                "required": ["id", "title"]}}},
+            "required": ["plan_id", "title", "phases"]}}},
+    {"type": "function", "function": {
+        "name": "update_node_status",
+        "description": ("更新计划节点状态——**这是推进计划的唯一方式**。"
+                        "子节点全部完成后系统自动推进父节点。"
+                        "**批量优先**：要改多个节点时用 nodes 数组一次提交，"
+                        "不要为每个节点各发一次调用（会产生大量并行调用与重复日志）。"
+                        "**只提交状态真的变了的节点**：已是目标状态的节点系统会忽略，"
+                        "重复提交纯属浪费轮次。每完成一个步骤更新一次即可，"
+                        "不要在每轮开头把已标过的节点再标一遍。"),
+        "parameters": {"type": "object", "properties": {
+            "node_id": {"type": "string", "description": "单节点 id（与 nodes 二选一）"},
+            "status": {"type": "string",
+                       "enum": ["pending", "in_progress", "done", "failed", "skipped"],
+                       "description": "配合 node_id 使用"},
+            "note": {"type": "string"},
+            "nodes": {"type": "array",
+                      "description": "批量更新（推荐）：一次提交多个节点的状态变化",
+                      "items": {"type": "object", "properties": {
+                          "node_id": {"type": "string"},
+                          "status": {"type": "string",
+                                     "enum": ["pending", "in_progress", "done",
+                                              "failed", "skipped"]},
+                          "note": {"type": "string"}},
+                          "required": ["node_id", "status"]}}},
+            "required": []}}},
+    {"type": "function", "function": {
+        "name": "load_tools",
+        "description": ("按名加载工具的调用 schema。能力清单里列出的所有远程工具都真实存在，"
+                        "但本轮只加载了其中一部分的 schema；需要的工具若尚未加载 schema，"
+                        "先用本工具加载，下一轮即可直接调用。**不要因为工具未加载就声称缺少工具。**"),
+        "parameters": {"type": "object", "properties": {
+            "names": {"type": "array", "items": {"type": "string"},
+                      "description": "工具名列表，取自能力清单（精确名）"}},
+            "required": ["names"]}}},
+    {"type": "function", "function": {
+        "name": "read_skill",
+        "description": "读取一个 Skill 的完整正文与步骤。使用专项流程前必须先读。",
+        "parameters": {"type": "object", "properties": {
+            "skill_id": {"type": "string", "description": "Skill 标识，取自能力清单"}},
+            "required": ["skill_id"]}}},
+    {"type": "function", "function": {
+        "name": "read_skill_resource",
+        "description": ("读取 Skill 包内的资源文件（如 references/参数基线.md）。"
+                        "路径必须用 read_skill 返回的清单里的精确相对路径。"),
+        "parameters": {"type": "object", "properties": {
+            "skill_id": {"type": "string"},
+            "path": {"type": "string", "description": "包内相对路径"}},
+            "required": ["skill_id", "path"]}}},
+    {"type": "function", "function": {
+        "name": "query_knowledge",
+        "description": ("检索知识库，取回处理方法、经验教训、参数基线、判据与**文档原文**。"
+                        "涉及专业问题/参数/缺陷/流程时先查，避免凭空给参数。"
+                        "query 用自然语言描述问题即可（不需要先识别领域）；"
+                        "library 取自系统提示的「知识库目录」，按问题相关性选库，"
+                        "不填则全库检索。返回带 entry_id / chunk_id，"
+                        "需要更完整内容时用 read_knowledge_entry / read_knowledge_chunk。"),
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string",
+                      "description": "自然语言问题，如「面网格最小角质量闸门是多少」"},
+            "library": {"type": "string",
+                        "description": "库 id 或库名，取自知识库目录，如 kb-tool / 工具参数库"},
+            "top_k": {"type": "integer", "description": "返回条数，默认 5，最大 12"},
+            "domain": {"type": "string", "description": "（可选）领域，如 导弹/飞机/船舶"},
+            "part": {"type": "string", "description": "（可选）部件，如 弹身/弹翼/进气道"},
+            "stage": {"type": "string", "description": "（可选）阶段或缺陷，如 水密/自由边"}},
+            "required": []}}},
+    {"type": "function", "function": {
+        "name": "read_knowledge_entry",
+        "description": ("读一条知识条目的完整内容（参数基线/判据/方法）。"
+                        "query_knowledge 给的摘要不足以确定数值时，用 entry_id 读全文再传参。"),
+        "parameters": {"type": "object", "properties": {
+            "entry_id": {"type": "string", "description": "取自 query_knowledge 返回的 entry_id"}},
+            "required": ["entry_id"]}}},
+    {"type": "function", "function": {
+        "name": "read_knowledge_chunk",
+        "description": ("读知识库文档原文的某一段及其上下文（前后各 window 段）。"
+                        "query_knowledge 返回的原文片段被截断、需要看完整表格或前后文时用。"),
+        "parameters": {"type": "object", "properties": {
+            "chunk_id": {"type": "integer", "description": "取自 query_knowledge 返回的 chunk_id"},
+            "window": {"type": "integer", "description": "前后各取几段，默认 2，最大 5"}},
+            "required": ["chunk_id"]}}},
+    {"type": "function", "function": {
+        "name": "recall_memory",
+        "description": ("查长期记忆：历史沉淀的参数值、经验教训、同类任务台账。"
+                        "用户说「用上次/之前/记忆里的参数」，或要复用历史成功经验时用。"
+                        "返回带 status（published 已发布可信 / pending 待审）与置信度，"
+                        "引用时说明来源；与知识库冲突时以知识库正文为准并提示用户。"),
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "自然语言描述，如「弹身面网格 首层高度」"},
+            "kind": {"type": "string", "enum": ["param", "experience", "ledger"],
+                     "description": "只查某一类；不填则三类都查"},
+            "domain": {"type": "string", "description": "（可选）领域，如 导弹"},
+            "limit": {"type": "integer", "description": "每类返回条数，默认 6，最大 12"}},
+            "required": []}}},
+    {"type": "function", "function": {
+        "name": "ask_user",
+        "description": "向用户提问。需要用户确认或补充信息时调用，调用后本轮暂停等待回复。",
+        "parameters": {"type": "object", "properties": {
+            "question": {"type": "string"},
+            "options": {"type": "array", "items": {"type": "string"},
+                        "description": "2-6 个可选项"}}, "required": ["question"]}}},
+]
+
+# 总调度专属内部工具：委派子任务给注册表里的其他智能体。
+# 只在 agent_def.is_dispatcher=1 时暴露，普通智能体看不到（防止越权互调）。
+CALL_AGENT_TOOL = {"type": "function", "function": {
+    "name": "call_agent",
+    "description": ("把一个明确的子任务委派给专业智能体执行。它会带着自己挂载的工具与 Skill "
+                    "独立完成任务并返回结论。agent_id 必须取自下方智能体目录。"),
+    "parameters": {"type": "object", "properties": {
+        "agent_id": {"type": "string", "description": "目标智能体 id，取自智能体目录"},
+        "task": {"type": "string",
+                 "description": "子任务描述：目标、输入（文件/对象/参数）、期望产出"}},
+        "required": ["agent_id", "task"]}}}
+
+_INTERNAL_NAMES = {t["function"]["name"] for t in INTERNAL_TOOLS} | {"call_agent"}
+
+
+def is_internal_tool(name: str) -> bool:
+    return name in _INTERNAL_NAMES
+
+
+def _handle_internal(
+    tc: dict,
+    session: AgentSession,
+    agent: dict | None = None,
+    knowledge_fetcher: Callable[..., tuple[str, dict]] | None = None,
+) -> dict | None:
+    """执行内部工具。返回给前端的事件，同时其 message 会注入下一轮。"""
+    name, args = tc["name"], tc.get("args") or {}
+    planner = session.planner
+
+    if name == "update_plan":
+        msg = planner.create_plan(args.get("plan_id", ""), args.get("title", ""),
+                                  args.get("phases") or [])
+        return {"type": "plan_update", "message": msg,
+                "plan": planner.plan.to_dict() if planner.plan else None}
+
+    if name == "update_node_status":
+        items = args.get("nodes")
+        if isinstance(items, list) and items:
+            msgs, changed = [], 0
+            for it in items[:40]:
+                if not isinstance(it, dict):
+                    continue
+                nid = str(it.get("node_id") or "")
+                st = str(it.get("status") or "")
+                if not nid or not st:
+                    continue
+                before = planner.signature()
+                m = planner.update_node(nid, st, str(it.get("note") or ""))
+                msgs.append(m)
+                if planner.signature() != before:
+                    changed += 1
+            msg = (f"批量更新 {len(msgs)} 个节点（{changed} 个状态实际变化）："
+                   + "；".join(msgs[:12]))
+            if len(msgs) > 12:
+                msg += f"…（其余 {len(msgs) - 12} 条略）"
+            return {"type": "plan_update", "message": msg, "batch": len(msgs),
+                    "plan": planner.plan.to_dict() if planner.plan else None}
+        nid = args.get("node_id", "")
+        if not nid:
+            return {"type": "plan_update",
+                    "message": "Error: 需要 node_id + status，或用 nodes 数组批量提交",
+                    "plan": planner.plan.to_dict() if planner.plan else None}
+        msg = planner.update_node(nid, args.get("status", ""), args.get("note", ""))
+        return {"type": "plan_update", "message": msg, "node_id": nid,
+                "plan": planner.plan.to_dict() if planner.plan else None}
+
+    if name == "read_skill":
+        sid = args.get("skill_id", "")
+        skills_wl = set((agent or {}).get("skills") or [])
+        if skills_wl and sid not in skills_wl:
+            return {"type": "skill", "message": f"当前智能体未挂载 Skill：{sid}", "skill_id": sid}
+        s = capability.skill_body(sid)
+        if not s or (s.get("enabled") is not None and not s.get("enabled")):
+            return {"type": "skill", "message": f"未找到或已停用 Skill：{sid}", "skill_id": sid}
+        body = (s.get("content") or s.get("description") or "")[:6000]
+        steps = s.get("steps") or []
+        text = f"Skill「{s.get('name')}」正文：\n{body}"
+        if steps:
+            text += "\n步骤：" + " → ".join(str(x) for x in steps[:12])
+        res = capability.skill_resources(sid)
+        if res:
+            text += ("\n可用资源文件（用 read_skill_resource 按需读取）：\n"
+                     + "\n".join(f"- {r}" for r in res[:20]))
+        return {"type": "skill", "skill_id": sid, "name": s.get("name"),
+                "resources": res, "message": text}
+
+    if name == "read_skill_resource":
+        sid, rel = args.get("skill_id", ""), (args.get("path") or "").replace("\\", "/").strip()
+        skills_wl = set((agent or {}).get("skills") or [])
+        if skills_wl and sid not in skills_wl:
+            return {"type": "skill", "message": f"当前智能体未挂载 Skill：{sid}"}
+        s = capability.skill_body(sid)
+        if not s or (s.get("enabled") is not None and not s.get("enabled")):
+            return {"type": "skill", "message": f"未找到或已停用 Skill：{sid}"}
+        row = tool_repo.get_skill_source_path(sid)
+        if not row or not row.get("source_path"):
+            return {"type": "skill", "message": f"Skill {sid} 无资源目录（非文件导入）"}
+        if not rel or rel.startswith("/") or ".." in rel.split("/") or ":" in rel:
+            return {"type": "skill", "message": f"非法资源路径：{rel}"}
+        base = Path(row["source_path"]).parent.resolve()
+        target = (base / rel).resolve()
+        try:
+            target.relative_to(base)
+        except ValueError:
+            return {"type": "skill", "message": "资源路径越出 Skill 目录，已拒绝"}
+        if not target.is_file():
+            return {"type": "skill", "message": f"资源不存在：{rel}"}
+        try:
+            content = target.read_text(encoding="utf-8", errors="replace")[:8000]
+        except Exception as exc:
+            return {"type": "skill", "message": f"读取失败：{exc}"}
+        return {"type": "skill", "skill_id": sid, "path": rel,
+                "message": f"资源 {rel} 内容：\n{content}"}
+
+    if name == "query_knowledge":
+        q = str(args.get("query") or "").strip()
+        if not q:   # 兼容旧口径：只给了 domain/part/stage
+            q = " ".join(str(args.get(k, "")) for k in ("domain", "part", "stage")).strip()
+        lib = str(args.get("library") or "").strip()
+        try:
+            top_k = max(1, min(12, int(args.get("top_k") or 5)))
+        except (TypeError, ValueError):
+            top_k = 5
+        if not q and not lib:
+            return {"type": "knowledge", "groups": {},
+                    "message": "Error: query 不能为空——用自然语言描述要查的问题。"}
+        text, groups = _knowledge_cached(
+            q or lib, limit=top_k, library=lib, session=session, fetcher=knowledge_fetcher,
+        )
+        if not groups:
+            return {"type": "knowledge", "groups": {},
+                    "message": (f"知识库暂无「{q or lib}」相关沉淀。可换措辞重试，"
+                                "或去掉 library 做全库检索。"
+                                "这只说明平台没有这条沉淀，**不是让你拒答**："
+                                "概念/原理类问题可用自身知识回答，并注明「通用知识，非平台依据」；"
+                                "但本平台的具体数值仍**不要编造**，查不到就 ask_user 确认。")}
+        ids = [f"{e['entry_id']}（{e.get('title', '')}）"
+               for k in ("param", "gate", "method", "experience", "reference")
+               for e in (groups.get(k) or [])[:4] if e.get("entry_id")]
+        cids = [str(c.get("chunk_id")) for c in (groups.get("chunk") or [])]
+        tip = ""
+        if ids:
+            tip += "\n\n需要完整内容用 read_knowledge_entry：" + "、".join(ids[:6])
+        if cids:
+            tip += "\n需要原文上下文用 read_knowledge_chunk，chunk_id：" + "、".join(cids[:8])
+        return {"type": "knowledge", "message": text + tip, "libs": _group_libs(groups),
+                "groups": {k: len(v) for k, v in groups.items()}}
+
+    if name == "read_knowledge_entry":
+        from ...repo import knowledge_repo
+        eid = str(args.get("entry_id") or "").strip()
+        e = knowledge_repo.get_entry(eid) if eid else None
+        if not e:
+            return {"type": "knowledge", "groups": {},
+                    "message": f"Error: 找不到知识条目 {eid}（id 取自 query_knowledge 回执）"}
+        body = (e.get("summary") or e.get("content") or "").strip()
+        head = (f"条目「{e.get('title', '')}」（entry_id={eid}，"
+                f"库 {e.get('library_id', '')}，领域 {e.get('domain') or '未标注'}）")
+        meta = "；".join(f"{k}={e[k]}" for k in ("part", "model", "source") if e.get(k))
+        out = head + (f"\n{meta}" if meta else "") + "\n\n" + (body or "（该条目没有正文）")
+        try:
+            files = knowledge_repo.files_matching_title(e.get("library_id", ""), e.get("title", ""))
+            cids = []
+            for f in files:
+                cids += [str(c["chunk_id"]) for c in
+                         knowledge_repo.chunk_ids_of_file(f["file_id"], 4)]
+            if cids:
+                out += ("\n\n该条目来自上传文档，完整原文可用 read_knowledge_chunk 读，"
+                        "chunk_id：" + "、".join(cids[:8]))
+        except Exception:
+            pass
+        return {"type": "knowledge", "message": out[:8000], "entry_id": eid, "groups": {}}
+
+    if name == "read_knowledge_chunk":
+        from ...repo import knowledge_repo
+        raw_cid = args.get("chunk_id")
+        try:
+            cid = int(raw_cid) if raw_cid is not None else 0
+        except (TypeError, ValueError):
+            cid = 0
+        if cid <= 0:
+            return {"type": "knowledge", "groups": {},
+                    "message": "Error: chunk_id 必须是正整数（取自 query_knowledge 回执）"}
+        try:
+            window = max(0, min(5, int(args.get("window") or 2)))
+        except (TypeError, ValueError):
+            window = 2
+        rows = knowledge_repo.chunk_with_neighbors(cid, window)
+        if not rows:
+            return {"type": "knowledge", "groups": {},
+                    "message": f"Error: 找不到原文段 chunk_id={cid}"}
+        from ..knowledge import catalog
+        names = catalog.library_names_map()
+        segs = []
+        for r in rows:
+            mark = "←当前段" if r["chunk_id"] == cid else ""
+            lid = r.get("library_id") or ""
+            lib = names.get(lid, lid)
+            segs.append(f"[chunk_id={r['chunk_id']} {lib}]{mark}\n{(r.get('text') or '').strip()}")
+        return {"type": "knowledge", "chunk_id": cid, "groups": {},
+                "message": ("知识库原文（含上下文）：\n\n" + "\n\n".join(segs))[:8000]}
+
+    if name == "recall_memory":
+        from .. import memory_recall
+        if agent and not int(agent.get("memory_enabled", 1)):
+            return {"type": "knowledge", "source": "memory", "groups": {},
+                    "message": (f"智能体「{agent.get('name', '')}」已关闭长期记忆，"
+                                "不召回历史参数。请改用 query_knowledge 查知识库，"
+                                "或让用户在智能体配置里开启记忆。")}
+        q = str(args.get("query") or "").strip()
+        kind = str(args.get("kind") or "").strip()
+        domain = str(args.get("domain") or "").strip()
+        try:
+            limit = max(1, min(12, int(args.get("limit") or 6)))
+        except (TypeError, ValueError):
+            limit = 6
+        res = memory_recall.recall(q, domain=domain, kind=kind, limit=limit)
+        text = memory_recall.render_recall(res)
+        counts = {k: len(v) for k, v in res.items() if v}
+        if not text:
+            return {"type": "knowledge", "source": "memory", "groups": {},
+                    "message": (f"长期记忆里没有「{q or kind or domain}」相关沉淀。"
+                                "可换措辞重试，或改用 query_knowledge 查知识库；不要编造历史参数。"
+                                "两处都查不到时，概念性问题仍可用自身知识回答并注明非平台依据，"
+                                "具体数值请让用户确认，不要直接回「不知道」。")}
+        return {"type": "knowledge", "source": "memory", "message": text, "groups": counts}
+
+    return None

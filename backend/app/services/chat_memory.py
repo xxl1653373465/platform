@@ -73,6 +73,9 @@ def build_messages(sid: str, system_prompt: str, user_prompt: str,
         {"role": "user", "content": user_prompt}]
 
 
+_summary_covered: dict[str, int] = {}
+
+
 def compress_history(sid: str, history: list[dict], *,
                      model_id: str | None = None) -> list[dict]:
     """滑动窗口 + 摘要压缩。
@@ -85,18 +88,24 @@ def compress_history(sid: str, history: list[dict], *,
 
     keep_n = KEEP_RECENT_TURNS * 2
     old = history[:-keep_n]
-    recent = history[-keep_n:]
+    recent = list(history[-keep_n:])
+    # 剔除滑窗切点产生的孤儿 role="tool" 消息，避免触发 LLM HTTP 400
+    while recent and recent[0].get("role") == "tool":
+        recent.pop(0)
 
     # 尝试读缓存摘要
     sess = chat_repo.get_context_summary(sid)
     cached = (sess or {}).get("context_summary") or ""
 
-    # 判断是否需要增量更新摘要（旧消息数超过已摘要覆盖的范围）
+    # 判断是否需要增量更新摘要：无缓存或新增未摘要旧消息达到阈值（≥8 条）才重算，
+    # 修复原 len(old) > KEEP_RECENT_TURNS * 2 在超 24 条后每轮恒真导致反复调 LLM 的缺陷。
     summary = cached
-    if not cached or len(old) > KEEP_RECENT_TURNS * 2:
+    prev_covered = _summary_covered.get(sid, len(old) if cached else 0)
+    if not cached or (len(old) - prev_covered >= 8):
         summary = _generate_summary(old, model_id=model_id)
         if summary:
             chat_repo.set_context_summary(sid, summary)
+            _summary_covered[sid] = len(old)
 
     if summary:
         return [{"role": "user", "content": f"[前情摘要] {summary}"},
@@ -108,9 +117,17 @@ def _generate_summary(messages: list[dict], *, model_id: str | None = None) -> s
     """调 LLM 生成对话摘要。失败降级为空（不阻断对话）。"""
     try:
         from . import llm
-        turns_text = "\n".join(
-            f"{'用户' if m['role'] == 'user' else '助手'}：{m['content'][:200]}"
-            for m in messages[-20:])  # 最多取 20 条做摘要
+        lines = []
+        for m in messages[-20:]:  # 最多取 20 条做摘要
+            txt = (m.get("content") or "").strip()
+            if not txt:
+                continue
+            role = m.get("role", "")
+            label = "用户" if role == "user" else ("工具" if role == "tool" else "助手")
+            lines.append(f"{label}：{txt[:200]}")
+        if not lines:
+            return ""
+        turns_text = "\n".join(lines)
         r = llm.chat([
             {"role": "system", "content":
              "用3~5句话概括以下对话的关键信息：用户目标、已确认的参数数值、已执行的步骤、未解决的问题。"

@@ -33,6 +33,11 @@ let curItems = [];         // 当前分类/视图下的全部条目（分页只�
 export async function mountFacets(root) {
   const host = root.querySelector('#facet-host');
   if (!host) return;
+  // 重新挂载（如切页/切用户）时重置旧筛选与条目缓存，避免跨用户或跨页残留
+  curTag = '';
+  curView = null;
+  curSearch = '';
+  curItems = [];
   host.innerHTML = '<div class="pf-empty">加载分类体系…</div>';
   try {
     const [fs, vs] = await Promise.all([get('/kb/facets'), get('/kb/views')]);
@@ -139,9 +144,11 @@ function renderScope(host) {
    筛选条件与描述挪到 title，避免左栏每行三行小字。 */
 function viewRow(v) {
   const fl = Object.entries(v.filters || {}).map(([k, arr]) => `${k}:${(arr || []).join('/')}`).join(' · ');
-  return `<div class="kb-cat${curView === v.view_id ? ' on' : ''}" data-view="${esc(v.view_id)}"
+  const activeVid = typeof curView === 'object' && curView ? curView.id : curView;
+  const col = /^#[0-9a-fA-F]{3,8}$/.test(v.color || '') ? v.color : '#1f5fbf';
+  return `<div class="kb-cat${activeVid === v.view_id ? ' on' : ''}" data-view="${esc(v.view_id)}"
       title="${esc((v.description || '') + (fl ? ' | ' + fl : ' | 全部条目'))}">
-    <span class="ci" style="background:${esc(v.color || '#1f5fbf')}"></span>
+    <span class="ci" style="background:${col}"></span>
     <span class="cn">${esc(v.name)}</span><span class="cc">${v.count ?? 0}</span>
     ${can('knowledge_write') ? `<span class="ca">
       <button class="btn tiny ghost" data-view-edit="${esc(v.view_id)}" title="编辑视图">改</button>
@@ -582,16 +589,18 @@ function viewDialog(host, facets, v) {
       <button class="btn primary" data-ok>保存</button></div>`, { wide: true });
   const box = m.el.querySelector('#v-filters');
   (async () => {
-    const rows = [];
-    for (const f of facets) {
-      const d = await get('/kb/tags?facet_id=' + encodeURIComponent(f.facet_id) + '&tree=0');
+    const lists = await Promise.all(
+      facets.map(f => get('/kb/tags?facet_id=' + encodeURIComponent(f.facet_id) + '&tree=0').catch(() => ({ items: [] })))
+    );
+    const rows = facets.map((f, idx) => {
+      const d = lists[idx];
       const sel = new Set((v?.filters || {})[f.facet_id] || []);
-      rows.push(`<div class="pf-field"><b>${esc(f.name)}</b>
+      return `<div class="pf-field"><b>${esc(f.name)}</b>
         <div class="pf-row" style="flex-wrap:wrap;gap:5px;margin-top:4px">
         ${d.items.map(t => `<label class="pf-row" style="gap:3px;cursor:pointer">
           <input type="checkbox" data-vf="${esc(f.facet_id)}" value="${esc(t.code)}" ${sel.has(t.code) ? 'checked' : ''}>
-          <span>${esc(t.name)}</span></label>`).join('')}</div></div>`);
-    }
+          <span>${esc(t.name)}</span></label>`).join('')}</div></div>`;
+    });
     box.innerHTML = rows.join('');
   })();
   m.el.querySelector('[data-x]').onclick = m.close;
@@ -604,7 +613,7 @@ function viewDialog(host, facets, v) {
       (filters[c.dataset.vf] = filters[c.dataset.vf] || []).push(c.value);
     });
     try {
-      if (edit) await patch('/kb/views/' + v.view_id, { name, description: m.el.querySelector('#v-desc').value, filters });
+      if (edit) await patch('/kb/views/' + encodeURIComponent(v.view_id), { name, description: m.el.querySelector('#v-desc').value, filters });
       else await post('/kb/views', { name, description: m.el.querySelector('#v-desc').value, filters });
       m.close(); toast('视图已保存', 'ok'); mountFacets(document.getElementById('view'));
     } catch (e) { toast(esc(e.message), 'err'); }
@@ -612,7 +621,8 @@ function viewDialog(host, facets, v) {
 }
 
 async function tagEntryDialog(host, entryId) {
-  const [fs, cur] = await Promise.all([get('/kb/facets'), get(`/kb/entries/${entryId}/tags`)]);
+  const eid = encodeURIComponent(entryId);
+  const [fs, cur] = await Promise.all([get('/kb/facets'), get(`/kb/entries/${eid}/tags`)]);
   const on = new Set(cur.items.map(t => t.tag_id));
   const m = modal(`<h3>编辑条目的多维分类</h3>
     <div class="pf-sub">一个条目可同时属于多个维度。勾选即归类，取消即解挂；不会删除条目本身。</div>
@@ -620,16 +630,18 @@ async function tagEntryDialog(host, entryId) {
     <div class="pf-actions" style="justify-content:flex-end"><button class="btn" data-x>取消</button>
       <button class="btn primary" data-ok>保存分类</button></div>`, { wide: true });
   const box = m.el.querySelector('#te-box');
-  const rows = [];
-  for (const f of fs.items) {
-    const d = await get('/kb/tags?facet_id=' + encodeURIComponent(f.facet_id) + '&tree=0');
-    rows.push(`<div class="pf-field"><b>${esc(f.name)} ${f.multi ? '' : chip('单选', 'warn')}</b>
+  const lists = await Promise.all(
+    fs.items.map(f => get('/kb/tags?facet_id=' + encodeURIComponent(f.facet_id) + '&tree=0').catch(() => ({ items: [] })))
+  );
+  const rows = fs.items.map((f, idx) => {
+    const d = lists[idx];
+    return `<div class="pf-field"><b>${esc(f.name)} ${f.multi ? '' : chip('单选', 'warn')}</b>
       <div class="pf-row" style="flex-wrap:wrap;gap:5px;margin-top:4px">
       ${d.items.map(t => `<label class="pf-row" style="gap:3px;cursor:pointer">
         <input type="${f.multi ? 'checkbox' : 'radio'}" ${f.multi ? '' : `name="te-${esc(f.facet_id)}"`}
           data-te="${esc(t.tag_id)}" ${on.has(t.tag_id) ? 'checked' : ''}>
-        <span>${esc(t.name)}</span></label>`).join('')}</div></div>`);
-  }
+        <span>${esc(t.name)}</span></label>`).join('')}</div></div>`;
+  });
   box.innerHTML = rows.join('');
   m.el.querySelector('[data-x]').onclick = m.close;
   m.el.querySelector('[data-ok]').onclick = async () => {
@@ -637,7 +649,7 @@ async function tagEntryDialog(host, entryId) {
     try {
       // 必须用 PUT（整体替换）而不是 POST（增量追加），
       // 否则用户取消勾选的标签不会被解挂，界面看着保存了其实没生效。
-      await api(`/kb/entries/${entryId}/tags`, { method: 'PUT', body: JSON.stringify({ tag_ids: ids }) });
+      await api(`/kb/entries/${eid}/tags`, { method: 'PUT', body: JSON.stringify({ tag_ids: ids }) });
       m.close(); toast('分类已保存', 'ok');
       await reloadEntries(host);
     } catch (e) { toast(esc(e.message), 'err'); }

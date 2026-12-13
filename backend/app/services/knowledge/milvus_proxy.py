@@ -68,9 +68,17 @@ class WorkerClient:
     def _kill(self) -> None:
         self._dead = True
         try:
-            self._proc.kill()
+            if self._proc.poll() is None:
+                self._proc.kill()
+                self._proc.wait(timeout=3.0)
         except Exception:
             pass
+        for stream in (self._proc.stdin, self._proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
     def _call(self, op: str, timeout: float | None = None, **args):
         with self._lock:

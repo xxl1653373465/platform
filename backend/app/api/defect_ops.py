@@ -102,7 +102,7 @@ def defect_state():
 
 @router.patch("/defect/state")
 def defect_patch(body: dict, request: Request):
-    current_user(request)  # 与 identify/review 等工作流端点同口径：先解析身份
+    require(current_user(request), "train")
     return _patch(body)
 
 
@@ -319,6 +319,7 @@ def defect_routes():
 def identify_geometry(body: dict, request: Request):
     """几何（规则）路识别。独立接口，不依赖模型权重，也不需要沙箱开关。"""
     cu = current_user(request)
+    require(cu, "train")
     s = _session()
     d = Path(body.get("dir") or s["dir"] or str(DEMO_DIR))
     files = _resolve_files(body, d)
@@ -358,7 +359,7 @@ def _resolve_files(body: dict, d: Path) -> list[Path]:
 
 @router.post("/defect/identify")
 def identify(body: dict, request: Request):
-    current_user(request)
+    require(current_user(request), "train")
     d = Path(body.get("dir") or str(DEMO_DIR))
     route = (body.get("route") or "ai").lower()
     if route not in ("ai", "geometry", "both"):
@@ -483,6 +484,7 @@ def identify_incremental(body: dict, request: Request):
     仅 AI 路有增量识别（几何规则路无模型版本概念，重跑判据即可）。
     """
     cu = current_user(request)
+    require(cu, "train")
     s = _session()
     if not s["detections"]:
         raise err("TASK_STATE_INVALID", "尚未执行过识别，请先做一次全量识别再增量识别")
@@ -547,6 +549,7 @@ def identify_incremental(body: dict, request: Request):
 @router.post("/defect/plan/execute")
 def execute_plan(body: dict, request: Request):
     cu = current_user(request)
+    require(cu, "train")
     # plan 支持两种形态：{type_key: [方法名...]}（新）或 [方法名...]（旧）
     raw = body.get("plan") or {}
     if isinstance(raw, list):
@@ -609,6 +612,7 @@ def execute_plan(body: dict, request: Request):
 def review(body: dict, request: Request):
     """人工确认处理结果。pass → 放行干净数模；fail → 轮次 +1 并回识别。"""
     cu = current_user(request)
+    require(cu, "train")
     verdict = (body.get("verdict") or "").lower()
     if verdict not in ("pass", "fail"):
         raise err("VALIDATION_ERROR", "verdict 必须为 pass 或 fail")
@@ -654,6 +658,7 @@ def judge(body: dict, request: Request):
     verdict: ok / bad / fixed / none（none=撤销判定，原型再次点击同按钮的口径）。
     判 bad 会重置本轮处理与确认（原型 setJudge 口径），强制重新走方案。"""
     cu = current_user(request)
+    require(cu, "train")
     f = body.get("file") or ""
     v = body.get("verdict") or ""
     if v not in ("ok", "bad", "fixed", "none"):
@@ -679,6 +684,7 @@ def correct(body: dict, request: Request):
     """纠正识别结果 / 就地标注 → 回流对应缺陷识别模型的标注样本（原型 openCorrect / openDefectAnnotate）。
     写入 annotation_sample(domain='defect') + labels.jsonl；该文件判定置 fixed。"""
     cu = current_user(request)
+    require(cu, "train")
     f = body.get("file") or ""
     tk = body.get("type") or ""
     if not f or not tk:
@@ -816,6 +822,7 @@ def manual_fix(body: dict, request: Request):
     真实几何内核未接入时 simulated=True，绝不伪报修复成功。
     """
     cu = current_user(request)
+    require(cu, "train")
     f = body.get("file") or ""
     tk = body.get("type") or ""
     methods = body.get("methods") or []

@@ -146,8 +146,7 @@ export function mountPipeline(host, opts = {}) {
   const logEl = wrap.querySelector('.pipe-log');
   const logBody = wrap.querySelector('.pl-body');
   const subsEl = wrap.querySelector('.pipe-subs');
-  // 让箭头 marker 用本管道自己的 id（避免多管道 id 冲突）
-  svg.querySelectorAll('path').forEach(p => p.setAttribute('marker-end', `url(#arw-${pid})`));
+  // 箭头 marker-end 由 drawLinks() 单独挂在连线 <path> 上，不能批量挂给 <marker> 内部箭头 <path>
 
   // ── 过程文字说明（用户口径：「智能体运行过程应该有文字说明过程」）──────────
   // 把每个关键事件落成一行文字，运行中实时追加，跑完也能回看整条过程。
@@ -222,6 +221,9 @@ export function mountPipeline(host, opts = {}) {
     }
   };
   const onPanUp = () => {
+    window.removeEventListener('pointermove', onPanMove);
+    window.removeEventListener('pointerup', onPanUp);
+    window.removeEventListener('pointercancel', onPanUp);
     if (!dragging) return;
     dragging = false; stage.classList.remove('panning');
     if (justPanned) requestAnimationFrame(drawLinks);
@@ -231,10 +233,11 @@ export function mountPipeline(host, opts = {}) {
     dragging = true; justPanned = false;
     dragStart = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y };
     stage.classList.add('panning');
+    // 仅在拖拽期间挂 window 监听，抬起即解绑，避免每条历史管道长期常驻 3 个全局监听器
+    window.addEventListener('pointermove', onPanMove);
+    window.addEventListener('pointerup', onPanUp);
+    window.addEventListener('pointercancel', onPanUp);
   });
-  window.addEventListener('pointermove', onPanMove);
-  window.addEventListener('pointerup', onPanUp);
-  window.addEventListener('pointercancel', onPanUp);
   stage.addEventListener('wheel', (e) => {
     e.preventDefault();
     const r = stage.getBoundingClientRect();
@@ -263,6 +266,16 @@ export function mountPipeline(host, opts = {}) {
   let finished = false;
   let destroyed = false;
   let ro = null;
+  let batchDepth = 0;
+  let renderDirty = false;
+  function beginBatch() { batchDepth++; }
+  function endBatch() {
+    if (batchDepth > 0) batchDepth--;
+    if (batchDepth === 0 && renderDirty && !destroyed) {
+      renderDirty = false;
+      render();
+    }
+  }
 
   /**
    * 子智能体子画布（用户 2026-12-11 口径）：
@@ -382,6 +395,8 @@ export function mountPipeline(host, opts = {}) {
   }
 
   function render() {
+    if (destroyed) return;
+    if (batchDepth > 0) { renderDirty = true; return; }
     track.innerHTML = cols.map((c, ci) =>
       `<div class="pipe-col" data-col="${ci}">${c.nodes.map(nodeHTML).join('')}</div>`
     ).join('');
@@ -876,6 +891,9 @@ export function mountPipeline(host, opts = {}) {
     const rp = ++replaySeq;
     stats.sandbox = !!meta.sandbox;
     if (meta.sandbox) badgesEl.innerHTML = `<span class="pipe-badge sandbox">沙箱</span>`;
+    // 历史回放一次批量构建全部节点，收尾统一渲染一次（避免 N 次整棵 innerHTML 重建与同步 reflow）
+    beginBatch();
+    try {
     // 知识节点不在工具审计表里，由 meta.knowledge 单独带回来，
     // 保证刷新后的节点数与实时执行时一致（验收断言 10）。
     if (meta.knowledge && Object.keys(meta.knowledge).length) {
@@ -962,7 +980,10 @@ export function mountPipeline(host, opts = {}) {
     stats.elapsed = meta.elapsed_ms || meta.latency_ms || 0;
     stats.stopReason = meta.stop_reason || '';
     finished = true;
-    render();
+    renderDirty = true;
+    } finally {
+      endBatch();
+    }
     // opts.collapsed 显式给了值（true/false）就以它为准，未给才默认收起。
     const wantCollapse = opts.collapsed === undefined ? true : !!opts.collapsed;
     if (wantCollapse) collapse();
@@ -1025,6 +1046,7 @@ export function mountPipeline(host, opts = {}) {
 
   return {
     feed, replay, separator, endRun, collapse, expand, destroy, el: wrap,
+    beginBatch, endBatch,
     get stats() { return { ...stats, finished }; },
     redraw: drawLinks, fit,
   };

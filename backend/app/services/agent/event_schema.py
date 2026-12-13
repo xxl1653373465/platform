@@ -59,7 +59,7 @@ class _Ev(BaseModel):
 
 class SessionEvent(_Ev):
     session_id: str = ""
-    sandbox: str = ""
+    sandbox: bool | str = False
     route: str = "agent"
     user_seq: int | None = None
     agent_id: str = ""

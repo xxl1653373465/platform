@@ -37,11 +37,31 @@ def get_node_row(nid: str) -> dict | None:
 
 
 def upsert_node_row(node_id: str, typ: str, label: str, props: dict, refs: list,
-                    doc_id: str, fresh: bool) -> None:
-    execute("""INSERT OR REPLACE INTO graph_node_cache(node_id,type,label,properties,refs,doc_id,schema_version,fresh,created_at)
-               VALUES(?,?,?,?,?,?,1,?,?)""",
-            (node_id, typ, label, json.dumps(props, ensure_ascii=False), json.dumps(refs or [], ensure_ascii=False),
-             doc_id, 1 if fresh else 0, now()))
+                    doc_id: str, fresh: bool, schema_version: int = 1) -> None:
+    """更新或插入实体节点：冲突时合并去重历史 refs（不覆盖旧证据链）并记录真实 schema_version。"""
+    merged_refs = list(refs or [])
+    old = get_node_row(node_id)
+    if old:
+        try:
+            old_refs = json.loads(old.get("refs") or "[]")
+            if isinstance(old_refs, list):
+                merged_refs = list(dict.fromkeys([*old_refs, *merged_refs]))
+        except Exception:
+            pass
+    execute("""INSERT INTO graph_node_cache(node_id,type,label,properties,refs,doc_id,schema_version,fresh,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(node_id) DO UPDATE SET
+                 type=excluded.type,
+                 label=excluded.label,
+                 properties=excluded.properties,
+                 refs=excluded.refs,
+                 doc_id=excluded.doc_id,
+                 schema_version=excluded.schema_version,
+                 fresh=excluded.fresh,
+                 created_at=excluded.created_at""",
+            (node_id, typ, label, json.dumps(props, ensure_ascii=False),
+             json.dumps(merged_refs, ensure_ascii=False),
+             doc_id, int(schema_version or 1), 1 if fresh else 0, now()))
 
 
 def delete_node_row(nid: str) -> None:
@@ -77,6 +97,10 @@ def set_edge_doc(eid: str, doc_id: str) -> None:
 
 def edge_exists(eid: str) -> bool:
     return one("SELECT 1 FROM graph_edge_cache WHERE edge_id=?", (eid,)) is not None
+
+
+def get_edge_row(eid: str) -> dict | None:
+    return one("SELECT * FROM graph_edge_cache WHERE edge_id=?", (eid,))
 
 
 def delete_edge_row(eid: str) -> None:

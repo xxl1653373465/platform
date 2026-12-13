@@ -1,4 +1,5 @@
 ﻿from __future__ import annotations
+import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
@@ -14,16 +15,32 @@ from .api import system, users, services, tasks, chat, knowledge, approvals, mem
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """v3.30：替换已废弃的 @app.on_event("startup")，启动逻辑原样调用 startup()。"""
+    """v3.30：替换已废弃的 @app.on_event("startup")，启动逻辑原样调用 startup()；停机时回收子进程。"""
     startup()
-    yield
+    try:
+        yield
+    finally:
+        try:
+            from .core import http_pool
+            await http_pool.aclose_all()
+        except Exception:
+            pass
+        try:
+            from .services.knowledge import vector_store
+            cli = getattr(vector_store, "_client", None)
+            if cli is not None and hasattr(cli, "close"):
+                cli.close()
+        except Exception:
+            pass
 
 
+_cors_raw = os.environ.get("CORS_ORIGINS", "*").strip()
+_cors_origins = ["*"] if _cors_raw == "*" else [o.strip() for o in _cors_raw.split(",") if o.strip()]
 app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=lifespan)
 # allow_origins=["*"] 与 allow_credentials=True 是 Fetch 规范的无效组合
-# （浏览器会拒绝 wildcard 携带凭证）。本平台前后端同源、身份走 X-User-Id 头
-# 而非跨域 Cookie，无需跨域凭证，故置 False 使组合合法。
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
+# （浏览器会拒绝 wildcard 携带凭证）。本平台前后端同源、身份走 X-User-Id 头；
+# 生产部署可通过 CORS_ORIGINS=https://a.local,https://b.local 收缩白名单。
+app.add_middleware(CORSMiddleware, allow_origins=_cors_origins, allow_methods=["*"], allow_headers=["*"],
                    allow_credentials=False)
 app.add_exception_handler(ApiError, cast(ExceptionHandler, api_error_handler))
 app.add_exception_handler(Exception, generic_error_handler)
@@ -83,6 +100,13 @@ def startup():
     except Exception as exc:
         log("warn", "app", f"统一分类默认归类失败：{exc}")
     log("info", "app", f"{APP_NAME} {APP_VERSION} 启动")
+    try:
+        from .core.db import prune_old_records
+        pr = prune_old_records()
+        if pr["events_pruned"] or pr["logs_pruned"]:
+            log("info", "app", f"历史滚动归档清理：事件 {pr['events_pruned']} 条，日志 {pr['logs_pruned']} 条")
+    except Exception as exc:
+        log("warn", "app", f"历史事件/日志清理失败：{exc}")
     try:
         from .services import services_mgr
         services_mgr.sync_status()

@@ -1,11 +1,12 @@
 ﻿from __future__ import annotations
-import json, re, uuid
+import json, re, threading, time, uuid
 from ..core.config import NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD
 from ..core.db import now
 from ..repo import graph_repo, knowledge_repo
 
+_neo4j_lock = threading.Lock()
 _driver = None
-_tried = False
+_next_try = 0.0
 _status = {"connected": False, "error": ""}
 
 ENTITIES = [
@@ -27,20 +28,32 @@ REL_PATTERNS = [
 
 
 def _neo4j():
-    global _driver, _tried
-    if _tried:
+    """加锁 + 30s 失败退避重连：既不每次 /meta 阻塞超时，又能在 Neo4j 后启动时自动恢复。"""
+    global _driver, _next_try
+    if _driver is not None:
         return _driver
-    _tried = True
-    try:
-        from neo4j import GraphDatabase
-        d = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD), connection_timeout=0.8, connection_acquisition_timeout=1.2)
-        d.verify_connectivity()
-        _driver = d
-        _status["connected"] = True
-        d.execute_query("CREATE INDEX entity_node_id IF NOT EXISTS FOR (n:Entity) ON (n.node_id)")
-    except Exception as exc:
-        _status["error"] = f"{type(exc).__name__}: {exc}"
-        _driver = None
+    t = time.monotonic()
+    if t < _next_try:
+        return None
+    with _neo4j_lock:
+        if _driver is not None:
+            return _driver
+        if time.monotonic() < _next_try:
+            return None
+        try:
+            from neo4j import GraphDatabase
+            d = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD),
+                                     connection_timeout=0.8, connection_acquisition_timeout=1.2)
+            d.verify_connectivity()
+            _driver = d
+            _status["connected"] = True
+            _status["error"] = ""
+            d.execute_query("CREATE INDEX entity_node_id IF NOT EXISTS FOR (n:Entity) ON (n.node_id)")
+        except Exception as exc:
+            _status["connected"] = False
+            _status["error"] = f"{type(exc).__name__}: {exc}"
+            _driver = None
+            _next_try = time.monotonic() + 30.0
     return _driver
 
 
@@ -167,9 +180,8 @@ def add_edge(source_id: str, target_id: str, relation: str, confidence: float = 
         raise ValueError("起点与终点不能是同一个实体")
     eid = f"e-{uuid.uuid5(uuid.NAMESPACE_URL, source_id + relation + target_id).hex[:12]}"
     conf = max(0.0, min(1.0, float(confidence)))
-    _upsert_edge(eid, source_id, target_id, relation, conf, doc_id or "")
-    if by:
-        graph_repo.set_edge_doc(eid, doc_id or by)
+    eff_doc = doc_id or by or ""
+    _upsert_edge(eid, source_id, target_id, relation, conf, eff_doc)
     return {"edge_id": eid, "source_id": source_id, "target_id": target_id,
             "relation": relation, "confidence": conf}
 
@@ -192,9 +204,19 @@ def delete_node(node_id: str) -> dict:
 
 
 def delete_edge(edge_id: str) -> dict:
-    if not graph_repo.edge_exists(edge_id):
+    row = graph_repo.get_edge_row(edge_id)
+    if not row:
         raise ValueError("关系不存在")
     graph_repo.delete_edge_row(edge_id)
+    d = _neo4j()
+    if d:
+        try:
+            d.execute_query(
+                "MATCH (a:Entity {node_id:$s})-[r:REL {relation:$rel}]->(b:Entity {node_id:$t}) DELETE r",
+                s=row["source_id"], t=row["target_id"], rel=row["relation"],
+            )
+        except Exception:
+            pass
     return {"ok": True, "edge_id": edge_id}
 
 

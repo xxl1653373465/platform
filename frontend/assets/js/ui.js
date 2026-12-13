@@ -289,6 +289,8 @@ export function annotateTool(opts = {}) {
     start = null; cur = null; draw();
   }
   window.addEventListener('mouseup', onUp);
+  const origClose = m.close;
+  m.close = () => { window.removeEventListener('mouseup', onUp); origClose(); };
   el.querySelector('#at-undo').onclick = () => { boxes.pop(); renderList(); draw(); };
   el.querySelector('#at-clear').onclick = () => { boxes.length = 0; renderList(); draw(); };
   el.querySelector('[data-x]').onclick = m.close;
@@ -323,7 +325,7 @@ export function bars(items, { max = 0, color = '#2f6fbf' } = {}) {
   const mx = max || Math.max(1, ...items.map(i => Number(i.value) || 0));
   return `<div style="display:grid;gap:5px">${items.map(i =>
     `<div class="pf-row" style="gap:7px"><span class="pf-mini" style="min-width:96px">${esc(i.label)}</span>
-     <div class="pf-bar" style="flex:1"><span style="width:${Math.min(100, (Number(i.value) || 0) / mx * 100)}%;background:${i.color || color}"></span></div>
+     <div class="pf-bar" style="flex:1"><span style="width:${Math.min(100, (Number(i.value) || 0) / mx * 100)}%;background:${esc(i.color || color)}"></span></div>
      <b class="pf-mono" style="min-width:42px;text-align:right">${esc(i.value)}</b></div>`).join('')}</div>`;
 }
 
@@ -414,25 +416,27 @@ export function mdToHtml(src) {
   /* 行内语法：入参必须是**已转义**的文本，输出受控 HTML */
   const inline = (t) => {
     let s = esc(t);
-    // 行内代码先抽出占位，避免里面的 * _ 被当成强调
+    // 行内代码与链接先抽出占位，避免其中的 * / _ 被误判为强调语法（如含下划线的 URL）
     const codes = [];
     s = s.replace(/`([^`]+)`/g, (_m, c) => {
       codes.push(c);
       return '\u0000C' + (codes.length - 1) + '\u0000';
+    });
+    const links = [];
+    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, txt, href) => {
+      const safe = /^(https?:\/\/|#\/)/i.test(href);
+      links.push(safe ? `<a href="${href}" target="_blank" rel="noopener">${txt}</a>` : txt);
+      return '\u0000L' + (links.length - 1) + '\u0000';
     });
     s = s.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>')
          .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
          .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
          .replace(/(^|\W)_([^_\n]+)_(?=\W|$)/g, '$1<em>$2</em>')
          .replace(/~~([^~]+)~~/g, '<del>$1</del>');
-    // 链接：只放行 http/https 与站内 hash，其他协议（javascript: 等）保留为纯文本
-    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, txt, href) => {
-      const safe = /^(https?:\/\/|#\/)/i.test(href);
-      return safe ? `<a href="${href}" target="_blank" rel="noopener">${txt}</a>` : txt;
-    });
     // 知识库/记忆引用标注做成小徽标，与来源行呼应
     s = s.replace(/\[(\d+)\]/g, '<sup class="md-cite">[$1]</sup>')
          .replace(/\(M(\d+)\)/g, '<sup class="md-cite mem">(M$1)</sup>');
+    s = s.replace(/\u0000L(\d+)\u0000/g, (_m, i) => links[+i]);
     s = s.replace(/\u0000C(\d+)\u0000/g, (_m, i) => '<code>' + codes[+i] + '</code>');
     return s;
   };

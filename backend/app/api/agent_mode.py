@@ -29,7 +29,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
 from ..core.security import current_user, require
-from ..core.db import query, one, execute, now, uid
+from ..core.db import query, one, execute, now, uid, transaction
 from ..core.errors import err
 from ..core import events
 from ..repo import chat_repo
@@ -56,7 +56,8 @@ _CONFIG = {
     "max_reflection_rounds": 3,
     "auto_correct": True,
     "parallel_tools": True,
-    "top_tools": 16,
+    # 与 loop.py v3.50 默认值对齐（原 16 会覆盖 loop 的 48，导致工具 schema 被截断）
+    "top_tools": 48,
 }
 
 
@@ -92,28 +93,21 @@ def _persist_agent_reply(sid: str, reply: str, agent_name: str, meta: dict,
     - 结构与 chat.py::_persist_reply 的返回一致，前端两条路线共用同一套渲染。
     """
     mid = uid("msg-")
-    # seq 现取 MAX+1：此刻 persist 还没跑，所以这条排在 user 之后、
-    # 内部 tool 流水之前，对话列表顺序天然正确。
-    seq = (one("SELECT COALESCE(MAX(seq),0) m FROM chat_message WHERE session_id=?",
-               (sid,)) or {"m": 0})["m"] + 1
-    execute("INSERT INTO chat_message(message_id,session_id,role,agent,content,meta,created_at,seq) "
-            "VALUES(?,?,?,?,?,?,?,?)",
-            (mid, sid, "assistant", agent_name, reply,
-             json.dumps(meta, ensure_ascii=False), now(), seq))
-    # B5（v3.27）：把本轮「阶段性发言」让位给这条完整结论。
-    # 实时流式时前端是**一个气泡累积全部 text_chunk**；而 loop 每轮的
-    # history.append(assistant, text_acc) 会被 persist 落成独立行，且最终
-    # 结论本身就是这些片段的拼接 → 刷新后会变成「3 条片段 + 1 条全文」，
-    # 同一段话出现两遍。这里给片段行打 meta.superseded 标记（**不删行**，
-    # _load_history 仍能还原完整 LLM 上下文），默认对话口径只留完整结论，
-    # 与实时观感逐字一致。seq >= user_seq 限定只动本轮，历史轮次一行不碰。
-    try:
-        execute("UPDATE chat_message SET meta=json_set(COALESCE(NULLIF(meta,''),'{}'),"
-                "'$.superseded',json('true')) "
-                "WHERE session_id=? AND seq>=? AND seq<? AND role='assistant'",
-                (sid, user_seq, seq))
-    except Exception:
-        pass    # 标记失败不影响结论落库，最坏退回改动前的观感
+    # 原子事务内取 MAX(seq)+1 + INSERT + 标记本轮阶段发言 superseded，防同会话并发冲突
+    with transaction():
+        seq = (one("SELECT COALESCE(MAX(seq),0) m FROM chat_message WHERE session_id=?",
+                   (sid,)) or {"m": 0})["m"] + 1
+        execute("INSERT INTO chat_message(message_id,session_id,role,agent,content,meta,created_at,seq) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (mid, sid, "assistant", agent_name, reply,
+                 json.dumps(meta, ensure_ascii=False), now(), seq))
+        try:
+            execute("UPDATE chat_message SET meta=json_set(COALESCE(NULLIF(meta,''),'{}'),"
+                    "'$.superseded',json('true')) "
+                    "WHERE session_id=? AND seq>=? AND seq<? AND role='assistant'",
+                    (sid, user_seq, seq))
+        except Exception:
+            pass
     return {"message_id": mid, "role": "assistant", "agent": agent_name,
             "content": reply, "meta": meta, "seq": seq}
 
@@ -190,6 +184,7 @@ def get_config():
 
 @router.patch("/agent/config")
 def patch_config(body: dict, request: Request):
+    import math
     require(current_user(request), "config")
     allowed = {"max_turns": int, "max_seconds": float, "max_plan_depth": int,
                "max_reflection_rounds": int, "auto_correct": bool,
@@ -197,12 +192,30 @@ def patch_config(body: dict, request: Request):
     changed = {}
     for k, caster in allowed.items():
         if k in body:
+            raw = body[k]
             try:
-                v = caster(body[k])
+                if caster is bool:
+                    if isinstance(raw, bool):
+                        v: object = raw
+                    elif isinstance(raw, (int, float)) and raw in (0, 1):
+                        v = bool(raw)
+                    elif isinstance(raw, str) and raw.strip().lower() in ("true", "1", "yes", "on"):
+                        v = True
+                    elif isinstance(raw, str) and raw.strip().lower() in ("false", "0", "no", "off"):
+                        v = False
+                    else:
+                        raise ValueError("invalid bool")
+                else:
+                    v = caster(raw)
             except Exception:
                 raise err("VALIDATION_ERROR", f"{k} 取值非法") from None
-            if k in ("max_turns", "max_plan_depth", "max_reflection_rounds", "top_tools") and v < 1:
+            if k in ("max_turns", "max_plan_depth", "max_reflection_rounds", "top_tools") and int(v) < 1:  # type: ignore[arg-type]
                 raise err("VALIDATION_ERROR", f"{k} 必须 ≥ 1")
+            if k == "max_seconds":
+                fv = float(v)  # type: ignore[arg-type]
+                if not math.isfinite(fv) or fv < 5.0 or fv > 7200.0:
+                    raise err("VALIDATION_ERROR", "max_seconds 必须在 5 ~ 7200 秒之间")
+                v = fv
             _CONFIG[k] = v
             changed[k] = v
     return {"ok": True, "changed": changed, "config": {**_CONFIG}}
@@ -271,18 +284,34 @@ async def run(body: dict, request: Request):
     events.publish("agent.run.started", {"session_id": sid, "message": message[:200],
                                          "sandbox": sandbox}, producer="AgentLoop")
 
-    # v3.49 问题1：把智能体循环与 HTTP 响应解耦。循环跑在后台任务 pump() 里，事件经
-    # 队列喂给消费者；客户端断连（切走页面/刷新）只取消消费者，pump 仍跑完并落库结论——
-    # 切回来能从 DB 还原，不再「任务自断 / 回来就没有了」。chat_runs 登记供会话状态徽章。
-    chat_runs.start(sid, route="agent", message=message)
-    queue: asyncio.Queue = asyncio.Queue()
+    # v3.49 问题1：把智能体循环与 HTTP 响应解耦。Phase 2 加固：同会话互斥防并发写坏消息/计划，
+    # 有界队列防慢消费者 OOM，绑定 run_id 与取消回调支持主动取消及删会话联动终止。
+    run_id = chat_runs.try_start(sid, route="agent", message=message)
+    if run_id is None:
+        raise err("TASK_STATE_INVALID", "当前会话已有智能体任务正在执行，请等待完成或先取消")
+    queue: asyncio.Queue = asyncio.Queue(maxsize=512)
     _SENTINEL = object()
     alive = True   # 消费者是否仍在；断连后置 False，pump 不再入队但继续跑完
+    cancelled = False
+
+    def _q_put(frame, critical: bool = False) -> None:
+        if not alive and not critical:
+            return
+        if queue.full():
+            try:
+                queue.get_nowait()  # 慢消费者丢最旧非终态帧，防 OOM
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            queue.put_nowait(frame)
+        except asyncio.QueueFull:
+            pass
 
     async def pump():
-        def emit(frame):
-            if alive:
-                queue.put_nowait(frame)
+        nonlocal cancelled
+
+        def emit(frame, critical: bool = False):
+            _q_put(frame, critical=critical)
         # B4：首帧带 route，前端据此挂管道（RAG 路线不会有这一帧）
         emit(_sse({"type": "session", "session_id": sid, "sandbox": sandbox,
                    "route": "agent", "user_seq": user_seq,
@@ -410,19 +439,24 @@ async def run(body: dict, request: Request):
                     done_ev = ev
                     continue
                 emit(_sse(ev))
+        except asyncio.CancelledError:
+            cancelled = True
+            emit(_sse({"type": "done", "stop_reason": "cancelled", "turns": 0}), critical=True)
         except Exception as exc:
             emit(_sse({"type": "error", "code": "agent_error",
                         "message": f"{type(exc).__name__}: {exc}", "retryable": True}))
         finally:
-            try:
-                session.persist()
-            except Exception as exc:
-                logger.warning("智能体 history 落库失败：%s", exc)
+            if not cancelled:
+                try:
+                    await asyncio.to_thread(session.persist)
+                except Exception as exc:
+                    logger.warning("智能体 history 落库失败：%s", exc)
 
         # ---- loop 已结束且 history 全部落库，此刻落结论 + 补发 done ----
         # 断连时 alive=False，emit 不再入队，但结论照常落库（切回/刷新可见）。
+        # 显式取消/删会话时跳过写库，避免向已删会话写孤儿记录。
         try:
-            if done_ev is not None:
+            if not cancelled and done_ev is not None:
                 reply = acc.strip()
                 if not reply and ask_payload:
                     opts = ask_payload.get("options") or []
@@ -446,23 +480,24 @@ async def run(body: dict, request: Request):
                                                         for c in list(b["_seen"].values())[:40]]}
                                              for b in sub_agents.values()]}}
                     try:
-                        done_ev = {**done_ev, "message": _persist_agent_reply(
-                            sid, reply, agent_name, meta, user_seq=user_seq)}
+                        done_ev = {**done_ev, "message": await asyncio.to_thread(
+                            _persist_agent_reply, sid, reply, agent_name, meta, user_seq)}
                     except Exception as exc:
                         logger.warning("智能体结论落库失败：%s", exc)
-                emit(_sse(done_ev))
+                emit(_sse(done_ev), critical=True)
                 events.publish("agent.run.finished",
                                {"session_id": sid, "turns": done_ev.get("turns"),
                                 "stop_reason": done_ev.get("stop_reason")}, producer="AgentLoop")
         except Exception as exc:
             logger.warning("智能体收尾失败：%s", exc)
         finally:
-            chat_runs.finish(sid)
-            queue.put_nowait(_SENTINEL)
+            chat_runs.finish(sid, run_id)
+            _q_put(_SENTINEL, critical=True)
 
     task = asyncio.create_task(pump())
     _BG_TASKS.add(task)
     task.add_done_callback(_BG_TASKS.discard)
+    chat_runs.set_cancel(sid, run_id, task.cancel)
 
     async def consumer():
         nonlocal alive
@@ -478,6 +513,16 @@ async def run(body: dict, request: Request):
 
     return StreamingResponse(consumer(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@router.post("/agent/cancel/{sid}")
+def cancel_run(sid: str, request: Request):
+    """主动取消正在运行的智能体/流式对话任务。"""
+    current_user(request)
+    hit = chat_runs.cancel(sid)
+    if hit:
+        events.publish("agent.run.cancelled", {"session_id": sid}, producer="AgentLoop")
+    return {"ok": True, "session_id": sid, "cancelled": hit}
 
 
 @router.get("/agent/plan/{sid}")

@@ -1,7 +1,7 @@
 /* v3.40 上帝文件拆分：defect.js HTML 骨架模板原样搬入工厂。
    模板字符串内空白是 DOM 的一部分，逐字保留不可重排。
    core/ui 名字直接 import；外层闭包态/派生助手/模块级助手经 ctx 传入。 */
-import { get, post, patch, del, esc, toast, modal, state, onEvent, onCleanup, fmtTime, go, paginate, pagerHTML, bindPager, resetPager, pageJump } from '../core.js';
+import { get, post, patch, del, esc, toast, modal, state, onEvent, onCleanup, fmtTime, go, paginate, pagerHTML, bindPager, resetPager, pageJump, defaultPath } from '../core.js';
 import { drawer, graphEvidence, failureCardHTML, bindFailure, applyGates } from '../ui.js';
 
 export function pageHTML(ctx) {
@@ -116,7 +116,7 @@ export function pageHTML(ctx) {
           <div class="card-sub">脏几何处理是网格生成的上游步骤</div></div><span class="chip violet">02A → 02</span></div>
         <div class="card-body">
           <div class="stat-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))" id="df-upstream"></div>
-          <div class="storage-path mt10"><span class="dot ok"></span><code>处理记录：E:\\气动\\智能平台\\data\\geometry\\reports\\</code></div>
+          <div class="storage-path mt10"><span class="dot ok"></span><code>处理记录：${esc(defaultPath('reports_dir', 'data/geometry/reports'))}</code></div>
           <div class="note-line mt8"><span class="ic">✦</span><span>方案执行后流转到网格生成：CAD 导入沿用清洗后的几何，自由边检查从已处理状态继续。</span></div>
           <div class="toolbar mt10"><button class="btn" type="button" id="df-to-mesh">流转到网格生成 →</button>
             <span class="note" id="df-to-mesh-note">—</span></div>

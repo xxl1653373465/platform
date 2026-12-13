@@ -1,7 +1,7 @@
 /* 工具与服务页·Skill 域：新建/文件导入/查看/编辑/启停/删除（v3.46 自 tools.js 搬移）。
    makeSkills(ctx) 接线本域 handler；ctx 属性名与原 mount 闭包变量同名，handler 体逐字搬移零改动。
    newDialog 等跨域共享助手由编排器 tools.js 定义并经 ctx 传入。 */
-import {get,post,patch,del,esc,chip,toast,modal,confirmBox} from '../core.js';
+import {get,post,patch,del,esc,chip,toast,modal,confirmBox,defaultPath} from '../core.js';
 import {mountPicker} from '../taxonomy.js';
 
 export function makeSkills({root,skillAll,newDialog}){
@@ -29,7 +29,7 @@ export function makeSkills({root,skillAll,newDialog}){
     root.querySelector('#sk-import-open')?.addEventListener('click',()=>{
       const m=modal(`<h3>从磁盘导入 SKILL.md</h3>
         <div class="pf-sub" style="margin-top:6px">扫描目录下的 <span class="pf-mono">SKILL.md</span> 与 <span class="pf-mono">*/SKILL.md</span>，读取 frontmatter 与正文。按路径幂等，重复导入只更新不新增。</div>
-        <label class="pf-field" style="margin-top:8px"><b>目录</b><input class="pf-input" id="sk-dir" placeholder="E:\\气动\\GS_Full-20261118174101\\GridStarAgent\\skills"></label>
+        <label class="pf-field" style="margin-top:8px"><b>目录</b><input class="pf-input" id="sk-dir" placeholder="${esc(defaultPath('skills_dir', 'skills'))}"></label>
         <div id="sk-import-out" class="pf-mini" style="margin-top:6px"></div>
         <div class="pf-actions" style="justify-content:flex-end;margin-top:10px"><button class="btn" data-x>关闭</button><button class="btn primary" id="sk-import">扫描并导入</button></div>`,{wide:true});
       m.el.querySelector('[data-x]').onclick=m.close;

@@ -2,7 +2,7 @@
 import json
 from fastapi import APIRouter, Request, UploadFile, File, Form
 from ..core.security import current_user, require, filter_scope
-from ..core.db import uid
+from ..core.db import uid, transaction
 from ..core.errors import err
 from ..core import events
 from ..services.knowledge import ingest as ingest_mod
@@ -278,14 +278,30 @@ def delete_library(library_id: str, request: Request):
     return {"ok": True, "deleted_chunks": len(ids)}
 
 
+_BINARY_DOC_EXTS = {".pdf", ".docx", ".xlsx", ".xls", ".pptx", ".doc", ".zip"}
+
+
+def _validate_upload(filename: str, raw: bytes) -> None:
+    """校验上传文档大小上限与未知二进制载荷（防止超大文件 OOM 或可执行文件按 latin-1 污染索引）。"""
+    import os
+    from pathlib import Path
+    if not raw:
+        raise err("VALIDATION_ERROR", "文件为空")
+    max_mb = max(1, int(os.environ.get("CFD_MAX_UPLOAD_MB", "50")))
+    if len(raw) > max_mb * 1024 * 1024:
+        raise err("VALIDATION_ERROR", f"文件超过大小上限（最大 {max_mb} MB）")
+    ext = Path(filename or "").suffix.lower()
+    if ext not in _BINARY_DOC_EXTS and b"\x00" in raw[:8192]:
+        raise err("VALIDATION_ERROR", f"不支持将二进制文件（{ext or '未知类型'}）作为纯文本知识入库")
+
+
 @router.post("/knowledge/libraries/{library_id}/files")
 async def upload(library_id: str, request: Request, file: UploadFile = File(...),
                  scope: str = Form("全平台"), chunk_size: int = Form(512)):
     cu = current_user(request)
     require(cu, "knowledge_write")
     raw = await file.read()
-    if not raw:
-        raise err("VALIDATION_ERROR", "文件为空")
+    _validate_upload(file.filename or "upload.txt", raw)
 
     # 入库（解析+分块+嵌入+Milvus RPC）是重同步工作：原来直接在 async 端点里跑，
     # 会冻结整个事件循环（期间所有请求/SSE 停摆）。与 stream 版同口径放工作线程。
@@ -297,13 +313,13 @@ async def upload(library_id: str, request: Request, file: UploadFile = File(...)
             graph.extract(result["entry_id"], text, entry_id=result["entry_id"])
         except Exception:
             pass
-        # 上传即归类：按标签名/同义词规则自动打标（纯规则、离线、可解释）。
-        # 独立 try：分面失败不影响入库本身，符合模块解耦。
+        # 上传即归类：统一走 taxonomy.add_tags 同步写 taxonomy_link 与 kb_entry_tag，消除双表漂移
         try:
             from ..services.knowledge import facets
+            from ..services import taxonomy
             sug = facets.suggest_tags(text, file.filename or "")
             if sug:
-                facets.add_entry_tags(result["entry_id"], [s["tag_id"] for s in sug], origin="auto")
+                taxonomy.add_tags("kb_entry", result["entry_id"], [s["tag_id"] for s in sug], origin="auto")
             result["auto_tags"] = sug
         except Exception:
             result["auto_tags"] = []
@@ -332,9 +348,8 @@ async def upload_stream(library_id: str, request: Request, file: UploadFile = Fi
     cu = current_user(request)
     require(cu, "knowledge_write")
     raw = await file.read()
-    if not raw:
-        raise err("VALIDATION_ERROR", "文件为空")
     fname = file.filename or "upload.txt"
+    _validate_upload(fname, raw)
     holder: dict = {}
     fid = uid("f-")   # 预分配：进度事件按它过滤，不会串到别的文件
 
@@ -348,13 +363,14 @@ async def upload_stream(library_id: str, request: Request, file: UploadFile = Fi
                 r["graph"] = {"nodes_added": gr.get("nodes_added", 0), "edges_added": gr.get("edges_added", 0)}
             except Exception:
                 r["graph"] = {"nodes_added": 0, "edges_added": 0}
-            # 上传即归类（纯规则、离线、可解释）；失败不影响入库
+            # 上传即归类：统一走 taxonomy.add_tags 同步双表；失败不影响入库
             try:
                 from ..services.knowledge import facets
+                from ..services import taxonomy
                 text = knowledge_repo.first_chunk_text(r["file_id"])
                 sug = facets.suggest_tags(text, fname)
                 if sug:
-                    facets.add_entry_tags(r["entry_id"], [s["tag_id"] for s in sug], origin="auto")
+                    taxonomy.add_tags("kb_entry", r["entry_id"], [s["tag_id"] for s in sug], origin="auto")
                 r["auto_tags"] = sug
             except Exception:
                 r["auto_tags"] = []
@@ -364,13 +380,15 @@ async def upload_stream(library_id: str, request: Request, file: UploadFile = Fi
             holder["error"] = {"code": getattr(exc, "code", "VECTOR_INGEST_FAILED"), "message": str(exc)}
 
     async def gen():
+        # 先捕获起始事件游标再启线程，修复工作线程抢先发布 uploaded/parsed 事件被跳过的问题
+        last = int(knowledge_repo.max_event_seq())
         t = threading.Thread(target=work, daemon=True)
         t.start()
-        last = int(knowledge_repo.max_event_seq())
         yield json.dumps({"step": "uploaded", "percent": 2, "file_id": fid}, ensure_ascii=False) + "\n"
         while True:
             await asyncio.sleep(0.12)
-            for ev in events.events_since(last, limit=200, types=["ingest.progress"]):
+            evs = await asyncio.to_thread(events.events_since, last, 200, None, ["ingest.progress"])
+            for ev in evs:
                 last = ev["seq"]
                 p = ev.get("payload") or {}
                 if p.get("file_id") != fid:
@@ -428,25 +446,52 @@ def edit_entry(entry_id: str, body: dict, request: Request):
 
 @router.delete("/knowledge/entries/{entry_id}")
 def delete_entry(entry_id: str, request: Request):
+    from pathlib import Path
     cu = current_user(request)
     require(cu, "knowledge_write")
     e = knowledge_repo.get_entry(entry_id)
     if not e:
         raise err("NOT_FOUND", "条目不存在")
-    knowledge_repo.delete_entry(entry_id)
-    # 同步清理分面标签与统一分类关联，避免计数残留
-    knowledge_repo.delete_entry_tags(entry_id)
+    lib = knowledge_repo.get_library(e["library_id"]) or {}
+    embed_model = lib.get("embed_model") or "local-bge"
+    # 定位关联源文件：优先用 m007 新增的 file_id；兼容老数据按 source="上传文件：xxx" 精确匹配
+    fid = (e.get("file_id") or "").strip()
+    frec = knowledge_repo.get_file(fid) if fid else None
+    if not frec:
+        src = (e.get("source") or "").strip()
+        if src.startswith("上传文件："):
+            frec = knowledge_repo.find_file_by_name(e["library_id"], src[len("上传文件："):].strip())
+            if frec:
+                fid = frec["file_id"]
+    deleted_chunk_ids: list[int] = []
+    with transaction():
+        knowledge_repo.delete_entry(entry_id)
+        knowledge_repo.delete_entry_tags(entry_id)
+        if fid:
+            deleted_chunk_ids = knowledge_repo.delete_chunks_of_file(fid)
+            knowledge_repo.delete_file(fid)
+        docs = knowledge_repo.count_entries(e["library_id"])
+        vectors = knowledge_repo.count_chunks(e["library_id"])
+        knowledge_repo.set_library_counts(e["library_id"], docs, vectors)
     try:
         from ..services import taxonomy
         taxonomy.clear_entity("kb_entry", entry_id)
     except Exception:
         pass
-    # 按库重算 docs/vectors（一个条目可能对应多个分块，不能简单 -1）
-    docs = knowledge_repo.count_entries(e["library_id"])
-    vectors = knowledge_repo.count_chunks(e["library_id"])
-    knowledge_repo.set_library_counts(e["library_id"], docs, vectors)
+    if deleted_chunk_ids:
+        try:
+            vector_store.delete(deleted_chunk_ids, model_id=embed_model)
+        except Exception:
+            pass
+    if frec and frec.get("raw_path"):
+        try:
+            rp = Path(frec["raw_path"])
+            if rp.exists() and rp.is_file():
+                rp.unlink()
+        except Exception:
+            pass
     catalog.invalidate()   # 删条目改变计数/标题，目录立即反映
-    return {"ok": True}
+    return {"ok": True, "deleted_chunks": len(deleted_chunk_ids)}
 
 
 @router.post("/knowledge/entries/{entry_id}/demote")

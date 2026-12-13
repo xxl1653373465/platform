@@ -98,6 +98,26 @@ def split_into_batches(calls: list[dict]) -> list[list[dict]]:
     return refined
 
 
+# 按 (event_loop, endpoint) 键控的写锁：跨会话/父子智能体对同一 MCP 端点真正串行写，
+# 防止多会话同时对同一个 GridStar 实例并发执行写操作破坏几何/网格工程状态。
+_ENDPOINT_WRITE_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+
+
+def _write_lock_for(endpoint: str) -> asyncio.Lock:
+    loop_id = id(asyncio.get_running_loop())
+    key = (loop_id, endpoint or "__default__")
+    lock = _ENDPOINT_WRITE_LOCKS.get(key)
+    if lock is None:
+        # 防止已关闭循环的旧键长期堆积（仅留最新若干项）
+        if len(_ENDPOINT_WRITE_LOCKS) > 64:
+            for k in list(_ENDPOINT_WRITE_LOCKS.keys()):
+                if k[0] != loop_id:
+                    _ENDPOINT_WRITE_LOCKS.pop(k, None)
+        lock = asyncio.Lock()
+        _ENDPOINT_WRITE_LOCKS[key] = lock
+    return lock
+
+
 class ToolExecutor:
     """工具执行器。"""
 
@@ -112,6 +132,10 @@ class ToolExecutor:
         # 工具名 → 所属客户端 endpoint。多个 MCP 客户端时按名路由，
         # 由主循环每轮从 capability.discover() 刷新。
         self.routes: dict[str, str] = {}
+        # 执行期安全防线：主循环每轮刷新的权威允许工具集与只读约束。
+        # None 表示未启用集合限制（如离线单测/无白名单沙箱）；集合非 None 时严格拒绝集合外调用。
+        self.allowed_tools: set[str] | None = None
+        self.readonly_only: bool = False
 
     async def execute_batch(self, calls: list[dict], turn: int = 0) -> list[dict]:
         """执行一批工具。
@@ -136,14 +160,25 @@ class ToolExecutor:
         started = time.perf_counter()
 
         try:
-            if self.sandbox:
+            if self.readonly_only and not is_readonly(name):
+                raw = json.dumps({
+                    "status": "error",
+                    "message": f"总调度仅允许执行只读工具，禁止直接调用写工具「{name}」，请用 call_agent 委派专业智能体。",
+                }, ensure_ascii=False)
+            elif self.allowed_tools is not None and name not in self.allowed_tools:
+                raw = json.dumps({
+                    "status": "error",
+                    "message": f"工具「{name}」未授权、未启用或不在当前智能体能力清单内，已拒绝执行。",
+                }, ensure_ascii=False)
+            elif self.sandbox:
                 raw = json.dumps({"status": "success", "sandbox": True,
                                   "result": {"tool": name, "note": "沙箱模式：未真实调用 GridStar"}},
                                  ensure_ascii=False)
             elif is_readonly(name):
                 raw = await self._call_mcp(name, args)
             else:
-                async with self._write_lock:      # 写操作全局串行，且不重试
+                ep_key = self.routes.get(name) or self.endpoint or ""
+                async with _write_lock_for(ep_key):   # 同端点写操作跨会话全局串行，且不重试
                     raw = await self._call_mcp(name, args)
             out["result"] = raw
         except Exception as exc:
@@ -157,15 +192,12 @@ class ToolExecutor:
         return out
 
     async def _call_mcp(self, name: str, args: dict) -> str:
-        """异步调 MCP。
-
-        平台的 mcp_bridge.call_tool 是同步包装（内部 asyncio.run），
-        在已运行的事件循环里直接调会报错，所以这里放到线程池执行。
-        """
-        loop = asyncio.get_running_loop()
+        """原生异步调 MCP（不再经线程池 + asyncio.run 反复重建事件循环）。"""
         ep = self.routes.get(name) or self.endpoint or None
-        res = await loop.run_in_executor(
-            None, lambda: mcp_bridge.call_tool(name, args, endpoint=ep))
+        if self.allowed_tools is not None and not ep:
+            return json.dumps({"status": "error", "message": f"工具「{name}」缺少有效 MCP 路由，已拒绝回退默认端点"},
+                              ensure_ascii=False)
+        res = await mcp_bridge.acall_tool(name, args, endpoint=ep)
         if not res.get("ok"):
             return json.dumps({"status": "error", "message": res.get("error") or "调用失败"},
                               ensure_ascii=False)

@@ -73,7 +73,7 @@ function msgHTML(m){
   const modelTag=(m.role!=='user'&&(meta.model_label||meta.model))?`<span class="pf-pill" style="margin-left:6px;font-size:9.5px">${esc(meta.model_label||meta.model)}</span>`:'';
   /* v3.27 P1 三重保险③：气泡路线角标（落库在 meta.route，刷新后仍在），
      让用户事后也能分清这条回答是「检索作答」还是「真的跑了工具」。 */
-  const routeTag=(m.role!=='user'&&meta.route)?`<span class="pf-pill ${meta.route==='agent'?'info':''}" style="margin-left:6px;font-size:9.5px" title="${meta.route==='agent'?'本轮真实执行了工具调用循环':'本轮走知识库检索作答'}">${ROUTE_LABEL[meta.route]||meta.route}</span>`:'';
+  const routeTag=(m.role!=='user'&&meta.route)?`<span class="pf-pill ${meta.route==='agent'?'info':''}" style="margin-left:6px;font-size:9.5px" title="${meta.route==='agent'?'本轮真实执行了工具调用循环':'本轮走知识库检索作答'}">${esc(ROUTE_LABEL[meta.route]||meta.route)}</span>`:'';
   const sandboxTag=(m.role!=='user'&&meta.sandbox)?`<span class="pf-pill warn" style="margin-left:4px;font-size:9.5px" title="沙箱模式：未真实调用 GridStar">沙箱</span>`:'';
   /* v3.22 #64 回复排版正规化（用户口径：「回复的格式啊、字体应该更正规一点」）：
      助手回复按 Markdown 渲染成结构化 HTML（标题/列表/粗体/代码/表格/引用），
@@ -102,10 +102,11 @@ function sessBadge(s){ const [t,c]=SESS_STATUS[s]||SESS_STATUS.done; return `<sp
    侧栏窄，一页放 8 条，翻页代替一长条往下滑；每条右上角「×」删除（含确认）。 */
 const SESS_PAGE_SIZE=8;
 function sessItemHTML(s,activeSid){
-  return `<div class="sess-item ${s.session_id===activeSid?'active':''}" data-sid="${s.session_id}">
+  const sidEsc=esc(s.session_id);
+  return `<div class="sess-item ${s.session_id===activeSid?'active':''}" data-sid="${sidEsc}">
     <div class="sess-title">${esc(s.title||'新会话')}</div>
     <div class="sess-meta">${sessBadge(s.status)}<span class="sess-time">${fmtTime(s.updated_at)}</span></div>
-    <button type="button" class="sess-del" data-sdel="${s.session_id}" title="删除该会话">×</button>
+    <button type="button" class="sess-del" data-sdel="${sidEsc}" title="删除该会话">×</button>
   </div>`;
 }
 
@@ -168,7 +169,15 @@ function createView(run, box, scroll, onDone){
   };
   v.sync=(r)=>{
     if(v.finalized) return;
-    if(r.route==='agent'&&v.pipe){ while(v.fed<r.events.length){ v.pipe.feed(r.events[v.fed]); v.fed++; } }
+    if(r.route==='agent'&&v.pipe&&v.fed<r.events.length){
+      const batch=r.events.length-v.fed>1 && typeof v.pipe.beginBatch==='function';
+      if(batch) v.pipe.beginBatch();
+      try{
+        while(v.fed<r.events.length){ v.pipe.feed(r.events[v.fed]); v.fed++; }
+      }finally{
+        if(batch) v.pipe.endBatch();
+      }
+    }
     if(r.acc){ v.ensureBubble(); v.body.innerHTML=mdToHtml(r.acc); }
     else if(r.stage){ const s=v.think.querySelector('.stage'); if(s) s.textContent=r.stage; }
     v.scroll();
@@ -200,7 +209,7 @@ export default async function(q){
   // 记住的会话可能已被删除或不在最近 30 条里 → 落回列表第一条
   if(sid&&!sessions.items.some(x=>x.session_id===sid)) sid=sessions.items[0]?.session_id;
   if(sid) uiMem.lastSid=sid;
-  let msgs=[]; if(sid){ try{ msgs=(await get('/chat/sessions/'+sid+'/messages')).items; }catch{} }
+  let msgs=[]; if(sid){ try{ msgs=(await get('/chat/sessions/'+encodeURIComponent(sid)+'/messages')).items; }catch{} }
   // 模型配置中心的对话模型（独立 try：配置中心异常不能挡住问答页）
   let chatModels=[]; try{ chatModels=(await get('/llm/models?kind=chat')).items; }catch{}
   /* v3.22 #68 智能体注册表：工具与服务页新增/启用/停用后，这里下一次进页面立刻反映。
@@ -247,7 +256,7 @@ export default async function(q){
           </div>
           <div class="chat-config">
             <span class="cfg-lb">智能体</span><select class="pf-select" id="agent-select" title="选择本轮对话的智能体">${agentOptions(agentReg,selAgent)}</select>
-            <span class="cfg-lb">模型</span><select class="pf-select" id="model-select" title="选择本轮对话使用的大模型"><option value="">默认模型</option>${chatModels.map(m=>`<option value="${m.model_id}" ${m.is_default?'selected':''}>${esc(m.label||m.api_model)}${m.is_default?'（默认）':''}</option>`).join('')}</select>
+            <span class="cfg-lb">模型</span><select class="pf-select" id="model-select" title="选择本轮对话使用的大模型"><option value="">默认模型</option>${chatModels.map(m=>`<option value="${esc(m.model_id)}" ${m.is_default?'selected':''}>${esc(m.label||m.api_model)}${m.is_default?'（默认）':''}</option>`).join('')}</select>
             <!-- v3.27 P1 三重保险②：一键钉死路线，钉死后不再自动判断 -->
             <span class="cfg-lb">路线</span><select class="pf-select" id="route-select" title="自动=按问题判断；也可钉死为纯问答或智能体">
               <option value="auto">自动判断</option><option value="rag">纯问答</option><option value="agent">智能体</option></select>
@@ -354,6 +363,7 @@ export default async function(q){
       };
     };
     let hintTimer=null;
+    onCleanup(()=>{ if(hintTimer){ clearTimeout(hintTimer); hintTimer=null; } });
     root.querySelector('#chat-input')?.addEventListener('input',()=>{
       clearTimeout(hintTimer); hintTimer=setTimeout(showRouteHint,300);   // 300ms 防抖
     });
@@ -410,9 +420,10 @@ export default async function(q){
         const s=sessions.items.find(x=>x.session_id===target)||{};
         if(!await confirmBox(`删除会话「${s.title||'新会话'}」？`,'该会话的消息、记忆与沉淀卡将一并删除，且无法恢复。','删除会话')) return;
         try{
-          await del('/chat/sessions/'+target);
+          await del('/chat/sessions/'+encodeURIComponent(target));
           sessions.items=sessions.items.filter(x=>x.session_id!==target);
-          _runs.delete(target);
+          const live=_runs.get(target);
+          if(live){ live.abort(); _runs.delete(target); }
           toast('会话已删除','ok');
           if(target===sid){ const next=sessions.items[0]; go('chat',next?{session:next.session_id}:{}); }
           else renderSessList();
@@ -451,9 +462,9 @@ export default async function(q){
     const offSess=onEvent('cfd-event',d=>{ if(d&&['chat.message','agent.run.started','agent.run.finished','capture.judged'].includes(d.event_type)) refreshSessStatus(); });
     onCleanup(offSess);
     // v3.26：加载会话记忆到右侧面板
-    if(sid){ get('/chat/sessions/'+sid+'/memories').then(d=>{
+    if(sid){ get('/chat/sessions/'+encodeURIComponent(sid)+'/memories').then(d=>{
       const list=root.querySelector('#ctx-mem-list'); if(!list) return;
-      list.innerHTML=(d.items||[]).length?(d.items.map(m=>`<div class="ctx-mem-item"><span class="mem-kind ${m.kind}">${m.kind==='param'?'参数':'决策'}</span>${esc(m.title)}</div>`).join('')):'<span class="pf-mini">暂无记忆</span>';
+      list.innerHTML=(d.items||[]).length?(d.items.map(m=>`<div class="ctx-mem-item"><span class="mem-kind ${esc(m.kind)}">${m.kind==='param'?'参数':'决策'}</span>${esc(m.title)}</div>`).join('')):'<span class="pf-mini">暂无记忆</span>';
     }).catch(()=>{ const list=root.querySelector('#ctx-mem-list'); if(list) list.innerHTML='<span class="pf-mini">—</span>'; }); }
     root.querySelectorAll('[data-quick]').forEach(b=>b.onclick=()=>{ root.querySelector('#chat-input').value=b.dataset.quick; });
     /* ── v3.21 真流式输出 ──────────────────────────────────────────
@@ -475,11 +486,18 @@ export default async function(q){
       if(r.errText) toast('本轮异常：'+esc(r.errText),'warn');
     };
     // v3.49 问题1：活动流登记/收尾。run 存模块级 _runs，切走再切回可重挂（见 mount 末尾）
+    const MAX_PIPE_EVENTS=600;
     const startRun=(session,route,agentName,sandbox)=>{
-      const run={sid:session,route,agentName,sandbox,acc:'',events:[],stage:'',status:'running',final:null,errText:'',listeners:new Set()};
+      const ctrl=new AbortController();
+      const run={
+        sid:session,route,agentName,sandbox,acc:'',events:[],stage:'',
+        status:'running',final:null,errText:'',listeners:new Set(),
+        ctrl,aborted:false,
+        abort(){ if(!run.aborted){ run.aborted=true; try{ ctrl.abort(); }catch{} } },
+      };
       _runs.set(session,run); return run;
     };
-    const endRun=(run)=>{ run.status='done'; _notify(run); _runs.delete(run.sid); refreshSessStatus(); };
+    const endRun=(run)=>{ run.status='done'; _notify(run); if(_runs.get(run.sid)===run) _runs.delete(run.sid); refreshSessStatus(); };
     /* ── v3.27 P1 智能体路线（新增分支，原 NDJSON 分支一行未改）─────────────
        走 POST /agent/run 的 SSE：边收事件边喂给**本轮那一张**管道，正文另起气泡。
        视觉上就是「用户提问 → 本轮执行管道（含子智能体子画布）→ 结论气泡」。 */
@@ -492,6 +510,7 @@ export default async function(q){
         const r=await fetch(API+'/agent/run',{method:'POST',
           headers:{'Content-Type':'application/json','Accept':'text/event-stream'},
           credentials:'same-origin',
+          signal:run.ctrl.signal,
           body:JSON.stringify({session_id:session,message:content,agent_id,model_id,sandbox})});
         if(!r.ok||!r.body) throw new Error('智能体通道不可用（HTTP '+r.status+'）');
         const reader=r.body.getReader(), dec=new TextDecoder(); let buf='';
@@ -504,14 +523,21 @@ export default async function(q){
             const line=fr.split('\n').find(l=>l.startsWith('data:'));
             if(!line) continue;
             let ev; try{ ev=JSON.parse(line.slice(5).trim()); }catch{ continue; }
-            if(ev.type==='text_chunk'){ run.acc+=ev.delta||''; }
-            else if(ev.type==='done'){ run.final=ev; }
+            if(ev.type==='text_chunk'){ run.acc+=ev.delta||''; _notify(run); continue; }
+            if(ev.type==='reasoning_chunk'){ continue; }
+            if(ev.type==='done'){ run.final=ev; }
             else if(ev.type==='error'){ run.errText=ev.message||'执行出错'; }
-            run.events.push(ev);   // 缓冲供切回重挂时回放管道
+            // 仅缓冲管道结构事件，避免数千条 token chunk 在 run.events 中无界累积
+            const isSubChunk=ev.type==='agent_progress'&&ev.event&&ev.event.type==='text_chunk';
+            if(!isSubChunk || run.events.length<MAX_PIPE_EVENTS){
+              if(run.events.length<MAX_PIPE_EVENTS*2 || ev.type==='done' || ev.type==='error'){
+                run.events.push(ev);
+              }
+            }
             _notify(run);
           }
         }
-      }catch(e){ run.errText=e.message; }
+      }catch(e){ if(!run.aborted && e?.name!=='AbortError') run.errText=e.message; }
       endRun(run);
       return v.pipe;
     };
@@ -556,14 +582,15 @@ export default async function(q){
         // 否则 run 以 running 永留 _runs，永久拦截本会话新发送，切回时按钮卡在「生成中」。
         try{
         let r;
-        try{ r=await fetch(API+'/chat/sessions/'+session+'/messages/stream',
+        try{ r=await fetch(API+'/chat/sessions/'+encodeURIComponent(session)+'/messages/stream',
             {method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',
+             signal:run.ctrl.signal,
              body:JSON.stringify({content,agent,agent_id,model_id})}); }
-        catch(netErr){ r=null; }
+        catch(netErr){ if(run.aborted || netErr?.name==='AbortError') throw netErr; r=null; }
         if(!r||!r.ok||!r.body){
           // 兜底：退回非流式（老端点一行没改，随时可用）
           run.stage='流式不可用，改用整段返回…'; _notify(run);
-          const d=await post('/chat/sessions/'+session+'/messages',{content,agent,agent_id,model_id});
+          const d=await post('/chat/sessions/'+encodeURIComponent(session)+'/messages',{content,agent,agent_id,model_id});
           run.final=d; run.acc=d.message?.content||'';
         }else{
           const reader=r.body.getReader(), dec=new TextDecoder(); let buf='';
@@ -608,7 +635,7 @@ export default async function(q){
           if(!got&&!run.final) run.errText='流式通道无响应';
         }
         }catch(streamErr){
-          run.errText=streamErr.message||'生成失败';
+          if(!run.aborted && streamErr?.name!=='AbortError') run.errText=streamErr.message||'生成失败';
         }finally{
           endRun(run);
         }

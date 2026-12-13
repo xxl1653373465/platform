@@ -1,4 +1,5 @@
 ﻿from __future__ import annotations
+from pathlib import Path
 from fastapi import Request
 from .db import one
 from .errors import err
@@ -85,3 +86,35 @@ def scope_visible(user: dict, item: dict) -> bool:
 
 def filter_scope(user: dict, items: list[dict]) -> list[dict]:
     return [i for i in items if scope_visible(user, i)]
+
+
+def safe_segment(val: str, label: str = "路径参数") -> str:
+    """校验单段路径名：禁止空串、路径分隔符、.. 与冒号，防路径穿越。"""
+    s = (val or "").strip()
+    if not s or s in (".", "..") or "/" in s or "\\" in s or "\x00" in s or ":" in s:
+        raise err("VALIDATION_ERROR", f"非法的{label}：{val}")
+    return s
+
+
+def safe_path_under(root: Path, *parts: str, label: str = "路径") -> Path:
+    """把各路径段安全拼接到 root 之下，解析后必须仍位于 root 内部。"""
+    base = root.resolve()
+    cur = base
+    for part in parts:
+        cur = cur / safe_segment(part, label=label)
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(base):
+        raise err("VALIDATION_ERROR", f"{label}越出允许目录")
+    return resolved
+
+
+def ensure_under_any(path: Path, roots: tuple[Path, ...], label: str = "路径") -> Path:
+    """校验任意传入路径解析后必须位于白名单根目录集合之一内。"""
+    resolved = path.resolve()
+    for r in roots:
+        try:
+            if resolved.is_relative_to(r.resolve()):
+                return resolved
+        except Exception:
+            continue
+    raise err("SCOPE_FORBIDDEN", f"{label}不在允许访问的目录范围内：{path}")

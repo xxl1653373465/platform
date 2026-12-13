@@ -511,3 +511,29 @@ def init_db() -> None:
 def log(level: str, source: str, message: str) -> None:
     execute("INSERT INTO app_log(ts,level,source,message) VALUES(?,?,?,?)",
             (now(), level, source, message))
+
+
+def prune_old_records(max_events: int = 50000, max_logs: int = 20000) -> dict[str, int]:
+    """按数量上限滚动裁剪历史 domain_event / app_log，防止 SQLite 长期运行无限膨胀。"""
+    removed_events = 0
+    removed_logs = 0
+    with transaction():
+        ev_cnt = int((one("SELECT COUNT(*) c FROM domain_event") or {"c": 0})["c"])
+        if max_events > 0 and ev_cnt > max_events:
+            cut = one(
+                "SELECT seq FROM domain_event ORDER BY seq DESC LIMIT 1 OFFSET ?",
+                (max_events - 1,),
+            )
+            if cut:
+                cur = execute("DELETE FROM domain_event WHERE seq < ?", (cut["seq"],))
+                removed_events = max(0, cur.rowcount or 0)
+        log_cnt = int((one("SELECT COUNT(*) c FROM app_log") or {"c": 0})["c"])
+        if max_logs > 0 and log_cnt > max_logs:
+            cut = one(
+                "SELECT id FROM app_log ORDER BY id DESC LIMIT 1 OFFSET ?",
+                (max_logs - 1,),
+            )
+            if cut:
+                cur = execute("DELETE FROM app_log WHERE id < ?", (cut["id"],))
+                removed_logs = max(0, cur.rowcount or 0)
+    return {"events_pruned": removed_events, "logs_pruned": removed_logs}

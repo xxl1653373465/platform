@@ -2,7 +2,7 @@
 import json, re, zipfile
 from pathlib import Path
 from ...core.config import DATA_DIR
-from ...core.db import uid
+from ...core.db import uid, transaction
 from ...core import events
 from ...core.errors import err
 from ...repo import knowledge_repo
@@ -106,6 +106,8 @@ def ingest_file(library_id: str, filename: str, raw: bytes, scope: str, chunk_si
     dest.write_bytes(raw)
     knowledge_repo.insert_ingest_file(fid, library_id, filename, scope, chunk_size, str(dest))
     _emit(library_id, fid, "uploaded", 5)
+    embed_model = lib.get("embed_model") or "local-bge"
+    vec_ok_ids: list[int] = []
     try:
         text = parse_file(dest)[:MAX_CHARS]
         knowledge_repo.set_ingest_text_len(fid, len(text))
@@ -118,39 +120,52 @@ def ingest_file(library_id: str, filename: str, raw: bytes, scope: str, chunk_si
                             int(lib["chunk_overlap"]) if lib.get("chunk_overlap") is not None else None)
         if not chunks:
             raise ValueError("文件解析后为空")
-        # 库级向量模型：建库时选定（local-bge 或配置中心远程 embedding），
-        # 每个 chunk 记录所用模型，检索时按模型分空间，绝不混检。
-        embed_model = lib.get("embed_model") or "local-bge"
-        fts_rows = []
-        ids = []
-        for i, ch in enumerate(chunks):
-            cid = knowledge_repo.insert_chunk(fid, i, ch, max(1, len(ch) // 2), library_id, embed_model)
-            ids.append(cid)
-            fts_rows.append((cid, library_id, ch))
-        knowledge_repo.insert_fts_row(fts_rows[0])
-        for row in fts_rows[1:]:
-            knowledge_repo.insert_fts_row(row)
+        # 分块与 FTS 批量放入单事务提交，大幅减少 commit 次数且保证原子性
+        ids: list[int] = []
+        with transaction():
+            for i, ch in enumerate(chunks):
+                cid = knowledge_repo.insert_chunk(fid, i, ch, max(1, len(ch) // 2), library_id, embed_model)
+                ids.append(cid)
+                knowledge_repo.insert_fts_row((cid, library_id, ch))
         _emit(library_id, fid, "chunked", 55)
         ok = 0
         for i, (cid, ch) in enumerate(zip(ids, chunks)):
             if vector_store.upsert(cid, library_id, tags or [], ch, model_id=embed_model):
                 ok += 1
+                vec_ok_ids.append(cid)
             if (i + 1) % 8 == 0 or i == len(chunks) - 1:
                 _emit(library_id, fid, "vectorized", round(55 + 40 * (i + 1) / len(chunks), 1))
         summary = re.sub(r"\s+", " ", text[:500])
         entry_id = uid("ke-")
-        knowledge_repo.insert_uploaded_entry(entry_id, library_id, Path(filename).stem, summary,
-                                             json.dumps(tags or [], ensure_ascii=False),
-                                             f"上传文件：{filename}", scope, "当前用户", "气动组", "",
-                                             lib.get("domain") or "知识库", "", "")
-        docs = knowledge_repo.count_entries(library_id)
-        vectors = knowledge_repo.count_chunks(library_id)
-        knowledge_repo.set_library_counts(library_id, docs, vectors)
+        with transaction():
+            knowledge_repo.insert_uploaded_entry(entry_id, library_id, Path(filename).stem, summary,
+                                                 json.dumps(tags or [], ensure_ascii=False),
+                                                 f"上传文件：{filename}", scope, "当前用户", "气动组", "",
+                                                 lib.get("domain") or "知识库", "", "", file_id=fid)
+            docs = knowledge_repo.count_entries(library_id)
+            vectors = knowledge_repo.count_chunks(library_id)
+            knowledge_repo.set_library_counts(library_id, docs, vectors)
         _emit(library_id, fid, "ready", 100)
         if ok == 0:
             knowledge_repo.set_ingest_error(fid, "向量通道不可用，已写入 FTS 降级索引")
         return {"file_id": fid, "library_id": library_id, "chunks": len(chunks), "vectors": ok,
                 "entry_id": entry_id, "step": "ready", "degraded": ok == 0}
     except Exception as exc:
+        # 失败回滚清理：移除已写入的 chunk/FTS/向量与磁盘原文，杜绝残留幽灵片段
+        try:
+            with transaction():
+                knowledge_repo.delete_chunks_of_file(fid)
+        except Exception:
+            pass
+        if vec_ok_ids:
+            try:
+                vector_store.delete(vec_ok_ids, model_id=embed_model)
+            except Exception:
+                pass
+        try:
+            if dest.exists():
+                dest.unlink()
+        except Exception:
+            pass
         _emit(library_id, fid, "error", 0, str(exc))
         raise err("VECTOR_INGEST_FAILED", f"入库失败：{exc}") from exc

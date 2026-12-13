@@ -38,6 +38,7 @@ def main():
     schema_kw = {"string", "object", "array", "function", "integer", "number", "boolean"}
     emitted = set()
     for rel in ("backend/app/services/agent/loop.py",
+                "backend/app/services/agent/loop_builtin.py",
                 "backend/app/services/agent/llm_stream.py",
                 "backend/app/api/agent_mode.py"):
         src = (ROOT / rel).read_text(encoding="utf-8")

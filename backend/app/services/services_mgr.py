@@ -1,5 +1,5 @@
 ﻿from __future__ import annotations
-import socket, subprocess, time
+import socket, subprocess, threading, time
 from pathlib import Path
 from ..core.config import GRIDSTAR_AGENT_ROOT, GRIDSTAR_EXE, ENV_DIR, DATA_DIR
 from ..core.db import now
@@ -8,10 +8,20 @@ from ..core.errors import err
 from ..repo import tool_repo
 
 _procs: dict[str, subprocess.Popen] = {}
+_svc_lock = threading.RLock()
 PY = ENV_DIR / "03-Python运行时" / "runtime" / "python.exe"
 
 
 _port_cache: dict[tuple[str, int], tuple[float, bool]] = {}
+
+
+def _clear_port_cache(*ports: int) -> None:
+    if not ports:
+        _port_cache.clear()
+        return
+    for k in list(_port_cache.keys()):
+        if k[1] in ports:
+            _port_cache.pop(k, None)
 
 
 def _kill_port(port: int) -> None:
@@ -97,38 +107,41 @@ def list_services() -> list[dict]:
 
 
 def start(service_id: str) -> dict:
-    s = tool_repo.get_service(service_id)
-    if not s:
-        raise err("NOT_FOUND", "服务不存在")
-    if not s["integrated"]:
-        raise err("SERVICE_NOT_IMPLEMENTED", "该服务为预留位，尚未接入")
-    if port_open(1313):
-        _ensure_mcp()
-        _set(service_id, status="connected", last_check_at=now(), error="", pid=str(_gridstar_pid() or ""))
-        return {"id": service_id, "status": "connected"}
-    # 重启 GridStar 时同时重启 FastMCP：旧 MCP 进程会持有旧 GridStar 窗口/COM 句柄，
-    # 导致 ImportCADFile 等工具 ConnectionReset。
-    _kill_port(5656)
-    _procs.pop("mcp", None)
-    _set(service_id, status="starting", started_at=now(), error="")
-    try:
-        exe = str(GRIDSTAR_EXE)
-        if not Path(exe).exists():
-            raise FileNotFoundError(exe)
-        p = subprocess.Popen([exe], cwd=str(Path(exe).parent), stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, creationflags=0x08000000)
-        _procs["gridstar"] = p
-    except Exception as exc:
-        _set(service_id, status="error", error=f"GridStar 启动失败：{exc}")
-        raise err("SERVICE_UNAVAILABLE", f"GridStar 启动失败：{exc}") from exc
-    for _ in range(30):
-        time.sleep(1)
+    with _svc_lock:
+        s = tool_repo.get_service(service_id)
+        if not s:
+            raise err("NOT_FOUND", "服务不存在")
+        if not s["integrated"]:
+            raise err("SERVICE_NOT_IMPLEMENTED", "该服务为预留位，尚未接入")
         if port_open(1313):
             _ensure_mcp()
-            _set(service_id, status="connected", last_check_at=now(), pid=str(_gridstar_pid() or ""))
+            _set(service_id, status="connected", last_check_at=now(), error="", pid=str(_gridstar_pid() or ""))
             return {"id": service_id, "status": "connected"}
-    _set(service_id, status="error", error="启动超时：1313 不可达")
-    raise err("SERVICE_UNAVAILABLE", "GridStar 启动超时")
+        # 重启 GridStar 时同时重启 FastMCP：旧 MCP 进程会持有旧 GridStar 窗口/COM 句柄，
+        # 导致 ImportCADFile 等工具 ConnectionReset。
+        _kill_port(5656)
+        _clear_port_cache(1313, 5656)
+        _procs.pop("mcp", None)
+        _set(service_id, status="starting", started_at=now(), error="")
+        try:
+            exe = str(GRIDSTAR_EXE)
+            if not Path(exe).exists():
+                raise FileNotFoundError(exe)
+            p = subprocess.Popen([exe], cwd=str(Path(exe).parent), stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, creationflags=0x08000000)
+            _procs["gridstar"] = p
+        except Exception as exc:
+            _set(service_id, status="error", error=f"GridStar 启动失败：{exc}")
+            raise err("SERVICE_UNAVAILABLE", f"GridStar 启动失败：{exc}") from exc
+        for _ in range(30):
+            time.sleep(1)
+            _clear_port_cache(1313)
+            if port_open(1313):
+                _ensure_mcp()
+                _set(service_id, status="connected", last_check_at=now(), pid=str(_gridstar_pid() or ""))
+                return {"id": service_id, "status": "connected"}
+        _set(service_id, status="error", error="启动超时：1313 不可达")
+        raise err("SERVICE_UNAVAILABLE", "GridStar 启动超时")
 
 
 def _gridstar_pid():
@@ -148,11 +161,13 @@ def _ensure_mcp() -> bool:
         agent_dir = GRIDSTAR_AGENT_ROOT / "agent"
         log = DATA_DIR / "logs" / "gridstar_mcp.log"
         log.parent.mkdir(parents=True, exist_ok=True)
-        p = subprocess.Popen([str(PY), "server.py"], cwd=str(agent_dir), stdout=open(log, "a", encoding="utf-8"),
-                             stderr=subprocess.STDOUT, creationflags=0x08000000)
+        with open(log, "a", encoding="utf-8") as log_f:
+            p = subprocess.Popen([str(PY), "server.py"], cwd=str(agent_dir), stdout=log_f,
+                                 stderr=subprocess.STDOUT, creationflags=0x08000000)
         _procs["mcp"] = p
         for _ in range(20):
             time.sleep(0.8)
+            _clear_port_cache(5656)
             if port_open(5656):
                 return True
     except Exception:
@@ -161,26 +176,29 @@ def _ensure_mcp() -> bool:
 
 
 def stop(service_id: str) -> dict:
-    s = tool_repo.get_service(service_id)
-    if not s:
-        raise err("NOT_FOUND", "服务不存在")
-    if not s["integrated"]:
-        raise err("SERVICE_NOT_IMPLEMENTED", "预留服务不可停止")
-    for key in ("mcp", "gridstar"):
-        p = _procs.pop(key, None)
-        if p and p.poll() is None:
-            try:
-                p.terminate()
-            except Exception:
-                pass
-    try:
-        subprocess.run(["taskkill", "/IM", "GridStar.exe", "/F"], capture_output=True, timeout=10)
-    except Exception:
-        pass
-    _kill_port(5656)
-    _procs.pop("mcp", None)
-    _set(service_id, status="stopped", pid="", uptime="", last_check_at=now(), error="")
-    return {"id": service_id, "status": "stopped"}
+    with _svc_lock:
+        s = tool_repo.get_service(service_id)
+        if not s:
+            raise err("NOT_FOUND", "服务不存在")
+        if not s["integrated"]:
+            raise err("SERVICE_NOT_IMPLEMENTED", "预留服务不可停止")
+        for key in ("mcp", "gridstar"):
+            p = _procs.pop(key, None)
+            if p and p.poll() is None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+        try:
+            subprocess.run(["taskkill", "/IM", "GridStar.exe", "/F"], capture_output=True, timeout=10)
+        except Exception:
+            pass
+        _kill_port(5656)
+        _procs.pop("mcp", None)
+        # 停服后立即清端口缓存，防止紧接着 restart(1.2s < 2.0s TTL) 命中旧缓存误判已运行
+        _clear_port_cache(1313, 5656)
+        _set(service_id, status="stopped", pid="", uptime="", last_check_at=now(), error="")
+        return {"id": service_id, "status": "stopped"}
 
 
 def restart(service_id: str) -> dict:
@@ -190,14 +208,16 @@ def restart(service_id: str) -> dict:
     前端两次 fetch 的间隔不可控，端口还没放开就 start 会被 port_open 误判为「已连接」。
     这里串行执行并留一小段等待，保证重启语义真实。
     """
-    s = tool_repo.get_service(service_id)
-    if not s:
-        raise err("NOT_FOUND", "服务不存在")
-    if not s["integrated"]:
-        raise err("SERVICE_NOT_IMPLEMENTED", "该服务为预留位，尚未接入")
-    stop(service_id)
-    time.sleep(1.2)          # 等端口真正释放
-    return start(service_id)
+    with _svc_lock:
+        s = tool_repo.get_service(service_id)
+        if not s:
+            raise err("NOT_FOUND", "服务不存在")
+        if not s["integrated"]:
+            raise err("SERVICE_NOT_IMPLEMENTED", "该服务为预留位，尚未接入")
+        stop(service_id)
+        time.sleep(1.2)          # 等端口真正释放
+        _clear_port_cache(1313, 5656)
+        return start(service_id)
 
 
 def health(service_id: str) -> dict:

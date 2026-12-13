@@ -122,8 +122,9 @@ def embed_many(texts: list[str], model_id: str | None = None) -> list[list[float
         return []
     if not model_id or model_id == "local-bge":
         return _local_embed_many(texts)   # 本地真批量，不再逐条 run
-    # 远程 embedding：配置中心 API 按单条调用，保持逐条原语义。
-    return [embed(t, model_id) for t in texts]
+    from .. import llm_config
+    cfg = llm_config.resolve(model_id, kind="embedding")
+    return llm_config.embed_batch_via_api(cfg, texts)
 
 
 def dimension(model_id: str | None = None) -> int:

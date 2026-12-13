@@ -38,14 +38,8 @@ def _collection_for(model_id: str | None, dim: int) -> str:
     return f"{COLLECTION}_d{dim}_{short}"
 
 
-def _ensure(model_id: str | None = None) -> bool:
-    """确保向量通道可用。
-
-    v3.29 起 MilvusClient 托管在独立 worker 子进程（milvus_proxy.WorkerClient）：
-    Milvus Lite 的 gRPC keepalive 硬退出只会杀死 worker，后端进程不受影响；
-    检测到 worker 死亡后按退避窗口自动重拉。BS_VECTOR_INPROC=1 可回退进程内直连
-    （仅调试用，会重新暴露崩溃风险）。
-    """
+def _get_client(model_id: str | None = None):
+    """在锁内确保向量通道就绪并返回客户端局部引用快照，避免锁外读取全局 _client 竞态崩溃。"""
     global _client, _error, _next_retry
     with _lock:
         if _client is not None and not getattr(_client, "alive", lambda: True)():
@@ -54,7 +48,7 @@ def _ensure(model_id: str | None = None) -> bool:
             _next_retry = time.monotonic() + 5.0   # 崩溃重拉退避，防崩溃循环
         if _client is None:
             if time.monotonic() < _next_retry:
-                return False
+                return None
             try:
                 if os.environ.get("BS_VECTOR_INPROC") == "1":
                     from pymilvus import MilvusClient
@@ -67,19 +61,24 @@ def _ensure(model_id: str | None = None) -> bool:
                 _error = f"{type(exc).__name__}: {exc}"
                 _client = None
                 _next_retry = time.monotonic() + 30.0   # 启动失败退避
-                return False
+                return None
+        cli = _client
         try:
             dim = dimension(model_id)
             name = _collection_for(model_id, dim)
             if name not in _ready:
-                if not _client.has_collection(name):
-                    _client.create_collection(collection_name=name, dimension=dim, metric_type="COSINE")
-                _client.load_collection(name)
+                if not cli.has_collection(name):
+                    cli.create_collection(collection_name=name, dimension=dim, metric_type="COSINE")
+                cli.load_collection(name)
                 _ready.add(name)
-            return True
+            return cli
         except Exception as exc:
             _error = f"{type(exc).__name__}: {exc}"
-            return False
+            return None
+
+
+def _ensure(model_id: str | None = None) -> bool:
+    return _get_client(model_id) is not None
 
 
 def available() -> bool:
@@ -98,12 +97,12 @@ def upsert(chunk_id: int, library_id: str, tags: list[str], text: str,
            model_id: str | None = None) -> bool:
     if _backend is not None:
         return _backend.upsert(chunk_id, library_id, tags, text, model_id)
-    if not _ensure(model_id):
+    cli = _get_client(model_id)
+    if cli is None:
         return False
-    assert _client is not None  # _ensure 成功即客户端就绪
     try:
         name = _collection_for(model_id, dimension(model_id))
-        _client.upsert(collection_name=name, data=[{
+        cli.upsert(collection_name=name, data=[{
             "id": int(chunk_id), "vector": embed(text, model_id), "library_id": str(library_id),
             "tags": json.dumps(tags, ensure_ascii=False)}])
         return True
@@ -118,12 +117,12 @@ def delete(ids: list[int], model_id: str | None = None) -> bool:
         return False
     if _backend is not None:
         return _backend.delete(ids, model_id)
-    if not _ensure(model_id):
+    cli = _get_client(model_id)
+    if cli is None:
         return False
-    assert _client is not None  # _ensure 成功即客户端就绪
     try:
         name = _collection_for(model_id, dimension(model_id))
-        _client.delete(collection_name=name, ids=[int(i) for i in ids])
+        cli.delete(collection_name=name, ids=[int(i) for i in ids])
         return True
     except Exception:
         return False
@@ -133,16 +132,16 @@ def search(query_text: str, top_k: int = 20, library_ids: list[str] | None = Non
            model_id: str | None = None) -> list[dict]:
     if _backend is not None:
         return _backend.search(query_text, top_k=top_k, library_ids=library_ids, model_id=model_id)
-    if not _ensure(model_id):
+    cli = _get_client(model_id)
+    if cli is None:
         return []
-    assert _client is not None  # _ensure 成功即客户端就绪
     try:
         flt = ""
         if library_ids:
             flt = "library_id in [%s]" % ",".join(json.dumps(x) for x in library_ids)
         name = _collection_for(model_id, dimension(model_id))
-        res = _client.search(collection_name=name, data=[embed(query_text, model_id)], limit=top_k,
-                             output_fields=["library_id", "tags"], filter=flt or "")
+        res = cli.search(collection_name=name, data=[embed(query_text, model_id)], limit=top_k,
+                         output_fields=["library_id", "tags"], filter=flt or "")
         out = []
         for hit in (res[0] if res else []):
             ent = hit.get("entity", {}) if isinstance(hit, dict) else {}

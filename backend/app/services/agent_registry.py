@@ -44,7 +44,7 @@ def _as_list(v) -> list[str]:
         return []
 
 
-def _row_out(r: dict) -> dict:
+def _row_out(r: dict, tags: list[dict] | None = None) -> dict:
     """表行 → API/循环消费的结构（JSON 列展开为数组）。"""
     out = dict(r)
     out["tools"] = _as_list(r.get("tools_json"))
@@ -56,12 +56,15 @@ def _row_out(r: dict) -> dict:
     out["memory_enabled"] = 1 if mem is None else int(mem)
     out["domain"] = r.get("domain") or ""
     out["category_label"] = CATEGORY_LABELS.get(r.get("category") or "", r.get("category") or "")
-    # 统一分类标签（跨模块共用章节）；取不到时留空数组，不影响既有消费方
-    try:
-        from . import taxonomy
-        out["tags"] = taxonomy.tags_of("agent", r["agent_id"])
-    except Exception:
-        out["tags"] = []
+    # 统一分类标签（跨模块共用章节）；list_agents 批量传入 tags 消除 N+1
+    if tags is not None:
+        out["tags"] = tags
+    else:
+        try:
+            from . import taxonomy
+            out["tags"] = taxonomy.tags_of("agent", r["agent_id"])
+        except Exception:
+            out["tags"] = []
     return out
 
 
@@ -99,7 +102,15 @@ def ensure_seed() -> None:
 
 # ---------------------------------------------------------------- 读
 def list_agents(category: str = "", enabled_only: bool = True) -> list[dict]:
-    return [_row_out(r) for r in agent_repo.list_agent_rows(category, enabled_only)]
+    rows = agent_repo.list_agent_rows(category, enabled_only)
+    if not rows:
+        return []
+    try:
+        from . import taxonomy
+        tag_map = taxonomy.tags_of_many("agent", [r["agent_id"] for r in rows])
+    except Exception:
+        tag_map = {}
+    return [_row_out(r, tags=tag_map.get(r["agent_id"], [])) for r in rows]
 
 
 def get_agent(agent_id: str) -> dict | None:
@@ -150,6 +161,9 @@ def filter_caps(caps: dict, agent: dict) -> dict:
                     t.get("label") in tools_wl)
         out["tools"] = [t for t in caps.get("tools") or [] if _hit(t)]
         out["remote_tools"] = [t for t in caps.get("remote_tools") or [] if _hit(t)]
+        # 同步裁剪全量名单，防止白名单外工具经提示词暴露或 load_tools 绕过限制
+        out["tool_all_names"] = [n for n in caps.get("tool_all_names") or [] if n in tools_wl]
+        out["remote_all_names"] = [n for n in caps.get("remote_all_names") or [] if n in tools_wl]
         out["tool_total"] = len(out["tools"])
         out["remote_total"] = len(out["remote_tools"])
         out["categories"] = sorted({(t.get("category") or t.get("domain") or "未分类")

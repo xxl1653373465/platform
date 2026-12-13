@@ -134,8 +134,9 @@ def _eval(X, y, W, b):
 
 
 def create_run(payload: dict, owner: str) -> dict:
+    from ..core.security import safe_segment
     run_type = payload.get("train_type", "incremental")
-    base = payload.get("base_model", "M-SEG")
+    base = safe_segment(payload.get("base_model", "M-SEG"), label="base_model")
     epochs = int(payload.get("epochs", 8)); lr = float(payload.get("lr", 0.001))
     batch = int(payload.get("batch_size", 16)); size = int(payload.get("input_size", 640))
     dataset_dir = Path(payload.get("dataset_dir") or str(DATASET_ROOT))
@@ -184,7 +185,8 @@ def _run(run_id: str):
     tr, va = idx[:cut], idx[cut:]
     W, b = _train(X[tr], y[tr], int(r["epochs"]), float(r["lr"]), int(r["batch_size"]), int(r["input_size"]), run_id, int(r["epochs"]))
     acc, f1, cm = _eval(X[va], y[va], W, b)
-    out = MODEL_ROOT / r["base_model"] / r["target_version"]
+    from ..core.security import safe_path_under
+    out = safe_path_under(MODEL_ROOT, r["base_model"], r["target_version"], label="模型输出目录")
     out.mkdir(parents=True, exist_ok=True)
     np.savez(out / "weights.npz", W=W, b=b, classes=np.array(CLASSES))
     meta = {"version": r["target_version"], "base_model": r["base_model"], "classes": CLASSES,
@@ -211,10 +213,11 @@ def list_model_dirs() -> list[str]:
 
 
 def create_inference(payload: dict, owner: str) -> dict:
+    from ..core.security import ensure_under_any
     model_dir = (payload.get("model_dir") or "").strip()
     if not model_dir:
         raise err("MODEL_MISSING", "必须先选择模型所在文件夹")
-    md = Path(model_dir)
+    md = ensure_under_any(Path(model_dir), (MODEL_ROOT,), label="模型目录")
     if not (md / "weights.npz").exists():
         raise err("MODEL_MISSING", f"模型目录中没有 weights.npz：{model_dir}")
     scope = payload.get("scope", "全部图片")
@@ -235,7 +238,7 @@ def create_inference(payload: dict, owner: str) -> dict:
 
 def _infer_guarded(jid, images, md):
     try:
-        z = np.load(md / "weights.npz", allow_pickle=True)
+        z = np.load(md / "weights.npz", allow_pickle=False)
         W, b = z["W"], z["b"]
         model_repo.start_inference(jid)
         correct = susp = wrong = 0

@@ -16,20 +16,23 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 
 from ...repo import knowledge_repo
 
-# 目录变化不频繁（建库/入库才变），60s 缓存避免每轮重复聚合查询
+# 目录变化不频繁（建库/入库才变），60s 缓存避免每轮重复聚合查询；加锁防失效瞬间并发击穿
 _TTL = 60.0
+_lock = threading.Lock()
 _cache: dict = {"ts": 0.0, "rows": []}
 
 
 def library_catalog(force: bool = False) -> list[dict]:
     """库目录：库名/描述/领域/条目数/正文段数/条目标题。"""
     now = time.monotonic()
-    if not force and _cache["rows"] and now - _cache["ts"] < _TTL:
-        return _cache["rows"]
+    with _lock:
+        if not force and _cache["rows"] and now - _cache["ts"] < _TTL:
+            return _cache["rows"]
     rows = []
     try:
         for r in knowledge_repo.library_catalog_rows():
@@ -49,13 +52,15 @@ def library_catalog(force: bool = False) -> list[dict]:
             })
     except Exception:
         rows = []
-    _cache.update(ts=now, rows=rows)
+    with _lock:
+        _cache.update(ts=now, rows=rows)
     return rows
 
 
 def invalidate() -> None:
     """建库/入库/删库后调用，让目录立即反映变化。"""
-    _cache.update(ts=0.0, rows=[])
+    with _lock:
+        _cache.update(ts=0.0, rows=[])
 
 
 def render_catalog(max_chars: int = 2600) -> str:
