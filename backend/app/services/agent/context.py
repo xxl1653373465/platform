@@ -21,17 +21,15 @@ from .reflection import ReflectionLoop, ReflectionResult
 BUDGET_PLAN = 1500          # 计划快照
 BUDGET_REFLECTION = 1000    # 反思结论
 BUDGET_KNOWLEDGE = 1800     # 知识库（v3.50：改注入正文而非 220 字摘要，放宽）
-BUDGET_MEMORY = 600         # 长期记忆
+BUDGET_MEMORY = 1200        # 会话记忆 + 长期记忆（原 600 字会把经验记忆与任务台账一刀切掉）
 BUDGET_PROGRESS = 400       # 进度提示
 BUDGET_OUTPUTS = 3000       # 内部工具输出（Skill 正文等）
-MAX_CONTEXT_CHARS = 7000
+MAX_CONTEXT_CHARS = 8200
 
 # v3.50 保底额度：原优先级「计划>内部输出>反思>知识>记忆」下，read_skill 正文
-# 一多就把知识挤到只剩 300 字、记忆几乎注入不进去（实测 7000-1500-3000-1000
-# =1500，知识拿 1200 后记忆只剩 300）。参数基线是「拿来用」的关键，不能被挤掉。
-# 做法：有知识/记忆时，从内部输出的额度里**预留**这两块保底，而不是事后抢剩饭。
+# 一多就把知识挤到只剩 300 字、记忆几乎注入不进去。有知识/记忆时预留保底额度。
 KNOWLEDGE_FLOOR = 900
-MEMORY_FLOOR = 300
+MEMORY_FLOOR = 600
 
 
 class SmartContext:

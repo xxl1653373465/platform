@@ -242,6 +242,10 @@ def get_skill(skill_id: str) -> dict | None:
     return one("SELECT * FROM skill WHERE skill_id=?", (skill_id,))
 
 
+def get_skill_by_name(name: str) -> dict | None:
+    return one("SELECT * FROM skill WHERE LOWER(name)=LOWER(?) LIMIT 1", (name,))
+
+
 def get_skill_steps(skill_id: str) -> dict | None:
     return one("SELECT steps_json FROM skill WHERE skill_id=?", (skill_id,))
 

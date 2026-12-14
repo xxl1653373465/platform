@@ -451,7 +451,13 @@ async def run(body: dict, request: Request):
             emit_ev({"type": "error", "code": "agent_error",
                      "message": f"{type(exc).__name__}: {exc}", "retryable": True})
         finally:
-            if not cancelled:
+            # 只要会话未被删除，即使中途停止或出错也落盘已执行的历史，防止切走回来变空白
+            sess_alive = False
+            try:
+                sess_alive = one("SELECT 1 FROM chat_session WHERE session_id=?", (sid,)) is not None
+            except Exception:
+                sess_alive = False
+            if sess_alive:
                 try:
                     await asyncio.to_thread(session.persist)
                 except Exception as exc:
@@ -459,19 +465,34 @@ async def run(body: dict, request: Request):
 
         # ---- loop 已结束且 history 全部落库，此刻落结论 + 补发 done ----
         # 断连时 alive=False，emit 不再入队，但结论照常落库（切回/刷新可见）。
-        # 显式取消/删会话时跳过写库，避免向已删会话写孤儿记录。
+        # 若中途取消或异常但已产出部分正文/管道调用，且会话仍存在，同样落库保留现场，
+        # 避免用户明明已看到回复和管道、切去新建会话再回来却变成空白。
         try:
-            if not cancelled and done_ev is not None:
-                reply = acc.strip()
-                if not reply and ask_payload:
-                    opts = ask_payload.get("options") or []
-                    reply = ask_payload.get("question", "") + \
-                        ("\n\n可选项：" + " / ".join(opts) if opts else "")
+            has_pipeline = bool(seen_calls or sub_agents or kn_groups or seen_skills)
+            reply = acc.strip()
+            if not reply and ask_payload:
+                opts = ask_payload.get("options") or []
+                reply = ask_payload.get("question", "") + \
+                    ("\n\n可选项：" + " / ".join(opts) if opts else "")
+            if not reply and has_pipeline:
+                reply = "（本轮已停止，以上为已执行的管道调用过程。）" if cancelled else "（本轮已完成工具调用，过程见上方执行管道。）"
+
+            should_persist = sess_alive and bool(reply or has_pipeline) and (
+                done_ev is not None or cancelled or bool(reply)
+            )
+            if should_persist:
+                eff_done = done_ev or {
+                    "type": "done",
+                    "stop_reason": "cancelled" if cancelled else "error",
+                    "turns": 0,
+                    "usage": {},
+                    "elapsed_ms": 0,
+                }
                 if reply:
                     meta = {**model_meta, "route": "agent", "sandbox": sandbox,
-                            "turns": done_ev.get("turns", 0), "usage": done_ev.get("usage", {}),
-                            "latency_ms": done_ev.get("elapsed_ms", 0),
-                            "stop_reason": done_ev.get("stop_reason", ""),
+                            "turns": eff_done.get("turns", 0), "usage": eff_done.get("usage", {}),
+                            "latency_ms": eff_done.get("elapsed_ms", 0),
+                            "stop_reason": eff_done.get("stop_reason", ""),
                             "pipeline": {**_pipeline_snapshot(sid, user_seq, run_started,
                                                               seen=list(seen_calls.values())),
                                          "knowledge": kn_groups or {},
@@ -485,15 +506,19 @@ async def run(body: dict, request: Request):
                                                         for c in list(b["_seen"].values())[:40]]}
                                              for b in sub_agents.values()]}}
                     try:
-                        done_ev = {**done_ev, "message": await asyncio.to_thread(
+                        eff_done = {**eff_done, "message": await asyncio.to_thread(
                             _persist_agent_reply, sid, reply, agent_name, meta, user_seq)}
+                        # 智能体模式同步提取本轮关键参数与决策写入 session_memory（补齐只读不写的断链）
+                        from ..services import chat_memory
+                        await asyncio.to_thread(chat_memory.extract_and_store, sid, message, reply)
                     except Exception as exc:
                         logger.warning("智能体结论落库失败：%s", exc)
-                emit_ev(done_ev, critical=True)
-                finished_published = True
-                events.publish("agent.run.finished",
-                               {"session_id": sid, "turns": done_ev.get("turns"),
-                                "stop_reason": done_ev.get("stop_reason")}, producer="AgentLoop")
+                if not cancelled and done_ev is not None:
+                    emit_ev(eff_done, critical=True)
+                    finished_published = True
+                    events.publish("agent.run.finished",
+                                   {"session_id": sid, "turns": eff_done.get("turns"),
+                                    "stop_reason": eff_done.get("stop_reason")}, producer="AgentLoop")
         except Exception as exc:
             logger.warning("智能体收尾失败：%s", exc)
         finally:

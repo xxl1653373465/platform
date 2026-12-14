@@ -503,8 +503,11 @@ def resolve_for(domain: str = "", model: str = "", part: str = "", defect: str =
     执行层可直接把 method 塞进处理计划、把 param 塞进参数注入节点。
     """
     filters: dict = {}
+    target_dom = ""
     if domain:
-        filters["domain"] = [_norm_domain(domain)]
+        target_dom = _norm_domain(domain)
+        # 领域过滤同时包容 general 通用条目，避免通用质量闸门/通用方法在具体领域下被硬过滤漏掉
+        filters["domain"] = [target_dom, "general"] if target_dom != "general" else ["general"]
     if model:
         filters["model"] = [model]
     if nature:
@@ -538,6 +541,10 @@ def resolve_for(domain: str = "", model: str = "", part: str = "", defect: str =
         if q_terms:
             s += sum(4 for t in q_strong if t in blob)
             s += sum(1 for t in q_weak if t in blob)
+        # 精确领域命中排在通用条目之前（仅在已有相关度或无 query_text 时加分，避免无关条目凭领域蹭分）
+        if target_dom and target_dom != "general" and (s > 0 or not q_terms):
+            if any(t["facet_id"] == "domain" and t["code"] == target_dom for t in tags):
+                s += 2
         return s
     scores = {e["entry_id"]: score(e) for e in items}
     items.sort(key=lambda e: -scores[e["entry_id"]])

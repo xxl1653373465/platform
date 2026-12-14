@@ -207,26 +207,34 @@ def _build_context(content: str, agent: dict | None = None) -> dict:
     按场景定位库，检索后 filter_items 过滤低相关度片段。
     """
     from ..services.knowledge import gate
+    from ..services import agent_registry as _ag_reg
     decision = gate.decide(content, agent)
     action = decision["action"]
+    kmode, klibs = _ag_reg.knowledge_scope(agent)
+    no_kb_access = (kmode == "off") or (kmode == "mounted" and not klibs)
+    rag_scope = list(klibs or []) if kmode == "mounted" else decision["scope"]
 
-    # ---- 按决策执行检索 ----
-    if action == "skip":
+    # ---- 按决策与挂载权限执行检索 ----
+    if no_kb_access:
+        action = "skip"
+        rag = {"query": content, "items": [], "degraded": [], "strategy": "no_mounted_libs",
+               "reranked": False, "channels": {"fts": 0, "vector": 0}, "rrf_k": 60}
+    elif action == "skip":
         rag = {"query": content, "items": [], "degraded": [], "strategy": "skipped",
                "reranked": False, "channels": {"fts": 0, "vector": 0}, "rrf_k": 60}
     elif action == "fts_probe":
         # 先只跑 FTS（零 embedding 开销）
         from ..services.knowledge.retrieve import _fts
-        fts_hits = _fts(content, decision["scope"])
+        fts_hits = _fts(content, rag_scope)
         if fts_hits:
             # FTS 有命中 → 补做完整 hybrid（含向量）
-            rag = retrieve.hybrid(content, decision["scope"], decision["top_k"])
+            rag = retrieve.hybrid(content, rag_scope, decision["top_k"])
         else:
             rag = {"query": content, "items": [], "degraded": ["fts_probe_empty"],
                    "strategy": "fts_probe", "reranked": False,
                    "channels": {"fts": 0, "vector": 0}, "rrf_k": 60}
     else:  # full
-        rag = retrieve.hybrid(content, decision["scope"], decision["top_k"])
+        rag = retrieve.hybrid(content, rag_scope, decision["top_k"])
 
     # ---- 相关度过滤：防无关片段注入 prompt ----
     filtered_items, removed = gate.filter_items(rag["items"], action)
@@ -238,30 +246,33 @@ def _build_context(content: str, agent: dict | None = None) -> dict:
     lib_map = {r["library_id"]: r for r in
                query("SELECT library_id,name,COALESCE(domain,'') AS domain FROM knowledge_library")}
 
-    # ---- 记忆检索：已发布的参数与经验也参与作答（此前记忆通道对问答不可见）----
-    # 纯规则关键词命中（离线可解释），失败降级为空，不阻断对话。
+    # ---- 记忆检索：统一复用 memory_recall（已发布参数/经验/任务台账 + 同义词 + 尊重 agent.memory_enabled）----
     mem_items: list[dict] = []
-    try:
-        from ..services.scene import detect_scene as _ds
-        scene0 = _ds(content)
-        terms = [w for w in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_.+\-]{2,}", content)][:8]
-        if scene0.get("domain"):
-            terms.append(scene0["domain"])
-        if terms:
-            cond = " OR ".join(["(key LIKE ? OR value LIKE ?)"] * len(terms))
-            args = [x for t in terms for x in (f"%{t}%", f"%{t}%")]
-            for r in query(f"SELECT id,key,value,scope FROM memory_param WHERE status='published' AND ({cond}) LIMIT 3", args):
+    if not agent or int(agent.get("memory_enabled", 1)):
+        try:
+            from ..services import memory_recall
+            scene0 = decision.get("scene") or _detect_scene(content)
+            dom = scene0.get("domain") or (agent or {}).get("domain", "")
+            rec = memory_recall.recall(content, domain=dom, limit=3, published_only=True)
+            for r in rec.get("param") or []:
                 mem_items.append({"kind": "param", "id": r["id"], "title": r["key"],
-                                  "text": f"{r['key']} = {r['value']}", "scope": r["scope"]})
-            cond2 = " OR ".join(["(title LIKE ? OR statement LIKE ?)"] * len(terms))
-            for r in query(f"SELECT id,title,statement,scope FROM memory_experience WHERE status='published' AND ({cond2}) LIMIT 3", args):
+                                  "text": f"{r['key']} = {r['value']}", "scope": r.get("scope") or ""})
+            for r in rec.get("experience") or []:
                 mem_items.append({"kind": "experience", "id": r["id"], "title": r["title"],
-                                  "text": (r["statement"] or "")[:200], "scope": r["scope"]})
-    except Exception:
-        mem_items = []
+                                  "text": (r.get("statement") or "")[:200], "scope": r.get("scope") or ""})
+            for r in (rec.get("ledger") or [])[:2]:
+                lesson = (r.get("lesson") or r.get("result") or "").strip()[:180]
+                rp = (r.get("reusable_params") or "").strip()[:100]
+                txt = lesson + (f"（可复用参数：{rp}）" if rp else "")
+                if txt:
+                    mem_items.append({"kind": "ledger", "id": r.get("id") or r.get("task_id", ""),
+                                      "title": f"任务 {r.get('task_id', '')}",
+                                      "text": txt, "scope": r.get("domain") or ""})
+        except Exception:
+            mem_items = []
     mem_prompt = ""
     if mem_items:
-        mem_prompt = "【记忆（参数/经验，已发布）】\n" + "\n".join(
+        mem_prompt = "【记忆（参数/经验/台账，已发布）】\n" + "\n".join(
             f"(M{n+1}) {m['text']}" for n, m in enumerate(mem_items))
 
     # ---- 实时能力发现：新增的工具/Skill 立刻可见，删除的立刻消失 ----
@@ -269,31 +280,32 @@ def _build_context(content: str, agent: dict | None = None) -> dict:
     caps, cap_prompt = {}, ""
     try:
         from ..services import capability
-        if agent and (agent.get("tools") or agent.get("skills")):
-            # 选中了有挂载的智能体：先大范围发现再按白名单裁剪，
-            # 否则挂载的工具可能根本没进 top_tools 候选集（与 loop.py 同一处理）。
-            from ..services import agent_registry
-            caps = agent_registry.filter_caps(
+        if agent:
+            # 始终按智能体三路挂载模式裁剪（含 mounted + 空列表 = 0 工具 / 0 Skill）
+            caps = _ag_reg.filter_caps(
                 capability.discover(content, top_tools=500, top_skills=50), agent)
+            caps["matched_skills"] = (caps.get("matched_skills") or [])[:3]
         else:
             caps = capability.discover(content, top_tools=12, top_skills=3)
         cap_prompt = capability.build_capability_prompt(caps)
     except Exception:
         caps, cap_prompt = {}, ""
 
-    # ---- 场景化知识注入：按问题里的领域/部件/阶段取对应方法/经验/参数 ----
-    # 与通用 RAG 互补：RAG 给原文片段，这里给「该场景该用什么」的结构化沉淀。
+    # ---- 场景化知识注入（双通道对齐）：非 skip 时同步检索 facets 条目（覆盖 chunk=0 的种子库）----
     kb_groups: dict = {}
-    try:
-        from ..services.knowledge import facets
-        scene = _detect_scene(content)
-        if scene.get("domain"):
-            kr = facets.resolve_for(domain=scene["domain"], part=scene.get("part", ""),
-                                    stage=scene.get("stage", ""), limit=3)
+    if action != "skip":
+        try:
+            from ..services.knowledge import facets
+            scene = decision.get("scene") or _detect_scene(content)
+            kr = facets.resolve_for(
+                domain=scene.get("domain", ""), part=scene.get("part", ""),
+                stage=scene.get("stage", ""), limit=3, query_text=content,
+                library_ids=rag_scope,
+            )
             kb_groups = {k: [{"title": e["title"], "summary": (e.get("summary") or "")[:200]}
                              for e in v] for k, v in kr["groups"].items() if v}
-    except Exception:
-        kb_groups = {}
+        except Exception:
+            kb_groups = {}
     kb_prompt = ""
     if kb_groups:
         seg = []

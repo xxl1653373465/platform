@@ -126,34 +126,40 @@ export function mcpCard(s){
       <button class="btn tiny" type="button" data-gate="config" data-ms-tags="${esc(s.service_id)}" data-nm="${esc(s.name)}">改分类</button>
       <button class="btn tiny" type="button" data-gate="config" data-ms-del="${esc(s.service_id)}">删除</button></div></div>`;
 }
-/* Skill 卡片（原型 skill-card）：名称+描述+启用态 / 域·触发·版本·正文字数 / 查看·编辑·启停·删除 */
+/* Skill 卡片（原型 skill-card）：名称+描述+启用态 / 域·触发·版本·文件包数量 / 查看文件·编辑·启停·删除 */
 export function skillCard(s){
   const on=s.enabled!==0;
+  const fc=Number(s.file_count||0);
+  const srcChip=s.source==='upload'?chip('上传包','teal'):(s.source==='file'?chip('文件包','amber'):'');
+  const fileChip=fc>1?chip(`📁 ${fc} 个文件`,'blue'):'';
   return `<div class="skill-card" data-card-click="sk:${esc(s.skill_id)}">
     <div class="sh"><div style="min-width:0"><div class="sn">${esc(s.name)}</div>
       <div class="sd">${esc(s.description||'未填写描述')}</div></div>
       ${on?chip('已启用','green'):chip('已停用','gray')}</div>
     <div class="sm">${chip(domLabel(s.domain),'blue')}${chip('v'+(s.version||'1.0.0'),'gray')}${chip('触发：'+(s.trigger||'—'),'gray')}
-      ${s.has_content?chip('正文 '+(s.content||'').length+' 字','green'):chip('仅描述','amber')}
+      ${fileChip}${s.has_content?chip('正文 '+(s.content||'').length+' 字','green'):chip('仅描述','amber')}
       ${(s.steps||[]).length?chip(s.steps.length+' 步骤','gray'):''}
-      ${s.source==='file'?chip('文件导入','amber'):''}${tagChips(s.facet_tags)}
+      ${srcChip}${tagChips(s.facet_tags)}
       <span class="grow"></span>
-      <button class="btn tiny" type="button" data-gate="config" data-sk-view="${esc(s.skill_id)}">查看</button>
+      <button class="btn tiny primary" type="button" data-sk-view="${esc(s.skill_id)}">${fc>1?`查看文件 (${fc})`:'查看'}</button>
       <button class="btn tiny" type="button" data-gate="config" data-sk-edit="${esc(s.skill_id)}">编辑</button>
       <button class="btn tiny" type="button" data-gate="config" data-sk-toggle="${esc(s.skill_id)}" data-on="${on?0:1}">${on?'停用':'启用'}</button>
       <button class="btn tiny" type="button" data-gate="config" data-sk-del="${esc(s.skill_id)}">删除</button></div></div>`;
 }
-/* 智能体卡片（原型 renderAgents 的 tool-row）：名称+总调度/内置+类别+启用态 / 任务描述 / 分类 / 挂载与模型 */
+/* 智能体卡片（原型 renderAgents 的 tool-row）：名称+总调度/内置+类别+启用态 / 任务描述 / 分类 / 三路挂载范围与模型 */
 export function agentCard(a,llmModels){
   const m=llmModels.find(x=>x.model_id===a.model_id);
-  const scope=(a.tools.length||a.skills.length)?`${a.tools.length} 工具 / ${a.skills.length} Skill`:'全平台能力';
+  const tMode=a.tools_mode||'mounted', sMode=a.skills_mode||'mounted', kMode=a.knowledge_mode||'mounted';
+  const tTxt=tMode==='all'?(a.is_dispatcher?'工具:全平台(只读)':'工具:全平台'):`工具:${(a.tools||[]).length}`;
+  const sTxt=sMode==='all'?'Skill:全平台':`Skill:${(a.skills||[]).length}`;
+  const kTxt=(a.rag_mode==='off')?'知识库:关闭':(kMode==='all'?'知识库:全平台':`知识库:${(a.knowledge_libs||[]).length}`);
   return `<div class="tool-row ${a.enabled?'':'locked'}" data-card-click="ag:${esc(a.agent_id)}">
     <div><div class="tr-name">${esc(a.name)}${a.is_dispatcher?chip('总调度','violet'):''}${a.builtin?chip('内置','blue'):''}
       <span class="cn">${esc(a.category_label||a.category)}</span>
       <span class="tr-state ${a.enabled?'ok':'off'}">${a.enabled?'启用':'已停用'}</span></div>
       <div class="tr-d">${esc(a.description||'未填写任务描述')}</div>
       <div class="chips-wrap" style="margin-top:3px">${tagChips(a.tags)}</div>
-      <div class="tr-m"><span>挂载：${esc(scope)}</span><span>模型：${esc(m?(m.label||m.api_model):'默认')}</span></div></div>
+      <div class="tr-m"><span>${esc(tTxt)} · ${esc(sTxt)} · ${esc(kTxt)}</span><span>模型：${esc(m?(m.label||m.api_model):'默认')}</span></div></div>
     <div class="tr-r">
       <button class="btn tiny" type="button" data-gate="config" data-ag-edit="${esc(a.agent_id)}">编辑</button>
       <button class="btn tiny" type="button" data-gate="config" data-ag-toggle="${esc(a.agent_id)}" data-on="${a.enabled?0:1}">${a.enabled?'停用':'启用'}</button>
@@ -218,5 +224,5 @@ export const cardBox=(key,size,inner)=>`<div data-plist="${key}" data-psize="${s
    实现见下面 mount() 里的 guardEntry()，一处代码覆盖全部入口，不改任何新增逻辑。 */
 export const ENTRY_IDS=['mc-new','mc-json','ms-new','nt-new','sk-new','sk-import-open','ag-new','lp-new','lm-new'];
 
-/* 整卡可点主操作属性清单（自 mount 内 L874 提升为模块级常量）。 */
-export const EDIT_ATTR={mc:'data-mc-edit',ms:'data-ms-edit',sk:'data-sk-edit',nt:'data-tool-edit',ag:'data-ag-edit',lp:'data-lp-edit',lm:'data-lm-edit'};
+/* 整卡可点主操作属性清单（Skill 卡片默认直接打开双栏文件浏览器）。 */
+export const EDIT_ATTR={mc:'data-mc-edit',ms:'data-ms-edit',sk:'data-sk-view',nt:'data-tool-edit',ag:'data-ag-edit',lp:'data-lp-edit',lm:'data-lm-edit'};

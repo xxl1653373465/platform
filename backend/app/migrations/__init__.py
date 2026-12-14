@@ -41,10 +41,12 @@ def add_columns(c: sqlite3.Connection, table: str, cols) -> None:
 def _registry():
     from . import (m001_baseline, m002_legacy_repair, m003_incremental_columns,
                    m004_facet_tombstone, m005_agent_knowledge_config,
-                   m006_hot_query_indexes, m007_entry_file_and_indexes)
+                   m006_hot_query_indexes, m007_entry_file_and_indexes,
+                   m008_agent_mount_modes)
     return [m001_baseline, m002_legacy_repair, m003_incremental_columns,
             m004_facet_tombstone, m005_agent_knowledge_config,
-            m006_hot_query_indexes, m007_entry_file_and_indexes]
+            m006_hot_query_indexes, m007_entry_file_and_indexes,
+            m008_agent_mount_modes]
 
 
 def run_migrations(c: sqlite3.Connection) -> int:

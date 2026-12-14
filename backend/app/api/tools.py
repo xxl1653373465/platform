@@ -1,11 +1,11 @@
 ﻿from __future__ import annotations
 import json, re
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, File, Form, Request, UploadFile
 from ..core.security import current_user, require
 from ..core.db import uid
 from ..core.errors import err
 from ..core import events
-from ..services import mcp_bridge, llm
+from ..services import mcp_bridge, llm, skill_pkg
 from ..repo import tool_repo
 
 router = APIRouter(prefix="/api/v1", tags=["tools"])
@@ -426,9 +426,11 @@ def edit_skill(skill_id: str, body: dict, request: Request):
 def remove_skill(skill_id: str, request: Request):
     cu = current_user(request)
     require(cu, "config")
-    if not tool_repo.skill_exists(skill_id):
+    meta = tool_repo.get_skill_meta(skill_id)
+    if not meta:
         raise err("NOT_FOUND", "Skill 不存在")
     tool_repo.delete_skill(skill_id)
+    skill_pkg.cleanup_uploaded_dir(meta.get("source_path"))
     try:
         from ..services import taxonomy
         taxonomy.clear_entity("skill", skill_id)
@@ -436,6 +438,135 @@ def remove_skill(skill_id: str, request: Request):
         pass
     events.publish("skill.deleted", {"skill_id": skill_id}, producer="SkillRegistry")
     return {"ok": True}
+
+
+def _parse_json_list(raw: str) -> list[str]:
+    if not raw:
+        return []
+    try:
+        v = json.loads(raw)
+        if isinstance(v, list):
+            return [str(x).strip() for x in v if str(x).strip()]
+    except Exception:
+        pass
+    return [x.strip() for x in raw.splitlines() if x.strip()]
+
+
+@router.post("/skills/upload")
+async def upload_skill(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    rel_paths: str = Form(""),
+    name: str = Form(""),
+    domain: str = Form("mesh"),
+    trigger: str = Form(""),
+    description: str = Form(""),
+    version: str = Form(""),
+    steps: str = Form(""),
+    tag_ids: str = Form(""),
+):
+    """直接上传单文件 / 多文件 / 整个文件夹（带相对路径）/ ZIP 压缩包创建 Skill，完整保留目录层级。"""
+    cu = current_user(request)
+    require(cu, "config")
+    if not files:
+        raise err("VALIDATION_ERROR", "请至少选择一个文件或 ZIP 包")
+    rels = _parse_json_list(rel_paths)
+    raw_items: list[tuple[str, bytes]] = []
+    for idx, f in enumerate(files):
+        data = await f.read()
+        rp = rels[idx] if idx < len(rels) and rels[idx] else (f.filename or f"file_{idx}.md")
+        raw_items.append((rp, data))
+
+    sid = uid("sk-")
+    pkg = skill_pkg.write_skill_package(sid, raw_items)
+    meta = pkg["meta"]
+    final_name = (name or "").strip() or (meta.get("name") or "").strip() or f"skill-{sid[-6:]}"
+    final_domain = (domain or "").strip() or (meta.get("domain") or "mesh")
+    final_trigger = (trigger or "").strip() or (meta.get("trigger") or "")
+    final_desc = (description or "").strip() or (meta.get("description") or "")
+    final_ver = (version or "").strip() or (meta.get("version") or "1.0.0")
+    step_list = _parse_json_list(steps) or (meta.get("steps") or [])
+    resources = pkg["resources"]
+    steps_json = (
+        json.dumps({"steps": step_list, "resources": resources}, ensure_ascii=False)
+        if resources else json.dumps(step_list, ensure_ascii=False)
+    )
+    tags_json = json.dumps(meta.get("tags") or [], ensure_ascii=False)
+    tool_repo.insert_skill(
+        sid, final_name, final_domain, final_trigger, final_desc,
+        pkg["content"], steps_json, "upload", pkg["source_path"],
+        1, final_ver, tags_json,
+    )
+    tids = _parse_json_list(tag_ids)
+    if tids:
+        _apply_tags("skill", sid, {"tag_ids": tids})
+    events.publish("skill.created", {"skill_id": sid, "name": final_name, "files": len(pkg["files"])},
+                   producer="SkillRegistry")
+    return {
+        "ok": True,
+        "skill_id": sid,
+        "name": final_name,
+        "total_files": len(pkg["files"]),
+        "resources": resources,
+        "tree": pkg["tree"],
+    }
+
+
+@router.post("/skills/{skill_id}/files")
+async def upload_skill_files(
+    skill_id: str,
+    request: Request,
+    files: list[UploadFile] = File(...),
+    rel_paths: str = Form(""),
+):
+    """向已有 Skill 包追加/更新文件、文件夹或 ZIP，保留子目录结构并同步资源清单。"""
+    cu = current_user(request)
+    require(cu, "config")
+    row = tool_repo.get_skill(skill_id)
+    if not row:
+        raise err("NOT_FOUND", "Skill 不存在")
+    if not files:
+        raise err("VALIDATION_ERROR", "请至少选择一个文件")
+    rels = _parse_json_list(rel_paths)
+    raw_items: list[tuple[str, bytes]] = []
+    for idx, f in enumerate(files):
+        data = await f.read()
+        rp = rels[idx] if idx < len(rels) and rels[idx] else (f.filename or f"file_{idx}.md")
+        raw_items.append((rp, data))
+
+    existing_dir = skill_pkg.resolve_skill_dir(skill_id, row.get("name", ""), row.get("source_path") or "")
+    pkg = skill_pkg.write_skill_package(skill_id, raw_items, merge_existing_dir=existing_dir)
+    # 保留已有 steps
+    old_steps: list = []
+    try:
+        parsed = json.loads(row.get("steps_json") or "[]")
+        old_steps = parsed.get("steps", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+    except Exception:
+        old_steps = []
+    resources = pkg["resources"]
+    steps_json = (
+        json.dumps({"steps": old_steps, "resources": resources}, ensure_ascii=False)
+        if resources else json.dumps(old_steps, ensure_ascii=False)
+    )
+    fields: dict = {
+        "source_path": pkg["source_path"],
+        "steps_json": steps_json,
+    }
+    if pkg["content"]:
+        fields["content"] = pkg["content"]
+    if row.get("source") == "manual":
+        fields["source"] = "upload"
+    tool_repo.update_skill(skill_id, fields)
+    events.publish("skill.updated", {"skill_id": skill_id, "files": len(pkg["files"])}, producer="SkillRegistry")
+    return {
+        "ok": True,
+        "skill_id": skill_id,
+        "uploaded": pkg["uploaded_count"],
+        "total_files": len(pkg["files"]),
+        "resources": resources,
+        "files": pkg["files"],
+        "tree": pkg["tree"],
+    }
 
 
 @router.post("/skills/import")
@@ -552,42 +683,40 @@ def _skill_resources(skill_dir) -> list[str]:
 
 @router.get("/skills/{skill_id}/resources")
 def skill_resources(skill_id: str):
-    """列出 Skill 包内资源文件（渐进披露：先看清单，再按需读正文）。"""
+    """列出 Skill 包内全部文件与层级目录树（渐进披露 + 前端 IDE 树浏览）。"""
     from ..services import capability
-    s = tool_repo.get_skill_meta(skill_id)
+    s = tool_repo.get_skill(skill_id)
     if not s:
         raise err("NOT_FOUND", "Skill 不存在")
-    return {"skill_id": skill_id, "name": s["name"],
-            "resources": capability.skill_resources(skill_id)}
+    sdir = skill_pkg.resolve_skill_dir(skill_id, s.get("name", ""), s.get("source_path") or "")
+    if sdir:
+        files = skill_pkg.scan_skill_files(sdir)
+        resources = [f["path"] for f in files if not f["is_entry"]]
+        tree = skill_pkg.build_file_tree(files)
+    else:
+        resources = capability.skill_resources(skill_id)
+        body = s.get("content") or s.get("description") or ""
+        files = [{
+            "path": "SKILL.md", "name": "SKILL.md", "ext": ".md",
+            "size": len(body.encode("utf-8")), "is_entry": True,
+        }] if body else []
+        tree = skill_pkg.build_file_tree(files)
+    return {
+        "skill_id": skill_id,
+        "name": s["name"],
+        "source_path": str(sdir) if sdir else (s.get("source_path") or ""),
+        "total_files": len(files),
+        "resources": resources,
+        "files": files,
+        "tree": tree,
+    }
 
 
 @router.get("/skills/{skill_id}/resources/read")
 def read_skill_resource(skill_id: str, path: str, request: Request):
-    """读取 Skill 包内的一个资源文件。
-
-    安全：只允许读 source_path 所在目录内的文件，
-    拒绝 `..` 逃逸与绝对路径，避免变成任意文件读取漏洞。
-    """
+    """读取 Skill 包内任意文件（含 SKILL.md 与子目录参考文档），严防目录穿越。"""
     current_user(request)
-    from pathlib import Path
-    s = tool_repo.get_skill_source_path(skill_id)
-    if not s or not s.get("source_path"):
-        raise err("NOT_FOUND", "该 Skill 非文件导入，无资源目录")
-    base = Path(s["source_path"]).parent.resolve()
-    rel = (path or "").replace("\\", "/").strip()
-    if not rel or rel.startswith("/") or ".." in rel.split("/") or ":" in rel:
-        raise err("VALIDATION_ERROR", "非法的资源路径")
-    target = (base / rel).resolve()
-    try:
-        target.relative_to(base)          # 解析后仍须在包内
-    except ValueError:
-        raise err("SCOPE_FORBIDDEN", "资源路径越出 Skill 目录") from None
-    if not target.exists() or not target.is_file():
-        raise err("NOT_FOUND", f"资源不存在：{rel}")
-    if target.stat().st_size > 2_000_000:
-        raise err("VALIDATION_ERROR", "资源文件过大（>2MB）")
-    return {"skill_id": skill_id, "path": rel,
-            "content": target.read_text(encoding="utf-8", errors="replace")}
+    return skill_pkg.read_package_file(skill_id, path)
 
 
 def _parse_skill_md(text: str) -> tuple[dict, str]:

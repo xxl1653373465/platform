@@ -63,13 +63,21 @@ def invalidate() -> None:
         _cache.update(ts=0.0, rows=[])
 
 
-def render_catalog(max_chars: int = 2600) -> str:
+def render_catalog(max_chars: int = 2600, allowed_libs: list[str] | None = None) -> str:
     """渲染成系统提示词里的「知识库目录」。
 
+    allowed_libs:
+      - None 表示不限制（全平台知识库目录）；
+      - list（含空列表 []）表示严格仅渲染该智能体挂载的白名单库，空列表返回空串。
     标注正文段数很关键：模型据此知道该库能不能查到原文——
     chunks=0 的库只有条目摘要，需要更详细内容时不要指望它。
     """
     libs = library_catalog()
+    if allowed_libs is not None:
+        allow = set(allowed_libs)
+        if not allow:
+            return ""
+        libs = [lib for lib in libs if lib["library_id"] in allow]
     if not libs:
         return ""
     lines = ["按问题相关性选库，用 query_knowledge(library=\"库id\", query=\"问题\") 检索；"

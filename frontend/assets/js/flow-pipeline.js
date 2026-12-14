@@ -189,12 +189,13 @@ export function mountPipeline(host, opts = {}) {
   // 把每个关键事件落成一行文字，运行中实时追加，跑完也能回看整条过程。
   function log(text) {
     if (!logBody || !text) return;
+    const near = (logBody.scrollHeight - logBody.scrollTop - logBody.clientHeight) <= 40;
     const line = document.createElement('div');
     line.className = 'pl-line';
     line.textContent = text;
     logBody.appendChild(line);
     while (logBody.children.length > 200) logBody.removeChild(logBody.firstChild);
-    logBody.scrollTop = logBody.scrollHeight;
+    if (near) logBody.scrollTop = logBody.scrollHeight;
   }
   /**
    * 可原地更新的一行说明（key 相同就覆盖，不追加）。
@@ -204,6 +205,7 @@ export function mountPipeline(host, opts = {}) {
   const liveLines = new Map();
   function logLive(key, text) {
     if (!logBody || !text) return;
+    const near = (logBody.scrollHeight - logBody.scrollTop - logBody.clientHeight) <= 40;
     let line = liveLines.get(key);
     if (!line || !line.isConnected) {
       line = document.createElement('div');
@@ -213,7 +215,7 @@ export function mountPipeline(host, opts = {}) {
       while (logBody.children.length > 200) logBody.removeChild(logBody.firstChild);
     }
     line.textContent = text;
-    logBody.scrollTop = logBody.scrollHeight;
+    if (near) logBody.scrollTop = logBody.scrollHeight;
   }
 
   // ── 画布平移 / 缩放（用户口径：「管道流程图没办法移动看到全景」）──────────

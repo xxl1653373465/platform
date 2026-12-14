@@ -1,79 +1,503 @@
-/* 工具与服务页·Skill 域：新建/文件导入/查看/编辑/启停/删除（v3.46 自 tools.js 搬移）。
-   makeSkills(ctx) 接线本域 handler；ctx 属性名与原 mount 闭包变量同名，handler 体逐字搬移零改动。
-   newDialog 等跨域共享助手由编排器 tools.js 定义并经 ctx 传入。 */
-import {get,post,patch,del,esc,chip,toast,modal,confirmBox,defaultPath} from '../core.js';
-import {mountPicker} from '../taxonomy.js';
+/* 工具与服务页·Skill 域：直接上传文件/文件夹/ZIP 新建、磁盘导入、双栏目录树浏览器、编辑/启停/删除。
+   makeSkills(ctx) 接线本域 handler；newDialog 等跨域共享助手由编排器 tools.js 定义并经 ctx 传入。 */
+import { API, get, post, patch, del, esc, chip, toast, modal, confirmBox, defaultPath, can, rerender } from '../core.js';
+import { mdToHtml } from '../ui.js';
+import { mountPicker } from '../taxonomy.js';
 
-export function makeSkills({root,skillAll,newDialog}){
-    root.querySelector('#sk-new')?.addEventListener('click',()=>newDialog('新建 Skill',
-      `<div class="pf-form" style="margin-top:8px">
-        <label class="pf-field"><b>名称</b><input class="pf-input" id="sk-name"></label>
+const fmtBytes = (n) => {
+  const v = Number(n) || 0;
+  if (v < 1024) return v + ' B';
+  if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KB';
+  return (v / (1024 * 1024)).toFixed(2) + ' MB';
+};
+
+const fileIcon = (f) => {
+  if (f.is_entry || f.name === 'SKILL.md') return '📘';
+  const ext = (f.ext || '').toLowerCase();
+  if (ext === '.md' || ext === '.txt') return '📄';
+  if (ext === '.py' || ext === '.js' || ext === '.sh' || ext === '.bat' || ext === '.ps1') return '⚙️';
+  if (ext === '.json' || ext === '.yaml' || ext === '.yml' || ext === '.toml') return '📋';
+  if (ext === '.csv') return '📊';
+  return '📎';
+};
+
+/* 前端解析 SKILL.md frontmatter（仅用于上传选择文件后的表单自动预填，服务端仍会权威解析） */
+function parseFrontmatter(text) {
+  const meta = {};
+  const m = String(text || '').match(/^\ufeff?---\s*\r?\n([\s\S]*?)\r?\n---/);
+  if (!m) return meta;
+  m[1].split(/\r?\n/).forEach(line => {
+    const idx = line.indexOf(':');
+    if (idx <= 0 || line.startsWith(' ')) return;
+    const k = line.slice(0, idx).trim();
+    const v = line.slice(idx + 1).trim().replace(/^['"]|['"]$/g, '');
+    if (['name', 'description', 'version', 'trigger', 'domain'].includes(k)) meta[k] = v;
+  });
+  return meta;
+}
+
+/* 将 FileList（含 webkitRelativePath）归一化为预览树 */
+function buildPreviewTree(items) {
+  const root = { dirs: {}, files: [] };
+  // 若全部路径共享同一顶层目录，预览时剥离该顶层目录（与服务端落库结构一致）
+  const split = items.map(it => it.rel.replace(/\\/g, '/').split('/').filter(Boolean));
+  const stripRoot = split.length > 0 && split.every(ps => ps.length >= 2 && ps[0] === split[0][0]);
+  items.forEach((it, i) => {
+    const parts = stripRoot ? split[i].slice(1) : split[i];
+    let cur = root;
+    for (let d = 0; d < parts.length - 1; d++) {
+      const dn = parts[d];
+      cur = cur.dirs[dn] = cur.dirs[dn] || { name: dn, dirs: {}, files: [] };
+    }
+    cur.files.push({ name: parts[parts.length - 1], path: parts.join('/'), size: it.file.size, is_entry: parts.join('/') === 'SKILL.md' });
+  });
+  const renderNode = (node, depth = 0) => {
+    let html = '';
+    const entries = node.files.filter(f => depth === 0 && f.is_entry);
+    const others = node.files.filter(f => !(depth === 0 && f.is_entry)).sort((a, b) => a.name.localeCompare(b.name));
+    entries.forEach(f => {
+      html += `<div class="sk-prev-item entry" style="padding-left:${depth * 14 + 6}px">📘 <b>${esc(f.name)}</b> <span class="sk-f-sz">${fmtBytes(f.size)}</span></div>`;
+    });
+    Object.keys(node.dirs).sort().forEach(dn => {
+      html += `<div class="sk-prev-dir" style="padding-left:${depth * 14 + 6}px">📁 ${esc(dn)}/</div>`;
+      html += renderNode(node.dirs[dn], depth + 1);
+    });
+    others.forEach(f => {
+      html += `<div class="sk-prev-item" style="padding-left:${depth * 14 + 6}px">📄 ${esc(f.name)} <span class="sk-f-sz">${fmtBytes(f.size)}</span></div>`;
+    });
+    return html;
+  };
+  return renderNode(root, 0);
+}
+
+/* 渲染后端返回的嵌套目录树 HTML（支持按关键词过滤） */
+function renderTreeNodes(nodes, activePath, filterKw = '') {
+  const kw = filterKw.trim().toLowerCase();
+  const walk = (list) => {
+    let html = '';
+    for (const nd of list) {
+      if (nd.kind === 'dir') {
+        const inner = walk(nd.children || []);
+        if (!inner) continue;
+        html += `<details class="sk-dir" open>
+          <summary class="sk-dir-head"><span class="sk-dir-ic">📁</span><span class="sk-dir-nm">${esc(nd.name)}</span><span class="sk-dir-cnt">${nd.count || 0}</span></summary>
+          <div class="sk-dir-kids">${inner}</div>
+        </details>`;
+      } else {
+        if (kw && !nd.path.toLowerCase().includes(kw)) continue;
+        const on = nd.path === activePath;
+        html += `<button type="button" class="sk-file${on ? ' active' : ''}${nd.is_entry ? ' entry' : ''}" data-sk-file="${esc(nd.path)}" title="${esc(nd.path)}">
+          <span class="sk-f-ic">${fileIcon(nd)}</span>
+          <span class="sk-f-nm">${esc(nd.name)}</span>
+          ${nd.is_entry ? '<span class="sk-entry-tag">主文件</span>' : `<span class="sk-f-sz">${fmtBytes(nd.size)}</span>`}
+        </button>`;
+      }
+    }
+    return html;
+  };
+  return walk(nodes) || '<div class="pf-mini" style="padding:12px">无匹配文件</div>';
+}
+
+/* 通过 FormData 上传文件（复用后端 ApiError 解析口径） */
+async function uploadForm(path, fd) {
+  const r = await fetch(API + path, { method: 'POST', credentials: 'same-origin', body: fd });
+  const text = await r.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch { data = { message: text }; }
+  if (!r.ok) {
+    const msg = data?.error?.message || data?.detail || data?.message || ('HTTP ' + r.status);
+    throw new Error(msg);
+  }
+  return data;
+}
+
+/* ==================== 双栏 Skill 文件包层级浏览器 ==================== */
+async function openSkillExplorer(skillId, skillAll) {
+  const [s, res] = await Promise.all([
+    get('/skills/' + encodeURIComponent(skillId)).catch(() => (skillAll || []).find(x => x.skill_id === skillId)),
+    get('/skills/' + encodeURIComponent(skillId) + '/resources').catch(() => ({ files: [], tree: [], total_files: 0 })),
+  ]);
+  if (!s) { toast('Skill 不存在', 'err'); return; }
+
+  let treeData = res.tree || [];
+  let flatFiles = res.files || [];
+  let activePath = (flatFiles.find(f => f.is_entry) || flatFiles[0] || {}).path || 'SKILL.md';
+  let viewMode = 'preview'; // 'preview' | 'raw'
+  let filterKw = '';
+  const fileCache = new Map();
+
+  const m = modal(`
+    <div class="sk-exp-head">
+      <div style="min-width:0">
+        <div class="sk-exp-title">
+          <h3>${esc(s.name)}</h3>
+          ${chip(s.domain || 'mesh', 'blue')}
+          ${chip('v' + (s.version || '1.0.0'), 'gray')}
+          ${chip(s.source === 'upload' ? '上传包' : (s.source === 'file' ? '文件包' : '手工'), 'info')}
+          <span class="pf-pill ok" id="sk-exp-cnt">${flatFiles.length || 1} 个文件</span>
+        </div>
+        <div class="pf-mini" style="margin-top:4px">触发：${esc(s.trigger || '—')}${s.description ? ' · ' + esc(s.description) : ''}</div>
+      </div>
+      <div class="pf-row" style="flex:0 0 auto">
+        ${can('config') ? `<button type="button" class="btn tiny primary" id="sk-exp-add">＋ 上传补充文件</button>
+          <input type="file" id="sk-exp-file-in" multiple hidden>
+          <input type="file" id="sk-exp-dir-in" webkitdirectory directory multiple hidden>` : ''}
+        <button type="button" class="btn tiny" data-x>关闭</button>
+      </div>
+    </div>
+    ${(s.steps || []).length ? `<details class="sk-exp-steps"><summary>执行步骤（${s.steps.length} 步）</summary><ol class="pf-mini">${s.steps.map(x => `<li>${esc(String(x))}</li>`).join('')}</ol></details>` : ''}
+    <div class="sk-explorer">
+      <aside class="sk-tree-pane">
+        <div class="sk-tree-bar">
+          <b>目录结构</b>
+          <input type="text" class="pf-input sk-tree-filter" id="sk-tree-filter" placeholder="筛选文件…">
+        </div>
+        <div class="sk-tree-list" id="sk-tree-list"></div>
+        ${res.source_path ? `<div class="sk-tree-foot pf-mono" title="${esc(res.source_path)}">${esc(res.source_path)}</div>` : ''}
+      </aside>
+      <section class="sk-view-pane">
+        <div class="sk-view-bar">
+          <div class="sk-view-crumb pf-mono" id="sk-view-crumb">${esc(activePath)}</div>
+          <div class="sk-view-meta pf-mini" id="sk-view-meta"></div>
+          <div class="pf-row" style="gap:4px">
+            <button type="button" class="btn tiny on" id="sk-mode-prev">渲染预览</button>
+            <button type="button" class="btn tiny" id="sk-mode-raw">源码</button>
+            <button type="button" class="btn tiny" id="sk-copy">复制</button>
+          </div>
+        </div>
+        <div class="sk-view-body" id="sk-view-body"><div class="pf-empty">正在读取文件内容…</div></div>
+      </section>
+    </div>`, { wide: true });
+
+  const modalBox = m.el.querySelector('.pf-modal');
+  if (modalBox) modalBox.classList.add('sk-explorer-modal');
+
+  const treeListEl = m.el.querySelector('#sk-tree-list');
+  const crumbEl = m.el.querySelector('#sk-view-crumb');
+  const metaEl = m.el.querySelector('#sk-view-meta');
+  const bodyEl = m.el.querySelector('#sk-view-body');
+  const prevBtn = m.el.querySelector('#sk-mode-prev');
+  const rawBtn = m.el.querySelector('#sk-mode-raw');
+  const cntEl = m.el.querySelector('#sk-exp-cnt');
+
+  const paintTree = () => {
+    treeListEl.innerHTML = renderTreeNodes(treeData, activePath, filterKw);
+  };
+
+  const renderFileContent = (data) => {
+    if (!data) return;
+    crumbEl.textContent = data.path || activePath;
+    metaEl.textContent = `${fmtBytes(data.size)} · ${data.lines || 0} 行`;
+    const isMd = (data.ext || '').toLowerCase() === '.md';
+    prevBtn.hidden = !isMd;
+    const usePreview = isMd && viewMode === 'preview';
+    prevBtn.classList.toggle('primary', usePreview);
+    rawBtn.classList.toggle('primary', !usePreview);
+    if (usePreview) {
+      bodyEl.innerHTML = `<div class="sk-md-doc md">${mdToHtml(data.content || '')}</div>`;
+    } else {
+      bodyEl.innerHTML = `<pre class="sk-raw-code">${esc(data.content || '（空文件）')}</pre>`;
+    }
+  };
+
+  const openFile = async (relPath) => {
+    activePath = relPath;
+    paintTree();
+    if (fileCache.has(relPath)) {
+      renderFileContent(fileCache.get(relPath));
+      return;
+    }
+    bodyEl.innerHTML = '<div class="pf-empty">正在加载文件…</div>';
+    try {
+      const data = await get(`/skills/${encodeURIComponent(skillId)}/resources/read?path=${encodeURIComponent(relPath)}`);
+      fileCache.set(relPath, data);
+      if (activePath === relPath) renderFileContent(data);
+    } catch (e) {
+      bodyEl.innerHTML = `<div class="pf-empty">读取失败：${esc(e.message)}</div>`;
+    }
+  };
+
+  treeListEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-sk-file]');
+    if (!btn) return;
+    openFile(btn.dataset.skFile);
+  });
+  m.el.querySelector('#sk-tree-filter')?.addEventListener('input', (e) => {
+    filterKw = e.target.value || '';
+    paintTree();
+  });
+  prevBtn?.addEventListener('click', () => { viewMode = 'preview'; renderFileContent(fileCache.get(activePath)); });
+  rawBtn?.addEventListener('click', () => { viewMode = 'raw'; renderFileContent(fileCache.get(activePath)); });
+  m.el.querySelector('#sk-copy')?.addEventListener('click', async () => {
+    const cur = fileCache.get(activePath);
+    if (!cur) return;
+    try { await navigator.clipboard.writeText(cur.content || ''); toast('已复制到剪贴板', 'ok'); }
+    catch { toast('复制失败', 'err'); }
+  });
+  m.el.querySelector('[data-x]').onclick = m.close;
+
+  /* 管理员直接在浏览器弹窗内补充上传文件/文件夹/ZIP */
+  const addBtn = m.el.querySelector('#sk-exp-add');
+  const addFileIn = m.el.querySelector('#sk-exp-file-in');
+  const addDirIn = m.el.querySelector('#sk-exp-dir-in');
+  const doAppendUpload = async (fileList) => {
+    const arr = [...(fileList || [])];
+    if (!arr.length) return;
+    const fd = new FormData();
+    const rels = arr.map(f => f.webkitRelativePath || f.name);
+    arr.forEach(f => fd.append('files', f, f.name));
+    fd.append('rel_paths', JSON.stringify(rels));
+    try {
+      const up = await uploadForm(`/skills/${encodeURIComponent(skillId)}/files`, fd);
+      treeData = up.tree || [];
+      flatFiles = up.files || [];
+      fileCache.clear();
+      if (cntEl) cntEl.textContent = `${flatFiles.length} 个文件`;
+      toast(`已上传 ${up.uploaded} 个文件，共 ${up.total_files} 个文件`, 'ok');
+      paintTree();
+      openFile(activePath);
+    } catch (e) {
+      toast('上传失败：' + esc(e.message), 'err');
+    }
+  };
+  if (addBtn && addFileIn) {
+    addBtn.onclick = () => {
+      const sub = modal(`<h3>向「${esc(s.name)}」上传补充文件</h3>
+        <div class="pf-sub" style="margin-top:6px">支持直接追加单个/多个文档（.md/.txt/.json/.yaml/.py 等）、整个子目录文件夹或 .zip 压缩包；同名文件会覆盖更新。</div>
+        <div class="pf-actions" style="margin-top:12px;justify-content:flex-start">
+          <button type="button" class="btn primary" id="sk-ap-files">选择文件（可多选 / ZIP）</button>
+          <button type="button" class="btn" id="sk-ap-dir">选择文件夹（保留层级）</button>
+          <button type="button" class="btn" data-x style="margin-left:auto">取消</button>
+        </div>`);
+      sub.el.querySelector('[data-x]').onclick = sub.close;
+      sub.el.querySelector('#sk-ap-files').onclick = () => { sub.close(); addFileIn.value = ''; addFileIn.click(); };
+      sub.el.querySelector('#sk-ap-dir').onclick = () => { sub.close(); addDirIn.value = ''; addDirIn.click(); };
+    };
+    addFileIn.onchange = () => doAppendUpload(addFileIn.files);
+    addDirIn.onchange = () => doAppendUpload(addDirIn.files);
+  }
+
+  paintTree();
+  openFile(activePath);
+}
+
+export function makeSkills({ root, skillAll, newDialog }) {
+  /* ==================== 新建 Skill（支持直接上传文件/文件夹/ZIP + 手工填写） ==================== */
+  root.querySelector('#sk-new')?.addEventListener('click', () => {
+    let mode = 'upload'; // 'upload' | 'manual'
+    let picked = []; // [{file, rel}]
+
+    newDialog('新建 Skill',
+      `<div class="sk-mode-tabs" id="sk-mode-tabs">
+        <button type="button" class="sk-mt active" data-sk-mode="upload">📁 上传文件 / 文件夹 / ZIP</button>
+        <button type="button" class="sk-mt" data-sk-mode="manual">✎ 手工填写正文</button>
+      </div>
+      <div id="sk-pane-upload" style="margin-top:10px">
+        <div class="sk-dropzone" id="sk-dropzone">
+          <div class="sk-dz-ic">📦</div>
+          <div class="sk-dz-t">拖拽 Skill 文件 / ZIP 到此处，或点击下方选择</div>
+          <div class="sk-dz-sub">支持单/多文件（.md/.txt/.json/.yaml/.py 等）、整个技能文件夹（自动保留 references/、doc/ 等子目录层级）或 .zip 技能包；若含 SKILL.md 会自动解析名称与描述。</div>
+          <div class="pf-row" style="justify-content:center;gap:8px;margin-top:10px;flex-wrap:wrap">
+            <button type="button" class="btn small primary" id="sk-pick-files">选择文件（可多选 / ZIP）</button>
+            <button type="button" class="btn small" id="sk-pick-dir">选择整个文件夹（保留层级）</button>
+            <button type="button" class="btn small ghost" id="sk-pick-clear" hidden>清空已选</button>
+          </div>
+          <input type="file" id="sk-in-files" multiple accept=".md,.txt,.json,.yaml,.yml,.csv,.py,.sh,.bat,.ps1,.toml,.ini,.xml,.html,.css,.js,.zip" hidden>
+          <input type="file" id="sk-in-dir" webkitdirectory directory multiple hidden>
+        </div>
+        <div class="sk-prev-box" id="sk-prev-box" hidden>
+          <div class="pf-between"><b style="font-size:11.5px">将创建的目录层级预览</b><span class="pf-mini" id="sk-prev-cnt"></span></div>
+          <div class="sk-prev-tree" id="sk-prev-tree"></div>
+        </div>
+      </div>
+      <div class="pf-form" style="margin-top:10px">
+        <label class="pf-field"><b>名称</b><input class="pf-input" id="sk-name" placeholder="上传 SKILL.md 时可留空自动识别"></label>
         <label class="pf-field"><b>域</b><input class="pf-input" id="sk-domain" value="mesh"></label>
         <label class="pf-field" style="grid-column:1/-1"><b>触发条件（逗号分隔关键词）</b><input class="pf-input" id="sk-trigger" placeholder="船舶,船体,水密"></label>
         <label class="pf-field" style="grid-column:1/-1"><b>描述</b><textarea class="pf-textarea" id="sk-desc" rows="2"></textarea></label>
-        <label class="pf-field" style="grid-column:1/-1"><b>正文（智能体会读取并注入）</b><textarea class="pf-textarea" id="sk-content" rows="5" placeholder="第一步…第二步…"></textarea></label>
-        <label class="pf-field" style="grid-column:1/-1"><b>步骤（每行一个）</b><textarea class="pf-textarea" id="sk-steps" rows="3"></textarea></label></div>`,
-      async(m,taxOf)=>{try{
-        const steps=m.el.querySelector('#sk-steps').value.split('\n').map(x=>x.trim()).filter(Boolean);
-        await post('/skills',{name:m.el.querySelector('#sk-name').value,domain:m.el.querySelector('#sk-domain').value,
-          trigger:m.el.querySelector('#sk-trigger').value,description:m.el.querySelector('#sk-desc').value,
-          content:m.el.querySelector('#sk-content').value,steps,tag_ids:taxOf()});
-        m.close();toast('Skill 已创建，智能体下一轮即可发现','ok');location.reload();
-      }catch(e){m.el.querySelector('#nd-out').innerHTML=chip('失败','bad')+' '+esc(e.message)}},
-      {extra:'<button class="btn" data-ai>AI 帮写</button>',
-       onMount(m){ m.el.querySelector('[data-ai]').onclick=async()=>{
-         try{const d=await post('/skills/ai-write',{name:m.el.querySelector('#sk-name').value,domain:m.el.querySelector('#sk-domain').value});
-           m.el.querySelector('#sk-trigger').value=d.draft.trigger||'';m.el.querySelector('#sk-desc').value=d.draft.description||'';
-           toast('AI 草稿已填入','ok');}catch(e){toast(esc(e.message),'err')}}; }}));
-    /* 从磁盘导入 SKILL.md */
-    root.querySelector('#sk-import-open')?.addEventListener('click',()=>{
-      const m=modal(`<h3>从磁盘导入 SKILL.md</h3>
-        <div class="pf-sub" style="margin-top:6px">扫描目录下的 <span class="pf-mono">SKILL.md</span> 与 <span class="pf-mono">*/SKILL.md</span>，读取 frontmatter 与正文。按路径幂等，重复导入只更新不新增。</div>
-        <label class="pf-field" style="margin-top:8px"><b>目录</b><input class="pf-input" id="sk-dir" placeholder="${esc(defaultPath('skills_dir', 'skills'))}"></label>
-        <div id="sk-import-out" class="pf-mini" style="margin-top:6px"></div>
-        <div class="pf-actions" style="justify-content:flex-end;margin-top:10px"><button class="btn" data-x>关闭</button><button class="btn primary" id="sk-import">扫描并导入</button></div>`,{wide:true});
-      m.el.querySelector('[data-x]').onclick=m.close;
-      m.el.querySelector('#sk-import').onclick=async()=>{
-        const out=m.el.querySelector('#sk-import-out'); out.textContent='扫描中…';
-        try{const d=await post('/skills/import',{dir:m.el.querySelector('#sk-dir').value});
-          out.innerHTML=`${chip('新增 '+d.imported,'ok')} ${chip('更新 '+d.updated,'info')} 共发现 ${d.found.length} 个 SKILL.md`;
-          setTimeout(()=>{m.close();location.reload();},1500);
-        }catch(e){out.innerHTML=chip('失败','bad')+' '+esc(e.message)}};
-    });
-    /* Skill 全生命周期：查看正文 / 编辑 / 启停 / 删除 */
-    root.querySelectorAll('[data-sk-view]').forEach(b=>b.onclick=async()=>{
-      const s=await get('/skills/'+b.dataset.skView);
-      modal(`<h3>${esc(s.name)}</h3><div class="pf-row">${chip(s.domain||'mesh')}${chip('v'+(s.version||'1.0.0'))}${chip(s.source==='file'?'文件导入':'手工','info')}</div>
-        <div class="pf-mini" style="margin-top:6px">触发：${esc(s.trigger||'—')}</div>
-        ${(s.steps||[]).length?`<div style="margin-top:8px"><b>步骤</b><ol class="pf-mini">${s.steps.map(x=>`<li>${esc(String(x))}</li>`).join('')}</ol></div>`:''}
-        <div style="margin-top:8px"><b>正文</b><div class="pf-code" style="max-height:340px;overflow:auto;white-space:pre-wrap">${esc(s.content||s.description||'（无正文）')}</div></div>
-        ${s.source_path?`<div class="pf-mini pf-mono" style="margin-top:6px">${esc(s.source_path)}</div>`:''}`,{wide:true});
-    });
-    root.querySelectorAll('[data-sk-edit]').forEach(b=>b.onclick=async()=>{
-      // 用全量清单兜底：停用中的 Skill 也能改（/skills/{id} 走启用过滤会 404）
-      const s=(skillAll||[]).find(x=>x.skill_id===b.dataset.skEdit) || await get('/skills/'+b.dataset.skEdit);
-      const m=modal(`<h3>编辑 Skill</h3><div class="pf-form">
-        <label class="pf-field"><b>名称</b><input class="pf-input" id="e-name" value="${esc(s.name)}"></label>
-        <label class="pf-field"><b>域</b><input class="pf-input" id="e-domain" value="${esc(s.domain||'')}"></label>
-        <label class="pf-field" style="grid-column:1/-1"><b>触发条件</b><input class="pf-input" id="e-trigger" value="${esc(s.trigger||'')}"></label>
-        <label class="pf-field" style="grid-column:1/-1"><b>描述</b><textarea class="pf-textarea" id="e-desc" rows="2">${esc(s.description||'')}</textarea></label>
-        <label class="pf-field" style="grid-column:1/-1"><b>正文</b><textarea class="pf-textarea" id="e-content" rows="8">${esc(s.content||'')}</textarea></label>
-        <label class="pf-field" style="grid-column:1/-1"><b>步骤（每行一个）</b><textarea class="pf-textarea" id="e-steps" rows="3">${esc((s.steps||[]).join('\n'))}</textarea></label></div>
-        <div style="margin-top:8px"><b style="font-size:12px">分类（全平台共用）</b><div id="e-tax"></div></div>
-        <div class="pf-actions" style="justify-content:flex-end"><button class="btn" data-x>取消</button><button class="btn primary" data-ok>保存</button></div>`,{wide:true});
-      const skTax=await mountPicker(m.el.querySelector('#e-tax'),{selected:(s.facet_tags||[]).map(t=>t.tag_id),compact:true});
-      m.el.querySelector('[data-x]').onclick=m.close;
-      m.el.querySelector('[data-ok]').onclick=async()=>{try{
-        await patch('/skills/'+s.skill_id,{name:m.el.querySelector('#e-name').value,domain:m.el.querySelector('#e-domain').value,
-          trigger:m.el.querySelector('#e-trigger').value,description:m.el.querySelector('#e-desc').value,
-          content:m.el.querySelector('#e-content').value,
-          steps:m.el.querySelector('#e-steps').value.split('\n').map(x=>x.trim()).filter(Boolean),
-          tag_ids:skTax.getSelected()});
-        m.close();toast('已保存，下一轮对话生效','ok');location.reload();}catch(e){toast(esc(e.message),'err')}};
-    });
-    root.querySelectorAll('[data-sk-toggle]').forEach(b=>b.onclick=async()=>{
-      try{await patch('/skills/'+b.dataset.skToggle,{enabled:b.dataset.on==='1'});toast('已切换','ok');location.reload();}catch(e){toast(esc(e.message),'err')}});
-    root.querySelectorAll('[data-sk-del]').forEach(b=>b.onclick=async()=>{
-      if(!await confirmBox('删除 Skill','删除后智能体实时发现里立刻消失，不会再被匹配或调用。此操作不可撤销。')) return;
-      try{await del('/skills/'+b.dataset.skDel);toast('Skill 已删除','ok');location.reload();}catch(e){toast(esc(e.message),'err')}});
+      </div>
+      <div id="sk-pane-manual" hidden>
+        <div class="pf-form" style="margin-top:8px">
+          <label class="pf-field" style="grid-column:1/-1"><b>正文（智能体会读取并注入）</b><textarea class="pf-textarea" id="sk-content" rows="5" placeholder="第一步…第二步…"></textarea></label>
+          <label class="pf-field" style="grid-column:1/-1"><b>步骤（每行一个）</b><textarea class="pf-textarea" id="sk-steps" rows="3"></textarea></label>
+        </div>
+      </div>`,
+      async (m, taxOf) => {
+        const out = m.el.querySelector('#nd-out');
+        try {
+          if (mode === 'upload') {
+            if (!picked.length) {
+              out.innerHTML = chip('请先选择文件、文件夹或 ZIP 包', 'warn');
+              return;
+            }
+            out.innerHTML = chip('正在上传并解析 Skill 包…', 'info');
+            const fd = new FormData();
+            picked.forEach(it => fd.append('files', it.file, it.file.name));
+            fd.append('rel_paths', JSON.stringify(picked.map(it => it.rel)));
+            fd.append('name', m.el.querySelector('#sk-name').value.trim());
+            fd.append('domain', m.el.querySelector('#sk-domain').value.trim() || 'mesh');
+            fd.append('trigger', m.el.querySelector('#sk-trigger').value.trim());
+            fd.append('description', m.el.querySelector('#sk-desc').value.trim());
+            fd.append('tag_ids', JSON.stringify(taxOf()));
+            const r = await uploadForm('/skills/upload', fd);
+            m.close();
+            toast(`Skill「${r.name}」已上传创建（共 ${r.total_files} 个文件）`, 'ok');
+            rerender();
+          } else {
+            const steps = m.el.querySelector('#sk-steps').value.split('\n').map(x => x.trim()).filter(Boolean);
+            await post('/skills', {
+              name: m.el.querySelector('#sk-name').value,
+              domain: m.el.querySelector('#sk-domain').value,
+              trigger: m.el.querySelector('#sk-trigger').value,
+              description: m.el.querySelector('#sk-desc').value,
+              content: m.el.querySelector('#sk-content').value,
+              steps,
+              tag_ids: taxOf(),
+            });
+            m.close();
+            toast('Skill 已创建，智能体下一轮即可发现', 'ok');
+            rerender();
+          }
+        } catch (e) {
+          out.innerHTML = chip('失败', 'bad') + ' ' + esc(e.message);
+        }
+      },
+      {
+        extra: '<button type="button" class="btn" data-ai>AI 帮写</button>',
+        onMount(m) {
+          const paneUp = m.el.querySelector('#sk-pane-upload');
+          const paneMan = m.el.querySelector('#sk-pane-manual');
+          const inFiles = m.el.querySelector('#sk-in-files');
+          const inDir = m.el.querySelector('#sk-in-dir');
+          const dz = m.el.querySelector('#sk-dropzone');
+          const prevBox = m.el.querySelector('#sk-prev-box');
+          const prevTree = m.el.querySelector('#sk-prev-tree');
+          const prevCnt = m.el.querySelector('#sk-prev-cnt');
+          const clearBtn = m.el.querySelector('#sk-pick-clear');
+
+          const setMode = (next) => {
+            mode = next;
+            paneUp.hidden = mode !== 'upload';
+            paneMan.hidden = mode !== 'manual';
+            m.el.querySelectorAll('[data-sk-mode]').forEach(b => b.classList.toggle('active', b.dataset.skMode === mode));
+          };
+          m.el.querySelectorAll('[data-sk-mode]').forEach(b => b.onclick = () => setMode(b.dataset.skMode));
+
+          const acceptFiles = async (fileList) => {
+            const arr = [...(fileList || [])].filter(f => !f.name.startsWith('.'));
+            if (!arr.length) return;
+            picked = arr.map(f => ({ file: f, rel: f.webkitRelativePath || f.name }));
+            prevBox.hidden = false;
+            clearBtn.hidden = false;
+            prevCnt.textContent = `已选 ${picked.length} 个文件`;
+            prevTree.innerHTML = buildPreviewTree(picked);
+            // 自动读取 SKILL.md（或首个 .md）预填名称、描述与触发词
+            const entry = picked.find(x => /(^|\/)SKILL\.md$/i.test(x.rel.replace(/\\/g, '/')))
+              || picked.find(x => /\.md$/i.test(x.rel));
+            if (entry) {
+              try {
+                const txt = await entry.file.text();
+                const fm = parseFrontmatter(txt);
+                const nameEl = m.el.querySelector('#sk-name');
+                const descEl = m.el.querySelector('#sk-desc');
+                const trigEl = m.el.querySelector('#sk-trigger');
+                const domEl = m.el.querySelector('#sk-domain');
+                if (nameEl && !nameEl.value.trim()) {
+                  const dirHint = entry.rel.includes('/') ? entry.rel.split('/')[0] : entry.file.name.replace(/\.[^.]+$/, '');
+                  nameEl.value = fm.name || dirHint;
+                }
+                if (descEl && !descEl.value.trim() && fm.description) descEl.value = fm.description;
+                if (trigEl && !trigEl.value.trim() && fm.trigger) trigEl.value = fm.trigger;
+                if (domEl && fm.domain) domEl.value = fm.domain;
+              } catch {}
+            } else if (picked.length === 1 && /\.zip$/i.test(picked[0].rel)) {
+              const nameEl = m.el.querySelector('#sk-name');
+              if (nameEl && !nameEl.value.trim()) nameEl.value = picked[0].file.name.replace(/\.zip$/i, '');
+            }
+          };
+
+          m.el.querySelector('#sk-pick-files').onclick = () => { inFiles.value = ''; inFiles.click(); };
+          m.el.querySelector('#sk-pick-dir').onclick = () => { inDir.value = ''; inDir.click(); };
+          clearBtn.onclick = () => { picked = []; prevBox.hidden = true; clearBtn.hidden = true; prevTree.innerHTML = ''; };
+          inFiles.onchange = () => acceptFiles(inFiles.files);
+          inDir.onchange = () => acceptFiles(inDir.files);
+          dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('over'); });
+          dz.addEventListener('dragleave', () => dz.classList.remove('over'));
+          dz.addEventListener('drop', (e) => {
+            e.preventDefault(); dz.classList.remove('over');
+            if (e.dataTransfer?.files?.length) acceptFiles(e.dataTransfer.files);
+          });
+
+          m.el.querySelector('[data-ai]').onclick = async () => {
+            try {
+              const d = await post('/skills/ai-write', {
+                name: m.el.querySelector('#sk-name').value,
+                domain: m.el.querySelector('#sk-domain').value,
+              });
+              m.el.querySelector('#sk-trigger').value = d.draft.trigger || '';
+              m.el.querySelector('#sk-desc').value = d.draft.description || '';
+              toast('AI 草稿已填入', 'ok');
+            } catch (e) { toast(esc(e.message), 'err'); }
+          };
+        },
+      });
+  });
+
+  /* ==================== 从磁盘目录批量导入 SKILL.md ==================== */
+  root.querySelector('#sk-import-open')?.addEventListener('click', () => {
+    const m = modal(`<h3>从磁盘导入 SKILL.md</h3>
+      <div class="pf-sub" style="margin-top:6px">递归扫描目录下的 <span class="pf-mono">SKILL.md</span> 与子目录资源文件，按路径幂等更新不重复新增。</div>
+      <label class="pf-field" style="margin-top:8px"><b>目录</b><input class="pf-input" id="sk-dir" value="${esc(defaultPath('skills_dir', ''))}" placeholder="${esc(defaultPath('skills_dir', 'skills'))}"></label>
+      <div id="sk-import-out" class="pf-mini" style="margin-top:6px"></div>
+      <div class="pf-actions" style="justify-content:flex-end;margin-top:10px"><button class="btn" data-x>关闭</button><button class="btn primary" id="sk-import">扫描并导入</button></div>`, { wide: true });
+    m.el.querySelector('[data-x]').onclick = m.close;
+    m.el.querySelector('#sk-import').onclick = async () => {
+      const out = m.el.querySelector('#sk-import-out'); out.textContent = '扫描中…';
+      try {
+        const d = await post('/skills/import', { dir: m.el.querySelector('#sk-dir').value });
+        out.innerHTML = `${chip('新增 ' + d.imported, 'ok')} ${chip('更新 ' + d.updated, 'info')} 共发现 ${d.found.length} 个 SKILL.md`;
+        setTimeout(() => { m.close(); rerender(); }, 1000);
+      } catch (e) { out.innerHTML = chip('失败', 'bad') + ' ' + esc(e.message); }
+    };
+  });
+
+  /* ==================== 查看（双栏目录树浏览器） / 编辑 / 启停 / 删除 ==================== */
+  root.querySelectorAll('[data-sk-view]').forEach(b => b.onclick = () => openSkillExplorer(b.dataset.skView, skillAll));
+  root.querySelectorAll('[data-sk-edit]').forEach(b => b.onclick = async () => {
+    const s = (skillAll || []).find(x => x.skill_id === b.dataset.skEdit) || await get('/skills/' + encodeURIComponent(b.dataset.skEdit));
+    const m = modal(`<h3>编辑 Skill</h3><div class="pf-form">
+      <label class="pf-field"><b>名称</b><input class="pf-input" id="e-name" value="${esc(s.name)}"></label>
+      <label class="pf-field"><b>域</b><input class="pf-input" id="e-domain" value="${esc(s.domain || '')}"></label>
+      <label class="pf-field" style="grid-column:1/-1"><b>触发条件</b><input class="pf-input" id="e-trigger" value="${esc(s.trigger || '')}"></label>
+      <label class="pf-field" style="grid-column:1/-1"><b>描述</b><textarea class="pf-textarea" id="e-desc" rows="2">${esc(s.description || '')}</textarea></label>
+      <label class="pf-field" style="grid-column:1/-1"><b>正文</b><textarea class="pf-textarea" id="e-content" rows="8">${esc(s.content || '')}</textarea></label>
+      <label class="pf-field" style="grid-column:1/-1"><b>步骤（每行一个）</b><textarea class="pf-textarea" id="e-steps" rows="3">${esc((s.steps || []).join('\n'))}</textarea></label></div>
+      <div style="margin-top:8px"><b style="font-size:12px">分类（全平台共用）</b><div id="e-tax"></div></div>
+      <div class="pf-actions" style="justify-content:flex-end"><button class="btn" data-x>取消</button><button class="btn primary" data-ok>保存</button></div>`, { wide: true });
+    const skTax = await mountPicker(m.el.querySelector('#e-tax'), { selected: (s.facet_tags || []).map(t => t.tag_id), compact: true });
+    m.el.querySelector('[data-x]').onclick = m.close;
+    m.el.querySelector('[data-ok]').onclick = async () => {
+      try {
+        await patch('/skills/' + encodeURIComponent(s.skill_id), {
+          name: m.el.querySelector('#e-name').value,
+          domain: m.el.querySelector('#e-domain').value,
+          trigger: m.el.querySelector('#e-trigger').value,
+          description: m.el.querySelector('#e-desc').value,
+          content: m.el.querySelector('#e-content').value,
+          steps: m.el.querySelector('#e-steps').value.split('\n').map(x => x.trim()).filter(Boolean),
+          tag_ids: skTax.getSelected(),
+        });
+        m.close(); toast('已保存，下一轮对话生效', 'ok'); rerender();
+      } catch (e) { toast(esc(e.message), 'err'); }
+    };
+  });
+  root.querySelectorAll('[data-sk-toggle]').forEach(b => b.onclick = async () => {
+    try { await patch('/skills/' + encodeURIComponent(b.dataset.skToggle), { enabled: b.dataset.on === '1' }); toast('已切换', 'ok'); rerender(); }
+    catch (e) { toast(esc(e.message), 'err'); }
+  });
+  root.querySelectorAll('[data-sk-del]').forEach(b => b.onclick = async () => {
+    if (!await confirmBox('删除 Skill', '删除后智能体实时发现里立刻消失，不会再被匹配或调用。此操作不可撤销。')) return;
+    try { await del('/skills/' + encodeURIComponent(b.dataset.skDel)); toast('Skill 已删除', 'ok'); rerender(); }
+    catch (e) { toast(esc(e.message), 'err'); }
+  });
 }

@@ -17,13 +17,16 @@ def any_agent() -> dict | None:
 
 def insert_builtin_agent(agent_id: str, name: str, category: str, description: str,
                          system_prompt: str, tools_json: str, skills_json: str,
-                         model_id: str, is_dispatcher: int) -> None:
+                         model_id: str, is_dispatcher: int,
+                         tools_mode: str = "mounted", skills_mode: str = "mounted",
+                         knowledge_mode: str = "mounted") -> None:
     """种子内置智能体：enabled=1/builtin=1 字面量与原实现一致。"""
     execute("""INSERT INTO agent_def(agent_id,name,category,description,system_prompt,
-               tools_json,skills_json,model_id,is_dispatcher,enabled,builtin,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,1,1,?,?)""",
+               tools_json,skills_json,model_id,is_dispatcher,enabled,builtin,
+               tools_mode,skills_mode,knowledge_mode,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,1,1,?,?,?,?,?)""",
             (agent_id, name, category, description, system_prompt, tools_json, skills_json,
-             model_id, is_dispatcher, now(), now()))
+             model_id, is_dispatcher, tools_mode, skills_mode, knowledge_mode, now(), now()))
 
 
 def list_agent_rows(category: str = "", enabled_only: bool = True) -> list[dict]:
@@ -51,28 +54,34 @@ def dispatcher_row() -> dict | None:
 def update_agent_row(agent_id: str, name: str, category: str, description: str,
                      system_prompt: str, tools_json: str, skills_json: str, model_id: str,
                      is_dispatcher: int, enabled: int, rag_mode: str,
-                     knowledge_libs_json: str, memory_enabled: int, domain: str) -> None:
+                     knowledge_libs_json: str, memory_enabled: int, domain: str,
+                     tools_mode: str = "mounted", skills_mode: str = "mounted",
+                     knowledge_mode: str = "mounted") -> None:
     execute("""UPDATE agent_def SET name=?,category=?,description=?,system_prompt=?,
                tools_json=?,skills_json=?,model_id=?,is_dispatcher=?,enabled=?,
-               rag_mode=?,knowledge_libs_json=?,memory_enabled=?,domain=?,updated_at=?
+               rag_mode=?,knowledge_libs_json=?,memory_enabled=?,domain=?,
+               tools_mode=?,skills_mode=?,knowledge_mode=?,updated_at=?
                WHERE agent_id=?""",
             (name, category, description, system_prompt, tools_json, skills_json, model_id,
              is_dispatcher, enabled, rag_mode, knowledge_libs_json, memory_enabled, domain,
-             now(), agent_id))
+             tools_mode, skills_mode, knowledge_mode, now(), agent_id))
 
 
 def insert_agent_row(agent_id: str, name: str, category: str, description: str,
                      system_prompt: str, tools_json: str, skills_json: str, model_id: str,
                      is_dispatcher: int, enabled: int, rag_mode: str,
-                     knowledge_libs_json: str, memory_enabled: int, domain: str) -> None:
+                     knowledge_libs_json: str, memory_enabled: int, domain: str,
+                     tools_mode: str = "mounted", skills_mode: str = "mounted",
+                     knowledge_mode: str = "mounted") -> None:
     """新建智能体：builtin=0 字面量与原实现一致。"""
     execute("""INSERT INTO agent_def(agent_id,name,category,description,system_prompt,
                tools_json,skills_json,model_id,is_dispatcher,enabled,builtin,
-               rag_mode,knowledge_libs_json,memory_enabled,domain,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?)""",
+               rag_mode,knowledge_libs_json,memory_enabled,domain,
+               tools_mode,skills_mode,knowledge_mode,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?)""",
             (agent_id, name, category, description, system_prompt, tools_json, skills_json,
              model_id, is_dispatcher, enabled, rag_mode, knowledge_libs_json, memory_enabled,
-             domain, now(), now()))
+             domain, tools_mode, skills_mode, knowledge_mode, now(), now()))
 
 
 def delete_agent_row(agent_id: str) -> None:

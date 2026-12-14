@@ -20,15 +20,42 @@ from ..repo import memory_repo
 logger = logging.getLogger(__name__)
 
 
+# 轻量 CFD 领域同义词扩展（离线可解释，解决「边界层设置」召回不到「y_plus / 第一层高度」的字面盲区）
+_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "边界层": ("y_plus", "y+", "第一层", "首层", "增长率", "各向异性", "aniso"),
+    "附面层": ("y_plus", "y+", "第一层", "首层", "增长率", "边界层"),
+    "各向异性": ("边界层", "第一层", "首层", "增长率", "y_plus"),
+    "水密": ("自由边", "公差", "补洞", "缝合", "watertight"),
+    "自由边": ("水密", "公差", "缝合", "watertight"),
+    "面网格": ("最小角", "长宽比", "网格尺寸", "surface"),
+    "体网格": ("空间网格", "增长率", "正交", "volume"),
+    "质量": ("最小角", "长宽比", "偏斜", "闸门", "判据"),
+}
+
+
 def _split_terms(query_text: str) -> tuple[list[str], list[str]]:
     from .knowledge.retrieve import _terms
+    raw = (query_text or "").lower()
     terms = [t.lower() for t in _terms(query_text or "")]
-    return ([t for t in terms if len(t) >= 3], [t for t in terms if len(t) == 2])
+    strong = [t for t in terms if len(t) >= 3]
+    weak = [t for t in terms if len(t) == 2]
+    for k, exps in _SYNONYMS.items():
+        if k in raw:
+            for e in exps:
+                if len(e) >= 3 and e not in strong:
+                    strong.append(e)
+                elif len(e) == 2 and e not in weak:
+                    weak.append(e)
+    return strong, weak
 
 
 def recall(query_text: str = "", domain: str = "", kind: str = "",
-           limit: int = 6) -> dict:
-    """召回长期记忆。kind 可选 param / experience / ledger，空则三类都查。"""
+           limit: int = 6, published_only: bool = False) -> dict:
+    """召回长期记忆。kind 可选 param / experience / ledger，空则三类都查。
+
+    published_only=True 时仅召回已发布（已审批）的参数与经验，供自动预注入防污染；
+    显式调 recall_memory 工具时默认 False，同时展示 published 与 pending（标注 status）。
+    """
     strong, weak = _split_terms(query_text)
     has_query = bool(strong or weak)
 
@@ -47,6 +74,8 @@ def recall(query_text: str = "", domain: str = "", kind: str = "",
         if kind in ("", "param"):
             scored = []
             for p in memory_repo.list_params():
+                if published_only and p.get("status") != "published":
+                    continue
                 if not domain_ok(p):
                     continue
                 s = score(f"{p.get('key', '')} {p.get('value', '')} {p.get('domain', '')} "
@@ -61,13 +90,15 @@ def recall(query_text: str = "", domain: str = "", kind: str = "",
         if kind in ("", "experience"):
             scored = []
             for e in memory_repo.list_experiences():
+                if published_only and e.get("status") != "published":
+                    continue
                 if not domain_ok(e):
                     continue
                 s = score(f"{e.get('title', '')} {e.get('statement', '')} {e.get('evidence', '')}")
                 if has_query and s <= 0:
                     continue
                 scored.append((s, e))
-            scored.sort(key=lambda x: -x[0])
+            scored.sort(key=lambda x: (x[1].get("status") != "published", -x[0]))
             out["experience"] = [e for _, e in scored[:limit]]
         if kind in ("", "ledger"):
             scored = []
@@ -121,10 +152,12 @@ def render_recall(res: dict, max_chars: int = 1600) -> str:
     return text[:max_chars]
 
 
-def recall_prompt(query_text: str, domain: str = "", limit: int = 4) -> str:
-    """供主循环自动注入：无命中返回空串。"""
+def recall_prompt(query_text: str, domain: str = "", limit: int = 4,
+                  published_only: bool = True) -> str:
+    """供主循环自动注入：默认只注入已发布记忆（防待审未核实参数污染），无命中返回空串。"""
     try:
-        return render_recall(recall(query_text, domain=domain, limit=limit))
+        return render_recall(recall(query_text, domain=domain, limit=limit,
+                                    published_only=published_only))
     except Exception:
         return ""
 

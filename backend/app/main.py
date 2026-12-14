@@ -93,6 +93,13 @@ def startup():
     # 统一分类默认归类：内置工具/MCP/Skill/智能体补默认章节（幂等只补空）。
     # 必须放在 agent_registry.ensure_seed 之后，否则内置智能体还没建出来。
     try:
+        from .services import skill_pkg
+        nb = skill_pkg.sync_builtin_skill_packages()
+        if nb:
+            log("info", "app", f"内置 Skill 包自动关联：补挂 {nb} 个目录包")
+    except Exception as exc:
+        log("warn", "app", f"内置 Skill 包自动关联失败：{exc}")
+    try:
         from .services import taxonomy
         st = taxonomy.seed_default_tags()
         if st["seeded"]:

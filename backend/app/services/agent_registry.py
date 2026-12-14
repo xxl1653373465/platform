@@ -29,7 +29,38 @@ from ..repo import agent_repo, llm_repo, tool_repo
 
 CATEGORIES = ("business", "function")
 CATEGORY_LABELS = {"business": "业务智能体", "function": "功能智能体"}
+MOUNT_MODES = ("mounted", "all")
 DISPATCHER_ID = "ag-dispatcher"
+
+
+def effective_mode(agent: dict | None, kind: str) -> str:
+    """解析智能体在某一能力维度（tools / skills / knowledge）的生效模式。
+
+    - 显式配置了 `tools_mode` / `skills_mode` / `knowledge_mode` 时直接返回（'mounted' | 'all'）；
+    - 无 agent（未选智能体）时返回 'all'；
+    - 兼容不含 *_mode 键的旧测试 dict：白名单非空视作 'mounted'，为空视作 'all'。
+    """
+    if agent is None:
+        return "all"
+    m = agent.get(f"{kind}_mode")
+    if m in MOUNT_MODES:
+        return str(m)
+    list_key = "knowledge_libs" if kind == "knowledge" else kind
+    return "mounted" if agent.get(list_key) else "all"
+
+
+def knowledge_scope(agent: dict | None) -> tuple[str, list[str] | None]:
+    """返回智能体知识库访问范围：(mode, allowed_libs)。
+
+    - ("off", [])          : rag_mode='off'，完全关闭知识库检索；
+    - ("mounted", [...])   : 严格仅限挂载的知识库（空列表 [] = 0 个库可读）；
+    - ("all", None)        : 显式允许全平台知识库（按库目录/场景自动路由）。
+    """
+    if agent and (agent.get("rag_mode") or "smart") == "off":
+        return "off", []
+    if effective_mode(agent, "knowledge") == "mounted":
+        return "mounted", list((agent or {}).get("knowledge_libs") or [])
+    return "all", None
 
 
 def _as_list(v) -> list[str]:
@@ -50,8 +81,11 @@ def _row_out(r: dict, tags: list[dict] | None = None) -> dict:
     out["tools"] = _as_list(r.get("tools_json"))
     out["skills"] = _as_list(r.get("skills_json"))
     out["rag_mode"] = r.get("rag_mode") or "smart"
-    # v3.50：知识/记忆配置（空数组=按库目录自动路由）
+    # v3.50：知识/记忆配置；v3.54：显式三路挂载模式开关（'mounted' 仅已挂载 / 'all' 全平台开放）
     out["knowledge_libs"] = _as_list(r.get("knowledge_libs_json"))
+    out["tools_mode"] = r.get("tools_mode") if r.get("tools_mode") in MOUNT_MODES else "mounted"
+    out["skills_mode"] = r.get("skills_mode") if r.get("skills_mode") in MOUNT_MODES else "mounted"
+    out["knowledge_mode"] = r.get("knowledge_mode") if r.get("knowledge_mode") in MOUNT_MODES else "mounted"
     mem = r.get("memory_enabled")
     out["memory_enabled"] = 1 if mem is None else int(mem)
     out["domain"] = r.get("domain") or ""
@@ -87,17 +121,20 @@ def ensure_seed() -> None:
             DISPATCHER_ID, "总调度智能体", "function",
             "理解用户任务并拆解，把子任务委派给最合适的专业智能体协作完成。"
             "自身只有只读工具，专业流程一律委派，不自己执行。",
-            "", "[]", "[]", "", 1)
+            "", "[]", "[]", "", 1,
+            tools_mode="all", skills_mode="mounted", knowledge_mode="all")
         agent_repo.insert_builtin_agent(
             "ag-missile", "导弹网格智能体", "business",
             "负责导弹外形的 CFD 网格全流程：几何导入、水密处理、面网格、"
             "各向异性边界层、体网格与质量检查。熟悉导弹 12 阶段流程 Skill。",
-            "", "[]", json.dumps(_find_skill("导弹"), ensure_ascii=False), "", 0)
+            "", "[]", json.dumps(_find_skill("导弹"), ensure_ascii=False), "", 0,
+            tools_mode="all", skills_mode="mounted", knowledge_mode="all")
         agent_repo.insert_builtin_agent(
             "ag-knowledge", "知识检索智能体", "function",
             "负责按领域/部件/阶段检索知识库与经验记忆，汇总处理方法、"
             "参数基线与判据，为其他智能体和用户提供有依据的答案。",
-            "", "[]", "[]", "", 0)
+            "", "[]", "[]", "", 0,
+            tools_mode="mounted", skills_mode="mounted", knowledge_mode="all")
 
 
 # ---------------------------------------------------------------- 读
@@ -136,9 +173,13 @@ def catalog_prompt(items: list[dict]) -> str:
                 "请向用户说明需要先在「智能体」页面启用对口的专业智能体。）")
     lines = []
     for a in items:
-        tools_n = len(a["tools"]); skills_n = len(a["skills"])
-        scope = "全平台能力" if not tools_n and not skills_n else \
-            f"挂载 {tools_n} 工具 / {skills_n} Skill"
+        tm = effective_mode(a, "tools")
+        sm = effective_mode(a, "skills")
+        km, klibs = knowledge_scope(a)
+        t_desc = "全平台工具" if tm == "all" else f"{len(a['tools'])} 工具"
+        s_desc = "全平台 Skill" if sm == "all" else f"{len(a['skills'])} Skill"
+        k_desc = "关闭知识库" if km == "off" else ("全平台知识库" if km == "all" else f"{len(klibs or [])} 知识库")
+        scope = f"{t_desc} / {s_desc} / {k_desc}"
         lines.append(f"- **{a['agent_id']}**｜{a['name']}（{a['category_label']}，{scope}）："
                      f"{(a.get('description') or '无描述')[:120]}")
     return "\n".join(lines)
@@ -146,15 +187,18 @@ def catalog_prompt(items: list[dict]) -> str:
 
 # ---------------------------------------------------------------- 能力裁剪
 def filter_caps(caps: dict, agent: dict) -> dict:
-    """按智能体挂载白名单裁剪 capability.discover 的结果。
+    """按智能体三路挂载模式裁剪 capability.discover 的结果。
 
-    白名单为空 = 不限制。注意调用方应先用较大的 top_tools 发现再裁剪，
-    否则挂载的工具可能根本没进候选集（见 loop.py 的用法）。
+    - tools_mode='mounted'：严格仅保留 tools_wl（空列表 = 0 个工具，彻底隔离）；
+    - skills_mode='mounted'：严格仅保留 skills_wl（空列表 = 0 个 Skill，彻底隔离）；
+    - *_mode='all'：显式允许全平台对应能力。
     """
+    tools_mode = effective_mode(agent, "tools")
+    skills_mode = effective_mode(agent, "skills")
     tools_wl = set(agent.get("tools") or [])
     skills_wl = set(agent.get("skills") or [])
     out = dict(caps)
-    if tools_wl:
+    if tools_mode == "mounted":
         def _hit(t: dict) -> bool:
             return (t.get("tool_id") in tools_wl or
                     t.get("remote_name") in tools_wl or
@@ -168,10 +212,11 @@ def filter_caps(caps: dict, agent: dict) -> dict:
         out["remote_total"] = len(out["remote_tools"])
         out["categories"] = sorted({(t.get("category") or t.get("domain") or "未分类")
                                     for t in out["tools"]})
-    if skills_wl:
-        out["skills"] = [s for s in caps.get("skills") or [] if s.get("skill_id") in skills_wl]
+    if skills_mode == "mounted":
+        out["skills"] = [s for s in caps.get("skills") or []
+                         if s.get("skill_id") in skills_wl or s.get("name") in skills_wl]
         out["matched_skills"] = [s for s in caps.get("matched_skills") or []
-                                 if s.get("skill_id") in skills_wl]
+                                 if s.get("skill_id") in skills_wl or s.get("name") in skills_wl]
     return out
 
 
@@ -208,9 +253,11 @@ def persona_prompt(agent: dict) -> str:
     """智能体专属人设段（拼在平台系统提示词之后）。"""
     lines = [f"\n## 你的身份\n你是「{agent['name']}」（{agent['category_label']}）。"
              f"{agent.get('description') or ''}"]
-    if agent.get("tools") or agent.get("skills"):
-        lines.append("你只使用挂载范围内的工具与 Skill（上方能力清单已按挂载裁剪），"
-                     "范围外的能力视为不存在。")
+    if (effective_mode(agent, "tools") == "mounted"
+            or effective_mode(agent, "skills") == "mounted"
+            or effective_mode(agent, "knowledge") == "mounted"):
+        lines.append("你只允许使用已挂载给你的工具、Skill 与知识库（上方清单与目录已按挂载严格裁剪），"
+                     "未挂载的能力视为不存在，不要尝试越权调用或编造结果。")
     if agent.get("system_prompt"):
         lines.append(f"\n## 专属工作准则\n{agent['system_prompt']}")
     return "\n".join(lines)
@@ -262,6 +309,10 @@ def save_agent(body: dict, agent_id: str | None = None) -> str:
     rag_mode = body.get("rag_mode")
     if rag_mode is not None and rag_mode not in ("smart", "always", "off"):
         raise err("VALIDATION_ERROR", "rag_mode 只能是 smart/always/off")
+    for mk in ("tools_mode", "skills_mode", "knowledge_mode"):
+        mv = body.get(mk)
+        if mv is not None and mv not in MOUNT_MODES:
+            raise err("VALIDATION_ERROR", f"{mk} 只能是 mounted/all")
     knowledge_libs = body.get("knowledge_libs")
     if knowledge_libs is not None and not isinstance(knowledge_libs, list):
         raise err("VALIDATION_ERROR", "knowledge_libs 必须是知识库 id 数组")
@@ -284,6 +335,10 @@ def save_agent(body: dict, agent_id: str | None = None) -> str:
     domain = body.get("domain")
     if domain is None:
         domain = (old or {}).get("domain") or ""
+    # 三路挂载模式：新建智能体默认全部为 'mounted'（严格按挂载隔离）；编辑未传时沿用旧值
+    tools_mode = body.get("tools_mode") or ((old or {}).get("tools_mode") if old else None) or "mounted"
+    skills_mode = body.get("skills_mode") or ((old or {}).get("skills_mode") if old else None) or "mounted"
+    knowledge_mode = body.get("knowledge_mode") or ((old or {}).get("knowledge_mode") if old else None) or "mounted"
     with transaction():
         if old:
             agent_repo.update_agent_row(
@@ -297,7 +352,8 @@ def save_agent(body: dict, agent_id: str | None = None) -> str:
                 rag_mode or (old.get("rag_mode") or "smart"),
                 json.dumps(knowledge_libs if knowledge_libs is not None
                            else _as_list(old.get("knowledge_libs_json")), ensure_ascii=False),
-                memory_enabled, domain)
+                memory_enabled, domain,
+                tools_mode=tools_mode, skills_mode=skills_mode, knowledge_mode=knowledge_mode)
         else:
             agent_repo.insert_agent_row(
                 aid, name, category, body.get("description", ""),
@@ -308,7 +364,8 @@ def save_agent(body: dict, agent_id: str | None = None) -> str:
                 int(body.get("enabled", 1)),
                 rag_mode or "smart",
                 json.dumps(knowledge_libs or [], ensure_ascii=False),
-                memory_enabled, domain)
+                memory_enabled, domain,
+                tools_mode=tools_mode, skills_mode=skills_mode, knowledge_mode=knowledge_mode)
     # 统一分类：智能体也挂全平台共用章节（与知识库/记忆/MCP/Skill 同一套）。
     # 独立 try：分类失败不影响智能体注册本身。
     if body.get("tag_ids") is not None:

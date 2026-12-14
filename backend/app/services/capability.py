@@ -152,16 +152,38 @@ def list_skills(domain: str = "", only_enabled: bool = True) -> list[dict]:
         r["tags"] = _as_list(r.get("tags"))
         r["has_content"] = bool((r.get("content") or "").strip())
         r["facet_tags"] = ft.get(r["skill_id"], [])
+        res_list = _extract_resources(r.get("steps_json"))
+        r["resource_count"] = len(res_list)
+        r["file_count"] = len(res_list) + (1 if (r.get("source_path") or r["has_content"]) else 0)
     return rows
 
 
 def match_skills(text: str, limit: int = 3, skills: list[dict] | None = None) -> list[dict]:
-    """按用户问题匹配 Skill：触发词命中优先，其次名称/标签/描述。
+    """按用户问题匹配 Skill：触发词/名称/标签优先，其次中英文分词与意图词根。
 
     纯规则、可解释、离线；命中即返回证据词，便于界面展示「为什么选它」。
     支持外部传入已查好的 skills 列表以消除 discover() 内的重复全表查询。
     """
     hay = (text or "").lower()
+    if not hay.strip():
+        return []
+    # 查询侧分词：中英文强/弱词项 + 中文意图对应的英文词根（让中文问句能命中英文命名的 Skill）
+    q_strong: list[str] = []
+    q_weak: list[str] = []
+    for w in re.findall(r"[a-z0-9_.\-]{2,}", hay):
+        (q_strong if len(w) >= 3 else q_weak).append(w)
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", hay):
+        if len(run) <= 6:
+            q_strong.append(run)
+        else:
+            q_strong.extend(run[i:i + 3] for i in range(len(run) - 2))
+        q_weak.extend(run[i:i + 2] for i in range(len(run) - 1))
+    for zh, roots in _INTENT_ROOTS.items():
+        if zh in hay:
+            q_strong.extend(r for r in roots if len(r) >= 3)
+    q_strong = list(dict.fromkeys(q_strong))[:24]
+    q_weak = list(dict.fromkeys(q_weak))[:24]
+
     scored = []
     pool = skills if skills is not None else list_skills()
     for s in pool:
@@ -173,14 +195,39 @@ def match_skills(text: str, limit: int = 3, skills: list[dict] | None = None) ->
         name = (s.get("name") or "").lower()
         if name and name in hay:
             score += 4; ev.append(s["name"])
-        for tag in s["tags"]:
+        elif name:
+            # 英文连字符/下划线命名的 Skill（如 missile-cfd-meshing-workflow）按词段匹配
+            name_hits = [w for w in q_strong if len(w) >= 3 and w in name]
+            if name_hits:
+                score += min(4, 2 * len(name_hits))
+                ev.extend(name_hits[:2])
+        for tag in s.get("tags") or []:
             if tag and tag.lower() in hay:
                 score += 2; ev.append(tag)
+        for ft in s.get("facet_tags") or []:
+            fn = (ft.get("name") or "").strip()
+            fc = (ft.get("code") or "").strip().lower()
+            if fn and len(fn) >= 2 and fn.lower() in hay:
+                score += 2; ev.append(fn)
+            elif fc and len(fc) >= 3 and fc in hay:
+                score += 2; ev.append(fn or fc)
         desc = (s.get("description") or "").lower()
-        # 描述里的中文词做二元 gram 命中，避免整段描述全字符串匹配永不命中
-        for run in re.findall(r"[\u4e00-\u9fff]{2,}", desc)[:12]:
-            if run in hay:
-                score += 1; ev.append(run)
+        dom = (s.get("domain") or "").lower()
+        blob = f"{name} {dom} {desc}"
+        # 双向真实 2/3-gram 与词根命中（替代旧版整段连续中文永不命中的逻辑），设上限防长描述噪声
+        desc_score = 0
+        for t in q_strong:
+            if t in blob:
+                desc_score += 2; ev.append(t)
+                if desc_score >= 6:
+                    break
+        if desc_score < 4:
+            for t in q_weak:
+                if t in blob:
+                    desc_score += 1; ev.append(t)
+                    if desc_score >= 4:
+                        break
+        score += desc_score
         if score > 0:
             scored.append({**s, "match_score": score, "evidence": list(dict.fromkeys(ev))[:5]})
     scored.sort(key=lambda x: -x["match_score"])
@@ -188,15 +235,19 @@ def match_skills(text: str, limit: int = 3, skills: list[dict] | None = None) ->
 
 
 def skill_body(skill_id: str) -> dict:
-    """读取单个 Skill 的完整正文，供智能体注入或界面预览。"""
-    s = tool_repo.get_skill(skill_id)
+    """读取单个 Skill 的完整正文，供智能体注入或界面预览（支持 skill_id 或精确名称兜底）。"""
+    key = (skill_id or "").strip()
+    if not key:
+        return {}
+    s = tool_repo.get_skill(key) or tool_repo.get_skill_by_name(key)
     if not s:
         return {}
+    real_id = s["skill_id"]
     s["steps"] = _as_list(s.get("steps_json"))
     s["tags"] = _as_list(s.get("tags"))
     try:
         from . import taxonomy
-        s["facet_tags"] = taxonomy.tags_of("skill", skill_id)
+        s["facet_tags"] = taxonomy.tags_of("skill", real_id)
     except Exception:
         s["facet_tags"] = []
     return s
@@ -311,21 +362,56 @@ def discover(query_text: str = "", domain: str = "", top_tools: int = 12,
     }
 
 
+def boost_skill_tools(caps: dict) -> dict:
+    """按裁剪后最终保留的 Skill（优先 matched_skills，否则挂载的 skills）重新置顶其点名工具。"""
+    src_skills = caps.get("matched_skills") or caps.get("skills") or []
+    skill_tools = _skill_tool_names(src_skills)
+    if not skill_tools:
+        return caps
+
+    def _key(t: dict) -> int:
+        n1 = (t.get("tool_id") or "").lower()
+        n2 = (t.get("remote_name") or "").lower()
+        return 0 if (n1 in skill_tools or n2 in skill_tools) else 1
+
+    out = dict(caps)
+    if out.get("tools"):
+        out["tools"] = sorted(out["tools"], key=_key)
+    if out.get("remote_tools"):
+        out["remote_tools"] = sorted(out["remote_tools"], key=_key)
+    return out
+
+
 def build_capability_prompt(d: dict) -> str:
     """把发现结果拼成提示词片段。
 
     只给「能力清单」，不给执行结果——避免模型误以为工具已经跑过。
+    显式输出 skill_id，确保模型调 read_skill(skill_id=...) 时直接命中准确标识。
     """
     lines: list[str] = []
-    if d.get("matched_skills"):
-        lines.append("【可用 Skill（按当前问题匹配，含正文要点）】")
-        for s in d["matched_skills"]:
+    matched = d.get("matched_skills") or []
+    all_skills = d.get("skills") or []
+    matched_ids = {s.get("skill_id") for s in matched}
+    if matched:
+        lines.append("【可用 Skill（按当前问题匹配，执行专项流程前用 read_skill(skill_id=...) 读全文）】")
+        for s in matched:
+            sid = s.get("skill_id") or ""
             body = (s.get("content") or s.get("description") or "").strip().replace("\n", " ")
-            lines.append(f"- {s['name']}（触发：{s.get('trigger') or '—'}）：{body[:400]}")
+            res_n = int(s.get("resource_count") or 0)
+            extra = f"，含 {res_n} 个配套文档" if res_n else ""
+            lines.append(f"- skill_id=`{sid}`｜{s['name']}（触发：{s.get('trigger') or '—'}{extra}）：{body[:360]}")
             if s.get("steps"):
                 lines.append("  步骤：" + " → ".join(str(x) for x in s["steps"][:8]))
-    elif d.get("skills"):
-        lines.append("【已注册 Skill】" + "、".join(s["name"] for s in d["skills"][:8]))
+        others = [s for s in all_skills if s.get("skill_id") not in matched_ids][:8]
+        if others:
+            lines.append("其余已注册 Skill（按需 read_skill）：" + "、".join(
+                f"`{s['skill_id']}`({s['name']})" for s in others
+            ))
+    elif all_skills:
+        lines.append("【已注册 Skill（涉及对应流程时调 read_skill(skill_id=...) 读取正文）】")
+        for s in all_skills[:12]:
+            desc = (s.get("description") or "").strip().replace("\n", " ")
+            lines.append(f"- skill_id=`{s['skill_id']}`｜{s['name']}" + (f"：{desc[:80]}" if desc else ""))
     if d.get("tools"):
         lines.append("【平台已纳管工具（共 %d 个，全部真实可用）】" % d.get("tool_total", 0))
         for t in d["tools"][:12]:
@@ -372,15 +458,23 @@ def _as_list(v) -> list:
         return [x.strip() for x in re.split(r"[,，]", str(v)) if x.strip()]
 
 
+def _extract_resources(v) -> list[str]:
+    if not v:
+        return []
+    if isinstance(v, dict):
+        return list(v.get("resources") or [])
+    try:
+        p = json.loads(v)
+        if isinstance(p, dict):
+            return list(p.get("resources") or [])
+    except Exception:
+        pass
+    return []
+
+
 def skill_resources(skill_id: str) -> list[str]:
     """列出某个 Skill 包内的资源文件相对路径（供渐进披露按需读取）。"""
     s = tool_repo.get_skill_steps(skill_id)
     if not s:
         return []
-    try:
-        p = json.loads(s.get("steps_json") or "[]")
-        if isinstance(p, dict):
-            return p.get("resources") or []
-    except Exception:
-        pass
-    return []
+    return _extract_resources(s.get("steps_json"))

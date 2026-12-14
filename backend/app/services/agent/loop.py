@@ -300,19 +300,23 @@ async def run_agent_loop(
         # 又被截回 16，提示词再 [:12] —— 144 个真实工具里模型只看见 12 个名字，
         # 于是报「缺少工具」（ImportCADFile/DealWatertight/UGUGSp 全被截掉）。
         from .. import agent_registry
-        mounted = bool((agent or {}).get("tools") or (agent or {}).get("skills"))
+        # 先放大 tools 与 skills 候选集再按智能体三路挂载模式严格裁剪（含 tools_mode='mounted' 且空列表 → 0 工具）
         caps = await asyncio.to_thread(
-            capability.discover, user_message, top_tools=max(top_tools, 200), top_skills=3)
-        if agent and mounted:
+            capability.discover, user_message, top_tools=max(top_tools, 200), top_skills=50)
+        if agent:
             caps = agent_registry.filter_caps(caps, agent)
+            caps["matched_skills"] = (caps.get("matched_skills") or [])[:3]
+            caps = capability.boost_skill_tools(caps)
+        else:
+            caps["matched_skills"] = (caps.get("matched_skills") or [])[:3]
         if is_dispatcher:
             # 大管家只拿只读工具，专业写操作必须委派（防越权自己跑流程）
             caps = agent_registry.dispatcher_caps(caps)
         # 在按 top_tools 截断 schema 之前，计算本轮执行期权威允许集合与完整路由表
         full_remote = caps.get("remote_tools") or []
         full_routes = {t["tool_id"]: t.get("endpoint", "") for t in full_remote if t.get("endpoint")}
-        has_tool_wl = bool((agent or {}).get("tools"))
-        if not executor.sandbox or is_dispatcher or has_tool_wl:
+        has_tool_restrict = agent is not None and agent_registry.effective_mode(agent, "tools") == "mounted"
+        if not executor.sandbox or is_dispatcher or has_tool_restrict:
             allowed_ext: set[str] = {
                 (t.get("remote_name") or t.get("tool_id") or "")
                 for t in full_remote if (t.get("remote_name") or t.get("tool_id"))
@@ -348,10 +352,14 @@ async def run_agent_loop(
                "sub_agents": [a["agent_id"] for a in roster],
                "live": True}
 
-        # 知识库目录：让模型知道「每个库有什么」，自己选库检索（60s 缓存，开销可忽略）
+        # 知识库目录：按智能体挂载严格裁剪（仅展示允许访问的库；未挂载/关闭时不展示目录）
         try:
             from ..knowledge import catalog as kb_catalog
-            kb_cat = await asyncio.to_thread(kb_catalog.render_catalog)
+            kmode, klibs = agent_registry.knowledge_scope(agent)
+            if kmode == "off" or (kmode == "mounted" and not klibs):
+                kb_cat = ""
+            else:
+                kb_cat = await asyncio.to_thread(kb_catalog.render_catalog, allowed_libs=klibs)
         except Exception:
             kb_cat = ""
         system_prompt = ctx.build_system_prompt(cap_prompt, knowledge_catalog=kb_cat)

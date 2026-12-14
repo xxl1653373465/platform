@@ -45,7 +45,11 @@ def meta():
                 "knowledge_dir": str(DATA_DIR / "knowledge"),
                 "datasets_dir": str(DATA_DIR / "datasets" / "missile"),
                 "demo_dir": str(GRIDSTAR_AGENT_ROOT / "res" / "demo"),
-                "skills_dir": str(GRIDSTAR_AGENT_ROOT / "skills"),
+                "skills_dir": str(
+                    (GRIDSTAR_AGENT_ROOT / "res" / "skills")
+                    if (GRIDSTAR_AGENT_ROOT / "res" / "skills").exists()
+                    else (GRIDSTAR_AGENT_ROOT / "skills")
+                ),
             },
             "embedding": embed_mod.status(), "vector": vector_store.status(), "graph": graph.status()}
 

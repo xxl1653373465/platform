@@ -33,18 +33,41 @@ def list_registry(request: Request, category: str = "", all: int = 0):
 
 @router.get("/agents/mountable")
 def mountable(request: Request):
-    """给「挂载能力」选择器用的实时清单：平台工具 + MCP 远程工具 + Skill。"""
+    """给「挂载能力」选择器用的实时清单：平台工具 + MCP 远程工具（按客户端分组+只读标记）+ Skill + 知识库。"""
     current_user(request)
+    from ..services.agent.tool_exec import is_readonly
+    from ..services.knowledge import catalog as kb_catalog
     d = capability.discover(top_tools=10000, top_skills=0, include_remote=True)
+    remote_items = [{
+        "id": t["tool_id"], "label": t["tool_id"],
+        "client_id": t.get("client_id") or "",
+        "client": t.get("client_name") or "未命名客户端",
+        "readonly": bool(is_readonly(t["tool_id"])),
+        "origin": "mcp",
+    } for t in d.get("remote_tools") or []]
+    # 按 MCP 客户端分组，便于前端一键整包勾选
+    clients_map: dict[str, dict] = {}
+    for rt in remote_items:
+        ck = rt["client_id"] or rt["client"]
+        grp = clients_map.setdefault(ck, {"client_id": rt["client_id"], "name": rt["client"], "tools": []})
+        grp["tools"].append(rt)
     return {
         "tools": [{"id": t["tool_id"], "label": t.get("label") or t["tool_id"],
-                   "domain": t.get("domain") or "", "origin": "platform"}
+                   "domain": t.get("domain") or "",
+                   "readonly": bool(is_readonly(t["tool_id"])),
+                   "origin": "platform"}
                   for t in d.get("tools") or []],
-        "remote_tools": [{"id": t["tool_id"], "label": t["tool_id"],
-                          "client": t.get("client_name") or "", "origin": "mcp"}
-                         for t in d.get("remote_tools") or []],
+        "remote_tools": remote_items,
+        "mcp_clients": list(clients_map.values()),
         "skills": [{"id": s["skill_id"], "name": s.get("name") or s["skill_id"],
-                    "domain": s.get("domain") or ""} for s in d.get("skills") or []],
+                    "domain": s.get("domain") or "",
+                    "file_count": int(s.get("file_count") or 1)}
+                   for s in d.get("skills") or []],
+        "libraries": [{"id": lib["library_id"], "name": lib["name"],
+                       "domain": lib.get("domain") or "",
+                       "entries": lib.get("entries", 0),
+                       "chunks": lib.get("chunks", 0)}
+                      for lib in kb_catalog.library_catalog()],
     }
 
 

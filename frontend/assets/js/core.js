@@ -471,6 +471,7 @@ export async function render(){
   // 离开上一页前执行清理（定时器 / 事件订阅 / 残留弹窗），避免泄漏与遮罩滞留
   _cleanup.forEach(f=>{try{f()}catch{}}); _cleanup=[];
   const modalRoot=document.getElementById('modals'); if(modalRoot) modalRoot.innerHTML='';
+  const targetHash=location.hash;
   const {page,q}=currentRoute();
   shell();
   const view=document.getElementById('view');
@@ -481,9 +482,9 @@ export async function render(){
     const fn=registry[page];
     if(!fn){ view.innerHTML='<div class="pf-empty">页面不存在 · <a href="#/index">返回导航</a></div>'; return; }
     const mod=await fn(q);
-    // await 期间用户可能又导航了：本结果已过期，丢弃交给补偿渲染，
-    // 避免旧页闪现（page 变化必经 hashchange→render，pending 标记必已置位）。
-    if(currentRoute().page!==page) return;
+    // await 期间用户可能又导航了（含同页切换不同 query，如 #/chat?session=A→B→A）：
+    // 本结果已过期，丢弃交给补偿渲染，避免旧会话的空白视图覆盖最新选中的会话。
+    if(location.hash!==targetHash) return;
     view.innerHTML=mod.html;
     compactPageHead(view); // v3.19：页内大标题/kicker/说明统一剥离，标题只在顶栏出现一次
     if(mod.mount) await mod.mount(view,q);

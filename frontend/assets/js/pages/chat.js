@@ -187,6 +187,7 @@ function _notify(run){
 /* 为一个 run 建一个 DOM 视图（发起页与切回重挂共用）。v.sync 从 run 缓冲增量同步：
    agent 管道按 events 补喂，正文按 acc 重渲染；status=done 时收尾并解绑。 */
 function createView(run, box, scroll, onDone){
+  box.querySelector('.pf-empty')?.remove();
   const v={run, box, scroll, fed:0, finalized:false, think:null, body:null, reasonWrap:null, reasonBody:null, reasonTitle:null, reasonAutoCollapsed:false, pipe:null, holder:null, onDone};
   if(run.route==='agent'){
     /* 用户 2026-12-11 口径：**每轮对话一张画布**，内联在本轮消息流里，随内容一起滚动，
@@ -229,13 +230,19 @@ function createView(run, box, scroll, onDone){
       const active=r.status==='running' && !r.acc;
       v.reasonWrap.classList.toggle('live', active);
       if(v.reasonTitle) v.reasonTitle.textContent=active?`深度思考中 · ${secs}s`:`已完成深度思考（用时 ${secs}s，点击展开）`;
-      if(v.reasonBody){ v.reasonBody.textContent=r.reasoning; if(active) v.reasonBody.scrollTop=v.reasonBody.scrollHeight; }
+      if(v.reasonBody){
+        const near=(v.reasonBody.scrollHeight - v.reasonBody.scrollTop - v.reasonBody.clientHeight) <= 40;
+        v.reasonBody.textContent=r.reasoning;
+        if(active && near) v.reasonBody.scrollTop=v.reasonBody.scrollHeight;
+      }
       if(r.acc && !v.reasonAutoCollapsed){ v.reasonWrap.open=false; v.reasonAutoCollapsed=true; }
     }
   };
   v.sync=(r)=>{
     if(v.finalized) return;
+    let changed=false;
     if(r.route==='agent'&&v.pipe&&v.fed<r.events.length){
+      changed=true;
       const batch=r.events.length-v.fed>1 && typeof v.pipe.beginBatch==='function';
       if(batch) v.pipe.beginBatch();
       try{
@@ -244,10 +251,10 @@ function createView(run, box, scroll, onDone){
         if(batch) v.pipe.endBatch();
       }
     }
-    if(r.reasoning) v.syncReason(r);
-    if(r.acc){ v.ensureBubble(); v.body.innerHTML=mdToHtml(r.acc); }
+    if(r.reasoning){ changed=true; v.syncReason(r); }
+    if(r.acc){ changed=true; v.ensureBubble(); v.body.innerHTML=mdToHtml(r.acc); }
     else if(r.stage && !r.reasoning){ const s=v.think.querySelector('.stage'); if(s) s.textContent=r.stage; }
-    v.scroll();
+    v.scroll(false, changed);
     if(r.status==='done') v.finalize(r);
   };
   v.finalize=(r)=>{
@@ -269,12 +276,15 @@ function createView(run, box, scroll, onDone){
     else if(!r.acc){ v.think.innerHTML=`<div class="who">${esc(r.agentName)}</div><div class="body">${esc(r.aborted?'已手动停止本轮生成。':(r.errText||'本轮未产生结论（可能只执行了工具或等待你的决定），过程见本轮执行管道。'))}</div>`; }
     // 本轮跑完：本轮画布收起成一条统计（画布仍在，点开即看全过程与子智能体子画布）
     if(v.pipe){ try{v.pipe.endRun();}catch{} }
-    v.scroll();
+    v.scroll(false, true);
     run.listeners.delete(v.sync);
     if(v.onDone) v.onDone(r);
   };
   run.listeners.add(v.sync);
   v.sync(run); // 立即追平缓冲（重挂时据此回放已收到的事件/正文）
+  if(run.route==='agent' && run.events.length && v.pipe && !v.finalized){
+    requestAnimationFrame(()=>{ if(v.pipe && !v.finalized) try{ v.pipe.fit(); }catch{} });
+  }
   return v;
 }
 
@@ -285,21 +295,26 @@ export default async function(q){
      表现为「当前会话的消息和管道都不见了」。用 pageState 记住最近访问的会话 id。 */
   const uiMem=pageState('chat-ui',{collapsed:false});
   let sid=q.session||uiMem.lastSid||sessions.items[0]?.session_id;
-  // 记住的会话可能已被删除或不在最近 30 条里 → 落回列表第一条
-  if(sid&&!sessions.items.some(x=>x.session_id===sid)) sid=sessions.items[0]?.session_id;
+  // 记住的会话可能已被删除或不在最近 30 条里 → 落回列表第一条（本地 _runs 仍追踪的会话不回退）
+  if(sid&&!_runs.has(sid)&&!sessions.items.some(x=>x.session_id===sid)) sid=sessions.items[0]?.session_id;
   if(sid) uiMem.lastSid=sid;
-  let msgs=[]; if(sid){ try{ msgs=(await get('/chat/sessions/'+encodeURIComponent(sid)+'/messages')).items; }catch{} }
-  // 模型配置中心的对话模型（独立 try：配置中心异常不能挡住问答页）
-  let chatModels=[]; try{ chatModels=(await get('/llm/models?kind=chat')).items; }catch{}
-  /* v3.22 #68 智能体注册表：工具与服务页新增/启用/停用后，这里下一次进页面立刻反映。
-     独立 try：注册表异常不能挡住问答页（解耦口径与其他页一致）。 */
-  let agentReg=[]; try{ agentReg=(await get('/agents/registry')).items; }catch{}
+  // 并行加载消息、模型、注册表与右侧拓扑上下文，显著缩短切会话时的等待窗口
+  const [msgsRes, modelsRes, regRes, top, tasks, flows] = await Promise.all([
+    sid ? get('/chat/sessions/'+encodeURIComponent(sid)+'/messages').catch(()=>({items:[]})) : Promise.resolve({items:[]}),
+    get('/llm/models?kind=chat').catch(()=>({items:[]})),
+    get('/agents/registry').catch(()=>({items:[]})),
+    get('/agents/topology'),
+    get('/tasks?size=5'),
+    get('/flow/context'),
+  ]);
+  let msgs=msgsRes.items||[];
+  let chatModels=modelsRes.items||[];
+  let agentReg=regRes.items||[];
   // 会话里存的署名可能是 agent_id（新）或 Agent 名（旧），都能正确回显选中项
   const curAgent=(msgs.find(m=>m.role==='user')||{}).agent||'';
   let sessAgent=''; try{ sessAgent=(sessions.items.find(x=>x.session_id===sid)||{}).agent||''; }catch{}
   const selAgent=agentReg.some(a=>a.agent_id===sessAgent)?sessAgent
     :(agentReg.find(a=>a.is_dispatcher)||{}).agent_id||'OrchestratorAgent';
-  const [top,tasks,flows]=await Promise.all([get('/agents/topology'),get('/tasks?size=5'),get('/flow/context')]);
   const cur=tasks.items[0];
   let detail=null; if(cur){ try{ detail=await get('/tasks/'+cur.task_id); }catch{} }
   const active=q.tab||'chat';
@@ -320,7 +335,10 @@ export default async function(q){
         <div class="sess-pager" id="sess-pager">${pagerHTML(paginate(sessions.items,'sess',SESS_PAGE_SIZE),'sess')}</div>
       </nav>
       <main class="chat-main">
-        <div class="pf-chat" id="chat-box">${msgs.length>20?`<div class="chat-load-more" id="load-more">↑ 加载更早消息（还有 ${msgs.length-20} 条）</div>`:''}${msgs.slice(-20).map(msgHTML).join('')||'<div class="pf-empty">向编排 Agent 描述目标，例如"做导弹 Ma6 网格生成，Ma 6.0、攻角 0°，加密一档"。</div>'}</div>
+        <div class="chat-box-wrap">
+          <div class="pf-chat" id="chat-box">${msgs.length>20?`<div class="chat-load-more" id="load-more">↑ 加载更早消息（还有 ${msgs.length-20} 条）</div>`:''}${msgs.slice(-20).map(msgHTML).join('')||'<div class="pf-empty">向编排 Agent 描述目标，例如"做导弹 Ma6 网格生成，Ma 6.0、攻角 0°，加密一档"。</div>'}</div>
+          <button type="button" class="chat-jump-bottom" id="chat-jump-bottom" hidden title="回到底部并恢复自动跟随">↓ 回到底部</button>
+        </div>
         <div class="chat-input-area">
           <div class="chat-quick">
             <button type="button" class="qk" data-quick="导弹 Ma6 水密自由边不为 0 时应该怎么处理？">问水密</button>
@@ -379,8 +397,69 @@ export default async function(q){
       <section class="pf-sec" style="margin-top:12px"><h3>交接日志</h3><div class="pf-feed" style="margin-top:8px">${(detail?.stages||[]).filter(s=>s.summary).map(s=>`<div class="pf-evt"><span class="sq">#${s.seq}</span><span class="ty">${esc(s.agent)}</span><span>${esc(s.summary)}</span></div>`).join('')||'<div class="pf-empty">暂无交接记录</div>'}</div></section></aside></div></div>`;
   return {html, mount(root){
     const box=root.querySelector('#chat-box');
-    const scroll=()=>{box.scrollTop=box.scrollHeight};
-    scroll();
+    const jumpBtn=root.querySelector('#chat-jump-bottom');
+    // 智能自动滚动：仅当用户停留在底部附近时跟随新消息；一旦向上滚动查看历史或管道，立即锁定视口不往上顶
+    let autoFollow=true;
+    let hasUnread=false;
+    const BOTTOM_GAP=72;
+    const isNearBottom=()=> (box.scrollHeight - box.scrollTop - box.clientHeight) <= BOTTOM_GAP;
+    const syncJumpBtn=()=>{
+      if(!jumpBtn) return;
+      const scrollable=(box.scrollHeight - box.clientHeight) > BOTTOM_GAP;
+      const show=!autoFollow && scrollable;
+      jumpBtn.hidden=!show;
+      jumpBtn.classList.toggle('has-new', show && hasUnread);
+      jumpBtn.textContent=(show && hasUnread) ? '↓ 有新内容 · 回到底部' : '↓ 回到底部';
+    };
+    const scroll=(force=false, isNew=false)=>{
+      if(force){
+        autoFollow=true;
+        hasUnread=false;
+        box.scrollTop=box.scrollHeight;
+        syncJumpBtn();
+        return;
+      }
+      if(autoFollow){
+        box.scrollTop=box.scrollHeight;
+        hasUnread=false;
+        syncJumpBtn();
+      }else{
+        if(isNew) hasUnread=true;
+        syncJumpBtn();
+      }
+    };
+    // 向上滚轮 / 触摸下拉查看上方消息时，抢在下一帧流式渲染前立即解除自动跟随
+    box.addEventListener('wheel',(e)=>{
+      if(e.deltaY < 0){ autoFollow=false; syncJumpBtn(); }
+    },{passive:true});
+    let touchY=null;
+    box.addEventListener('touchstart',(e)=>{
+      touchY=e.touches?.[0]?.clientY ?? null;
+    },{passive:true});
+    box.addEventListener('touchmove',(e)=>{
+      const y=e.touches?.[0]?.clientY;
+      if(touchY!=null && y!=null && y > touchY + 6){ autoFollow=false; syncJumpBtn(); }
+    },{passive:true});
+    let lastTop=0;
+    box.addEventListener('scroll',()=>{
+      const curTop=box.scrollTop;
+      const near=isNearBottom();
+      if(near){
+        autoFollow=true;
+        hasUnread=false;
+      }else if(curTop < lastTop - 2){
+        autoFollow=false;
+      }
+      lastTop=curTop;
+      syncJumpBtn();
+    },{passive:true});
+    if(jumpBtn) jumpBtn.onclick=()=>{
+      autoFollow=true;
+      hasUnread=false;
+      syncJumpBtn();
+      box.scrollTo({top:box.scrollHeight, behavior:'smooth'});
+    };
+    scroll(true);
     // v3.49 问题4：登记当前会话，沉淀卡只给本会话弹（core.js 按 state.chatSid 过滤）
     state.chatSid=sid||null;
     const _attached=[]; // 本 mount 挂到活动流上的视图，离开时解绑（run 本身留在 _runs 供切回重挂）
@@ -396,7 +475,9 @@ export default async function(q){
       renderedCount+=chunk.length;
       if(renderedCount>=msgs.length) loadMoreBtn.remove();
       else loadMoreBtn.textContent=`↑ 加载更早消息（还有 ${msgs.length-renderedCount} 条）`;
+      autoFollow=false;
       box.scrollTop=box.scrollHeight-prevH; // 保持视觉位置不跳
+      syncJumpBtn();
     };
     /* v3.22 #68：订阅注册表变更事件 → Agent 下拉实时重建。
        在「工具与服务 → 智能体」新增/改名/停用/删除后，问答页不用刷新就能看到并选中。
@@ -583,17 +664,30 @@ export default async function(q){
     };
     // v3.49 问题1：活动流登记/收尾。run 存模块级 _runs，切走再切回可重挂（见 mount 末尾）
     const MAX_PIPE_EVENTS=600;
+    const RUN_GRACE_MS=20000;
     const startRun=(session,route,agentName,sandbox)=>{
       const ctrl=new AbortController();
       const run={
-        sid:session,route,agentName,sandbox,acc:'',reasoning:'',reasoningStart:0,reasoningMs:0,
+        sid:session,route,agentName,sandbox,question:'',baseMsgCount:msgs.length,
+        startedAt:Date.now(),endedAt:0,acc:'',reasoning:'',reasoningStart:0,reasoningMs:0,
         events:[],stage:'',status:'running',final:null,errText:'',listeners:new Set(),
         ctrl,aborted:false,
         abort(){ if(!run.aborted){ run.aborted=true; try{ ctrl.abort(); }catch{} } },
       };
       _runs.set(session,run); return run;
     };
-    const endRun=(run)=>{ run.status='done'; _notify(run); if(_runs.get(run.sid)===run) _runs.delete(run.sid); refreshSessStatus(); };
+    const endRun=(run, dropNow=false)=>{
+      run.status='done';
+      run.endedAt=Date.now();
+      _notify(run);
+      if(dropNow){
+        if(_runs.get(run.sid)===run) _runs.delete(run.sid);
+      }else{
+        // 保留 20s 宽限期：防止用户在「刚切回且 GET /messages 已返回旧数据、mount 尚未执行」的窗口里撞上刚结束的流而显示空白
+        setTimeout(()=>{ if(_runs.get(run.sid)===run) _runs.delete(run.sid); }, RUN_GRACE_MS);
+      }
+      refreshSessStatus();
+    };
     /* ── v3.27 P1 智能体路线（新增分支，原 NDJSON 分支一行未改）─────────────
        走 POST /agent/run 的 SSE：边收事件边喂给**本轮那一张**管道，正文另起气泡。
        视觉上就是「用户提问 → 本轮执行管道（含子智能体子画布）→ 结论气泡」。 */
@@ -654,13 +748,14 @@ export default async function(q){
         }
       });
       _attached.push(v); setSendBusy();
+      let alreadyDone=false;
       try{
         const r=await fetch(API+'/agent/stream/'+encodeURIComponent(targetSid),{
           method:'GET',headers:{'Accept':'text/event-stream'},credentials:'same-origin',
           signal:run.ctrl.signal,
         });
         if(r.ok && r.body){
-          const alreadyDone=await consumeAgentSSE(run, r);
+          alreadyDone=await consumeAgentSSE(run, r);
           if(alreadyDone || (!run.final?.message && !run.aborted)) needReload=true;
         }else{
           needReload=true;
@@ -668,7 +763,7 @@ export default async function(q){
       }catch(e){
         if(!run.aborted && e?.name!=='AbortError') run.errText=e.message;
       }
-      endRun(run);
+      endRun(run, alreadyDone && !run.acc && !run.events.length);
     };
 
     const sendAgent=async(content,{session,agent_id,agentName,model_id,sandbox})=>{
@@ -711,10 +806,14 @@ export default async function(q){
       let session=sid;
       try{
         if(!session){ const d=await post('/chat/sessions',{title:content.slice(0,20),agent}); session=d.session_id; sid=session; state.chatSid=session; uiMem.lastSid=session;
+          history.replaceState(null,'','#/chat?session='+encodeURIComponent(session));
           // 新建会话立刻进侧栏并置顶（原来要等下一次整页渲染才出现，看着像「最新会话不在最上面」）
           sessions.items.unshift({session_id:session,title:content.slice(0,20),status:'running',updated_at:new Date().toISOString()});
           resetPager('sess'); renderSessList(); }
-        input.value=''; box.insertAdjacentHTML('beforeend',msgHTML({role:'user',content}));
+        input.value='';
+        box.querySelector('.pf-empty')?.remove();
+        box.insertAdjacentHTML('beforeend',msgHTML({role:'user',content}));
+        scroll(true);
         hideRouteHint();
         // v3.27 P1：智能体路线走独立分支，下面的 RAG 逻辑完全不受影响
         if(decision.route==='agent'){
@@ -723,6 +822,7 @@ export default async function(q){
         }
         // v3.49 问题1：RAG 流式也登记到 _runs，切走再切回可重挂（createView 统一渲染）
         const run=startRun(session,'rag',agentName,false);
+        run.question=content;
         const v=createView(run,box,scroll,(r)=>{ setSendIdle(); finishRun(r); });
         _attached.push(v);
         // 流中断 / 兜底请求失败也必须 endRun（对齐 sendAgent 的写法）：
@@ -792,15 +892,42 @@ export default async function(q){
         setSendIdle();
       }
     };
-    // v3.49 问题1 + v3.53 断点续接：
-    // ① 同页签内切回：优先重挂本地 _runs 缓冲；
-    // ② 刷新页面 / 从副驾驶跳入 / 跨标签页：后端状态为 running 但本地 _runs 为空 → 自动订阅 /agent/stream/{sid} 续接实时进度！
+    // v3.49 问题1 + v3.53 断点续接 + 切回宽限期兜底：
+    // ① 同页签内切回进行中会话：优先重挂本地 _runs 缓冲；
+    // ② 切回瞬间该轮刚刚完成（落库消息尚未出现在本轮 GET /messages 中）：从 20s 宽限缓存即时回放，绝不空白；
+    // ③ 刷新页面 / 从副驾驶跳入 / 跨标签页：后端状态为 running 但本地 _runs 为空 → 自动订阅 /agent/stream/{sid} 续接实时进度！
     if(sid){
       const liveRun=_runs.get(sid);
       const curSess=sessions.items.find(x=>x.session_id===sid);
+      const ensureQuestionVisible=(run)=>{
+        if(!run?.question) return;
+        const lastMsg=msgs[msgs.length-1];
+        const alreadyUser=!!(lastMsg && lastMsg.role==='user' && lastMsg.content===run.question);
+        const alreadyReply=!!(run.final?.message?.message_id && msgs.some(m=>m.message_id===run.final.message.message_id));
+        if(!alreadyUser && !alreadyReply){
+          box.querySelector('.pf-empty')?.remove();
+          box.insertAdjacentHTML('beforeend',msgHTML({role:'user',content:run.question}));
+        }
+      };
       if(liveRun&&liveRun.status==='running'){
+        ensureQuestionVisible(liveRun);
         const v=createView(liveRun,box,scroll,(r)=>{ setSendIdle(); finishRun(r); refreshSessStatus(); });
         _attached.push(v); setSendBusy();
+      }else if(liveRun&&liveRun.status==='done'){
+        const finalMid=liveRun.final?.message?.message_id;
+        const inMsgs=finalMid
+          ? msgs.some(m=>m.message_id===finalMid)
+          : (msgs.length>(liveRun.baseMsgCount||0) && msgs[msgs.length-1]?.role==='assistant');
+        const hasLocal=!!(liveRun.acc||liveRun.reasoning||liveRun.events.length||liveRun.final?.message||liveRun.errText);
+        if(!inMsgs && hasLocal){
+          ensureQuestionVisible(liveRun);
+          const v=createView(liveRun,box,scroll,(r)=>{ finishRun(r); refreshSessStatus(); });
+          _attached.push(v);
+          get('/chat/sessions/'+encodeURIComponent(sid)+'/messages').then(d=>{
+            if(state.chatSid!==sid) return;
+            if(d?.items?.length>msgs.length) msgs=d.items;
+          }).catch(()=>{});
+        }
       }else if(curSess&&curSess.status==='running'){
         attachBackendRun(sid, curSess);
       }

@@ -6,7 +6,6 @@
 """
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Callable
 
 from ...repo import tool_repo
@@ -212,16 +211,19 @@ def _handle_internal(
                 "plan": planner.plan.to_dict() if planner.plan else None}
 
     if name == "read_skill":
-        sid = args.get("skill_id", "")
-        skills_wl = set((agent or {}).get("skills") or [])
-        if skills_wl and sid not in skills_wl:
-            return {"type": "skill", "message": f"当前智能体未挂载 Skill：{sid}", "skill_id": sid}
-        s = capability.skill_body(sid)
+        from .. import agent_registry
+        raw_sid = (args.get("skill_id") or "").strip()
+        s = capability.skill_body(raw_sid)
         if not s or (s.get("enabled") is not None and not s.get("enabled")):
-            return {"type": "skill", "message": f"未找到或已停用 Skill：{sid}", "skill_id": sid}
+            return {"type": "skill", "message": f"未找到或已停用 Skill：{raw_sid}", "skill_id": raw_sid}
+        sid = s["skill_id"]
+        skills_mode = agent_registry.effective_mode(agent, "skills")
+        skills_wl = set((agent or {}).get("skills") or [])
+        if agent and skills_mode == "mounted" and sid not in skills_wl and s.get("name") not in skills_wl:
+            return {"type": "skill", "message": f"当前智能体未挂载 Skill：{sid}", "skill_id": sid}
         body = (s.get("content") or s.get("description") or "")[:6000]
         steps = s.get("steps") or []
-        text = f"Skill「{s.get('name')}」正文：\n{body}"
+        text = f"Skill「{s.get('name')}」（skill_id={sid}）正文：\n{body}"
         if steps:
             text += "\n步骤：" + " → ".join(str(x) for x in steps[:12])
         res = capability.skill_resources(sid)
@@ -232,19 +234,23 @@ def _handle_internal(
                 "resources": res, "message": text}
 
     if name == "read_skill_resource":
-        sid, rel = args.get("skill_id", ""), (args.get("path") or "").replace("\\", "/").strip()
-        skills_wl = set((agent or {}).get("skills") or [])
-        if skills_wl and sid not in skills_wl:
-            return {"type": "skill", "message": f"当前智能体未挂载 Skill：{sid}"}
-        s = capability.skill_body(sid)
+        from .. import agent_registry, skill_pkg
+        raw_sid, rel = (args.get("skill_id") or "").strip(), (args.get("path") or "").replace("\\", "/").strip()
+        s = capability.skill_body(raw_sid)
         if not s or (s.get("enabled") is not None and not s.get("enabled")):
-            return {"type": "skill", "message": f"未找到或已停用 Skill：{sid}"}
+            return {"type": "skill", "message": f"未找到或已停用 Skill：{raw_sid}"}
+        sid = s["skill_id"]
+        skills_mode = agent_registry.effective_mode(agent, "skills")
+        skills_wl = set((agent or {}).get("skills") or [])
+        if agent and skills_mode == "mounted" and sid not in skills_wl and s.get("name") not in skills_wl:
+            return {"type": "skill", "message": f"当前智能体未挂载 Skill：{sid}"}
         row = tool_repo.get_skill_source_path(sid)
-        if not row or not row.get("source_path"):
+        base_dir = skill_pkg.resolve_skill_dir(sid, s.get("name") or "", (row or {}).get("source_path") or "")
+        if base_dir is None:
             return {"type": "skill", "message": f"Skill {sid} 无资源目录（非文件导入）"}
         if not rel or rel.startswith("/") or ".." in rel.split("/") or ":" in rel:
             return {"type": "skill", "message": f"非法资源路径：{rel}"}
-        base = Path(row["source_path"]).parent.resolve()
+        base = base_dir.resolve()
         target = (base / rel).resolve()
         try:
             target.relative_to(base)
@@ -260,10 +266,30 @@ def _handle_internal(
                 "message": f"资源 {rel} 内容：\n{content}"}
 
     if name == "query_knowledge":
+        from .. import agent_registry
+        kmode, klibs = agent_registry.knowledge_scope(agent)
+        if kmode == "off":
+            return {"type": "knowledge", "groups": {},
+                    "message": (f"智能体「{(agent or {}).get('name', '')}」已关闭知识检索（rag_mode=off），"
+                                "当前不检索知识库。如需开启请在智能体配置中修改 rag_mode。")}
+        if kmode == "mounted" and not klibs:
+            return {"type": "knowledge", "groups": {},
+                    "message": (f"智能体「{(agent or {}).get('name', '')}」未挂载任何知识库，"
+                                "无法检索知识库。请在「工具与服务 → 智能体」为其挂载知识库或切换为全平台知识库。")}
         q = str(args.get("query") or "").strip()
-        if not q:   # 兼容旧口径：只给了 domain/part/stage
-            q = " ".join(str(args.get(k, "")) for k in ("domain", "part", "stage")).strip()
+        extra_dims = [str(args.get(k) or "").strip() for k in ("domain", "part", "stage")]
+        extra_dims = [x for x in extra_dims if x and x not in q]
+        if extra_dims:
+            q = (q + " " + " ".join(extra_dims)).strip()
         lib = str(args.get("library") or "").strip()
+        if lib and kmode == "mounted":
+            from ..knowledge import catalog
+            lid = catalog.resolve_library(lib)
+            allow = list(klibs or [])
+            if not lid or lid not in allow:
+                return {"type": "knowledge", "groups": {},
+                        "message": (f"当前智能体仅允许检索已挂载的知识库（{'、'.join(allow)}），"
+                                    f"无权检索「{lib}」。请留空 library 或从允许范围内选择。")}
         try:
             top_k = max(1, min(12, int(args.get("top_k") or 5)))
         except (TypeError, ValueError):
@@ -272,7 +298,8 @@ def _handle_internal(
             return {"type": "knowledge", "groups": {},
                     "message": "Error: query 不能为空——用自然语言描述要查的问题。"}
         text, groups = _knowledge_cached(
-            q or lib, limit=top_k, library=lib, session=session, fetcher=knowledge_fetcher,
+            q or lib, limit=top_k, agent=agent, library=lib,
+            session=session, fetcher=knowledge_fetcher, explicit=True,
         )
         if not groups:
             return {"type": "knowledge", "groups": {},
@@ -295,11 +322,19 @@ def _handle_internal(
 
     if name == "read_knowledge_entry":
         from ...repo import knowledge_repo
+        from .. import agent_registry
+        kmode, klibs = agent_registry.knowledge_scope(agent)
+        if kmode == "off" or (kmode == "mounted" and not klibs):
+            return {"type": "knowledge", "groups": {},
+                    "message": "当前智能体无权读取知识库条目（未挂载知识库或已关闭检索）。"}
         eid = str(args.get("entry_id") or "").strip()
         e = knowledge_repo.get_entry(eid) if eid else None
         if not e:
             return {"type": "knowledge", "groups": {},
                     "message": f"Error: 找不到知识条目 {eid}（id 取自 query_knowledge 回执）"}
+        if kmode == "mounted" and e.get("library_id") not in set(klibs or []):
+            return {"type": "knowledge", "groups": {},
+                    "message": f"当前智能体未挂载知识库 {e.get('library_id', '')}，无权读取条目 {eid}。"}
         body = (e.get("summary") or e.get("content") or "").strip()
         head = (f"条目「{e.get('title', '')}」（entry_id={eid}，"
                 f"库 {e.get('library_id', '')}，领域 {e.get('domain') or '未标注'}）")
@@ -320,6 +355,11 @@ def _handle_internal(
 
     if name == "read_knowledge_chunk":
         from ...repo import knowledge_repo
+        from .. import agent_registry
+        kmode, klibs = agent_registry.knowledge_scope(agent)
+        if kmode == "off" or (kmode == "mounted" and not klibs):
+            return {"type": "knowledge", "groups": {},
+                    "message": "当前智能体无权读取知识库原文（未挂载知识库或已关闭检索）。"}
         raw_cid = args.get("chunk_id")
         try:
             cid = int(raw_cid) if raw_cid is not None else 0
@@ -336,6 +376,11 @@ def _handle_internal(
         if not rows:
             return {"type": "knowledge", "groups": {},
                     "message": f"Error: 找不到原文段 chunk_id={cid}"}
+        if kmode == "mounted":
+            allow_set = set(klibs or [])
+            if any((r.get("library_id") or "") not in allow_set for r in rows):
+                return {"type": "knowledge", "groups": {},
+                        "message": f"当前智能体未挂载该原文所属知识库，无权读取 chunk_id={cid}。"}
         from ..knowledge import catalog
         names = catalog.library_names_map()
         segs = []
