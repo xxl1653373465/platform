@@ -144,10 +144,10 @@ async function openSkillExplorer(skillId, skillAll) {
         <div class="pf-mini" style="margin-top:4px">触发：${esc(s.trigger || '—')}${s.description ? ' · ' + esc(s.description) : ''}</div>
       </div>
       <div class="pf-row" style="flex:0 0 auto;gap:6px">
-        ${canCfg ? `<button type="button" class="btn tiny" id="sk-exp-new-file">＋ 新建文件</button>
-          <button type="button" class="btn tiny primary" id="sk-exp-add">＋ 上传补充文件</button>
-          <input type="file" id="sk-exp-file-in" multiple hidden>
-          <input type="file" id="sk-exp-dir-in" webkitdirectory directory multiple hidden>` : ''}
+        <button type="button" class="btn tiny" id="sk-exp-new-file">＋ 新建文件</button>
+        <button type="button" class="btn tiny primary" id="sk-exp-add">＋ 上传补充文件</button>
+        <input type="file" id="sk-exp-file-in" multiple hidden>
+        <input type="file" id="sk-exp-dir-in" webkitdirectory directory multiple hidden>
         <button type="button" class="btn tiny" data-x>关闭</button>
       </div>
     </div>
@@ -169,10 +169,10 @@ async function openSkillExplorer(skillId, skillAll) {
             <button type="button" class="btn tiny on" id="sk-mode-prev">渲染预览</button>
             <button type="button" class="btn tiny" id="sk-mode-raw">源码</button>
             <button type="button" class="btn tiny" id="sk-copy">复制</button>
-            ${canCfg ? `<button type="button" class="btn tiny primary" id="sk-edit-btn">编辑</button>
-              <button type="button" class="btn tiny primary" id="sk-save-btn" hidden>保存 (Ctrl+S)</button>
-              <button type="button" class="btn tiny" id="sk-cancel-btn" hidden>取消</button>
-              <button type="button" class="btn tiny ghost" id="sk-del-btn" style="color:#d93025">删除</button>` : ''}
+            <button type="button" class="btn tiny primary" id="sk-edit-btn">编辑</button>
+            <button type="button" class="btn tiny primary" id="sk-save-btn" hidden>保存 (Ctrl+S)</button>
+            <button type="button" class="btn tiny" id="sk-cancel-btn" hidden>取消</button>
+            <button type="button" class="btn tiny ghost" id="sk-del-btn" style="color:#d93025">删除</button>
           </div>
         </div>
         <div class="sk-view-body" id="sk-view-body"><div class="pf-empty">正在读取文件内容…</div></div>
@@ -210,8 +210,10 @@ async function openSkillExplorer(skillId, skillAll) {
     if (saveBtn) saveBtn.hidden = !editMode;
     if (cancelBtn) cancelBtn.hidden = !editMode;
     if (delBtn) {
-      delBtn.hidden = editMode || isEntry;
-      delBtn.title = isEntry ? '主文件 SKILL.md 不可删除' : `删除文件 ${activePath}`;
+      delBtn.hidden = editMode;
+      delBtn.disabled = isEntry;
+      delBtn.style.opacity = isEntry ? '.45' : '';
+      delBtn.title = isEntry ? '主文件 SKILL.md（或唯一文件）不可删除' : `删除文件 ${activePath}`;
     }
     if (!editMode) {
       const usePreview = isMd && viewMode === 'preview';
@@ -330,7 +332,19 @@ async function openSkillExplorer(skillId, skillAll) {
     try { await navigator.clipboard.writeText(cur.content || ''); toast('已复制到剪贴板', 'ok'); }
     catch { toast('复制失败', 'err'); }
   });
-  editBtn?.addEventListener('click', () => {
+  const ensureAdmin = async () => {
+    if (can('config')) return true;
+    if (!await confirmBox('需要平台管理员权限', '当前身份无编辑/删除 Skill 文件权限，是否立即切换为「平台管理员」？')) return false;
+    try {
+      await post('/users/switch', { user_id: 'u-admin' });
+      toast('已切换为平台管理员，正在刷新…', 'ok');
+      location.reload();
+    } catch (e) { toast(esc(e.message), 'err'); }
+    return false;
+  };
+
+  editBtn?.addEventListener('click', async () => {
+    if (!await ensureAdmin()) return;
     const cur = fileCache.get(activePath);
     if (!cur) return;
     editMode = true;
@@ -346,7 +360,8 @@ async function openSkillExplorer(skillId, skillAll) {
     renderFileContent(fileCache.get(activePath));
   });
   delBtn?.addEventListener('click', async () => {
-    if (activePath === 'SKILL.md') { toast('主文件 SKILL.md 不可删除', 'warn'); return; }
+    if (!await ensureAdmin()) return;
+    if (activePath === 'SKILL.md' || flatFiles.length <= 1) { toast('主文件 SKILL.md 不可删除', 'warn'); return; }
     if (!await confirmBox('删除文件', `确定删除「${activePath}」？删除后不可撤销，智能体下一轮即不可见。`)) return;
     try {
       const d = await del(`/skills/${encodeURIComponent(skillId)}/files?path=${encodeURIComponent(activePath)}`);
@@ -363,7 +378,8 @@ async function openSkillExplorer(skillId, skillAll) {
       toast('删除失败：' + esc(e.message), 'err');
     }
   });
-  m.el.querySelector('#sk-exp-new-file')?.addEventListener('click', () => {
+  m.el.querySelector('#sk-exp-new-file')?.addEventListener('click', async () => {
+    if (!await ensureAdmin()) return;
     const sub = modal(`<h3>在「${esc(s.name)}」中新建文件</h3>
       <div class="pf-form" style="margin-top:8px">
         <label class="pf-field" style="grid-column:1/-1"><b>相对路径（支持子目录，如 references/guide.md）</b>
@@ -428,7 +444,8 @@ async function openSkillExplorer(skillId, skillAll) {
     }
   };
   if (addBtn && addFileIn) {
-    addBtn.onclick = () => {
+    addBtn.onclick = async () => {
+      if (!await ensureAdmin()) return;
       const sub = modal(`<h3>向「${esc(s.name)}」上传补充文件</h3>
         <div class="pf-sub" style="margin-top:6px">支持直接追加单个/多个文档（.md/.txt/.json/.yaml/.py 等）、整个子目录文件夹或 .zip 压缩包；同名文件会覆盖更新。</div>
         <div class="pf-actions" style="margin-top:12px;justify-content:flex-start">
