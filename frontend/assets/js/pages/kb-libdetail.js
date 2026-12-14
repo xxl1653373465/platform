@@ -76,8 +76,11 @@ export async function openLibDetail(libId,tab){
     const q=R.querySelector('#vq').value.trim(); if(!q) return;
     const out=R.querySelector('#vq-result'); out.innerHTML='<div class="pf-empty">检索并生成回答中…</div>';
     try{ const d=await post('/knowledge/qa',{library_ids:[libId],query:q,top_k:6});
-      out.innerHTML=`<div class="pf-sec" style="padding:12px;background:#f8fbff"><div class="pf-between"><b>回答</b>${d.model?chip(d.model,'info'):chip('仅检索（LLM 不可用）','warn')}</div>
-        <div class="pf-sub" style="margin-top:6px;white-space:pre-wrap">${esc(d.answer)}</div></div>
+      const llmDown=!!(d.llm_error||(d.degraded||[]).includes('llm_unavailable'));
+      const badge=d.model?chip(d.model,'info'):(llmDown?chip('仅检索（LLM 调用失败）','warn'):chip('未命中文档','gray'));
+      const errNote=llmDown&&d.llm_error?`<div class="pf-mini" style="margin-top:6px;color:#b42318">LLM 报错详情：${esc(d.llm_error)}</div>`:'';
+      out.innerHTML=`<div class="pf-sec" style="padding:12px;background:#f8fbff"><div class="pf-between"><b>回答</b>${badge}</div>
+        <div class="pf-sub" style="margin-top:6px;white-space:pre-wrap">${esc(d.answer)}</div>${errNote}</div>
         ${d.sources.length?`<div class="pf-mini" style="margin-top:8px">来源：</div>`+d.sources.map((s,i)=>`<div class="pf-src">[${i+1}] <b>${esc(s.library_name)}</b>${s.domain?'（'+esc(s.domain)+'）':''} · 相似 ${s.score} · ${esc(s.text.slice(0,120))}</div>`).join(''):'<div class="pf-mini" style="margin-top:6px">无检索命中</div>'}`;
     }catch(e){ out.innerHTML=esc(e.message); }
   };

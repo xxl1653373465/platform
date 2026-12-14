@@ -21,12 +21,18 @@ def _normalize_endpoint(endpoint: str, transport: str = "sse") -> str:
         if os.environ.get("ALLOW_MCP_STDIO", "") != "1":
             raise err("VALIDATION_ERROR", "默认禁止注册/调用 stdio MCP 命令（需管理员配置 ALLOW_MCP_STDIO=1）")
         return endpoint
+    # 便捷简写：纯端口号（如 5656）→ http://127.0.0.1:5656；无协议头的 host:port → 补 http://
+    if endpoint.isdigit() and 1 <= int(endpoint) <= 65535:
+        endpoint = f"http://127.0.0.1:{endpoint}"
+    elif "://" not in endpoint and ":" in endpoint:
+        endpoint = "http://" + endpoint
     parsed = urlparse(endpoint)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise err("VALIDATION_ERROR", f"非法 MCP 端点地址（仅支持 http/https）：{endpoint}")
+        raise err("VALIDATION_ERROR", f"非法 MCP 端点地址（支持端口号、IP:端口 或 http/https）：{endpoint}")
     if endpoint.endswith("/sse") or endpoint.endswith("/mcp"):
         return endpoint
-    return endpoint + ("/sse" if transport == "sse" else "/mcp")
+    tr = "http" if transport == "http" else "sse"
+    return endpoint + ("/sse" if tr == "sse" else "/mcp")
 
 
 def _plain(value: Any, depth: int = 0) -> Any:
@@ -149,33 +155,53 @@ def call_tool(name: str, args: dict | None = None, endpoint: str | None = None,
 
 
 def probe_tools(endpoint: str, transport: str = "sse", auth: str = "none", token: str = "") -> dict:
-    """只探测 MCP 工具清单与连通性，不写数据库（供 /mcp/clients/{cid}/test 使用）。"""
-    ep = _normalize_endpoint(endpoint, transport)
+    """只探测 MCP 工具清单与连通性，不写数据库（供试连预览与 /mcp/clients/{cid}/test 使用）。
+
+    transport='auto' 时自动按 SSE → Streamable HTTP（或已显式带 /mcp 时反序）依次探测，
+    返回最终探测成功的 transport 与规范化 endpoint。
+    """
     started = time.time()
-    try:
-        tools = list_tools(ep, transport, auth=auth, token=token)
-        status = "connected"
-        error = ""
-    except Exception as exc:
-        tools = []
-        status = "error"
-        error = str(exc)
-    return {"endpoint": ep, "transport": transport, "status": status,
-            "tools_count": len(tools), "tools": tools, "error": error,
+    raw_ep = (endpoint or "").strip().rstrip("/")
+    if transport == "auto":
+        order = ("http", "sse") if raw_ep.endswith("/mcp") else ("sse", "http")
+    else:
+        order = (transport,)
+
+    last_ep = ""
+    last_tr = order[0]
+    last_err = ""
+    for tr in order:
+        # 切换探测协议时，把上一轮自动拼接的 /sse 或 /mcp 剥掉再拼新协议
+        candidate = raw_ep
+        if transport == "auto" and candidate.endswith(("/sse", "/mcp")):
+            if not ((tr == "sse" and candidate.endswith("/sse")) or (tr == "http" and candidate.endswith("/mcp"))):
+                candidate = candidate.rsplit("/", 1)[0]
+        ep = _normalize_endpoint(candidate, tr)
+        last_ep, last_tr = ep, tr
+        try:
+            tools = list_tools(ep, tr, auth=auth, token=token)
+            return {"endpoint": ep, "transport": tr, "status": "connected",
+                    "tools_count": len(tools), "tools": tools, "error": "",
+                    "latency_ms": int((time.time() - started) * 1000)}
+        except Exception as exc:
+            last_err = str(exc)
+    return {"endpoint": last_ep, "transport": last_tr, "status": "error",
+            "tools_count": 0, "tools": [], "error": last_err,
             "latency_ms": int((time.time() - started) * 1000)}
 
 
 def register_client(name: str, endpoint: str, transport: str = "sse", auth: str = "none", token: str = "") -> dict:
     res = probe_tools(endpoint, transport, auth=auth, token=token)
     ep = res["endpoint"]
+    real_tr = res["transport"]
     tools = res["tools"]
     status = res["status"]
     error = res["error"]
     cid = uid("mc-")
-    tool_repo.insert_client(cid, name, ep, transport, auth, token, status,
+    tool_repo.insert_client(cid, name, ep, real_tr, auth, token, status,
                             json.dumps(tools, ensure_ascii=False), error, len(tools))
     tool_repo.insert_log("info" if status == "connected" else "error",
-                         f"注册 MCP 客户端 {name} -> {ep}：{status}，发现 {len(tools)} 个工具 {error}")
-    return {"client_id": cid, "name": name, "endpoint": ep, "transport": transport,
+                         f"注册 MCP 客户端 {name} -> {ep}（{real_tr}）：{status}，发现 {len(tools)} 个工具 {error}")
+    return {"client_id": cid, "name": name, "endpoint": ep, "transport": real_tr,
             "status": status, "tools_count": len(tools), "tools": tools,
             "error": error, "latency_ms": res["latency_ms"]}

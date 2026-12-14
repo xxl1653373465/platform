@@ -17,6 +17,88 @@ def _emit(lib, file_id, step, percent, error=None):
                                        "percent": percent, "error": error}, producer="KnowledgeIngest")
 
 
+def _parse_xlsx(path: Path) -> str:
+    """标准库解析 .xlsx（不依赖 openpyxl）：提取所有工作表的单元格文本，按行拼接。"""
+    import xml.etree.ElementTree as ET
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            root = ET.fromstring(z.read("xl/sharedStrings.xml"))
+            for si in root.findall(f"{ns}si"):
+                shared.append("".join(t.text or "" for t in si.iter(f"{ns}t")).strip())
+        # 解析工作表名称 → 目标路径映射
+        sheets: list[tuple[str, str]] = []
+        if "xl/workbook.xml" in names and "xl/_rels/workbook.xml.rels" in names:
+            rels_root = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+            rid_map = {
+                rel.attrib.get("Id", ""): rel.attrib.get("Target", "").lstrip("/")
+                for rel in rels_root
+            }
+            wb_root = ET.fromstring(z.read("xl/workbook.xml"))
+            for sh in wb_root.findall(f".//{ns}sheet"):
+                sname = sh.attrib.get("name") or "Sheet"
+                rid = sh.attrib.get(f"{rel_ns}id") or ""
+                tgt = rid_map.get(rid, "")
+                if tgt and not tgt.startswith("xl/"):
+                    tgt = "xl/" + tgt
+                if tgt in names:
+                    sheets.append((sname, tgt))
+        if not sheets:
+            sheets = [(Path(n).stem, n) for n in sorted(names)
+                      if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")]
+        blocks: list[str] = []
+        for sname, spath in sheets:
+            sroot = ET.fromstring(z.read(spath))
+            row_lines: list[str] = []
+            headers: list[str] = []
+            for row in sroot.findall(f".//{ns}sheetData/{ns}row"):
+                vals: list[str] = []
+                for c in row.findall(f"{ns}c"):
+                    ctype = c.attrib.get("t", "")
+                    v_el = c.find(f"{ns}v")
+                    val = ""
+                    if ctype == "s" and v_el is not None and v_el.text:
+                        idx = int(v_el.text)
+                        val = shared[idx] if 0 <= idx < len(shared) else ""
+                    elif ctype == "inlineStr":
+                        val = "".join(t.text or "" for t in c.iter(f"{ns}t")).strip()
+                    elif v_el is not None and v_el.text:
+                        val = v_el.text.strip()
+                    if val:
+                        vals.append(val)
+                if not vals:
+                    continue
+                if not headers and len(vals) >= 2:
+                    headers = vals
+                    row_lines.append("｜".join(vals))
+                else:
+                    row_lines.append("｜".join(vals))
+            if row_lines:
+                blocks.append(f"## 工作表：{sname}\n" + "\n".join(row_lines))
+        return "\n\n".join(blocks)
+
+
+def _parse_pptx(path: Path) -> str:
+    """标准库解析 .pptx：按幻灯片顺序提取文本。"""
+    import xml.etree.ElementTree as ET
+    a_ns = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    with zipfile.ZipFile(path) as z:
+        slides = sorted(
+            (n for n in z.namelist() if re.match(r"^ppt/slides/slide\d+\.xml$", n)),
+            key=lambda s: int(re.search(r"\d+", s).group(0)),  # type: ignore[union-attr]
+        )
+        blocks: list[str] = []
+        for idx, sp in enumerate(slides, 1):
+            root = ET.fromstring(z.read(sp))
+            texts = [t.text.strip() for t in root.iter(f"{a_ns}t") if t.text and t.text.strip()]
+            if texts:
+                blocks.append(f"## 幻灯片 {idx}\n" + "\n".join(texts))
+        return "\n\n".join(blocks)
+
+
 def parse_file(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix == ".pdf":
@@ -24,15 +106,19 @@ def parse_file(path: Path) -> str:
         reader = PdfReader(str(path))
         return "\n".join((p.extract_text() or "") for p in reader.pages)
     if suffix == ".docx":
-        try:
-            with zipfile.ZipFile(path) as z:
-                xml = z.read("word/document.xml").decode("utf-8", errors="ignore")
-            xml = re.sub(r"</w:p>", "\n", xml)
-            return re.sub(r"<[^>]+>", "", xml)
-        except Exception:
-            pass
+        with zipfile.ZipFile(path) as z:
+            xml = z.read("word/document.xml").decode("utf-8", errors="ignore")
+        xml = re.sub(r"</w:p>", "\n", xml)
+        return re.sub(r"<[^>]+>", "", xml)
+    if suffix == ".xlsx":
+        return _parse_xlsx(path)
+    if suffix == ".pptx":
+        return _parse_pptx(path)
     raw = path.read_bytes()
-    for enc in ("utf-8", "utf-8-sig", "gbk", "latin-1"):
+    # 拒绝二进制文件落入 latin-1 乱码切块（如未支持的 .xls/.doc/压缩包）
+    if b"\x00" in raw[:4096]:
+        raise ValueError(f"不支持的二进制文件格式（{suffix or '无扩展名'}），请转为 .pdf / .docx / .xlsx / .pptx / .md / .txt 后上传")
+    for enc in ("utf-8", "utf-8-sig", "gb18030", "gbk"):
         try:
             return raw.decode(enc)
         except Exception:

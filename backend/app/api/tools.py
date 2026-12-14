@@ -95,6 +95,25 @@ def ai_write(body: dict, request: Request):
         raise err("LLM_UNAVAILABLE", f"AI 帮写失败：{exc}") from exc
 
 
+@router.post("/mcp/clients/probe")
+def probe_client(body: dict, request: Request):
+    """注册前试连探测：输入端口号 / IP:端口 / URL 即可先扫描连通性与工具数，不落库。"""
+    cu = current_user(request)
+    require(cu, "config")
+    r = mcp_bridge.probe_tools(
+        body.get("endpoint", ""),
+        body.get("transport", "auto"),
+        body.get("auth", "none"),
+        body.get("token", ""),
+    )
+    preview = [t.get("name", "") for t in (r.get("tools") or [])[:15] if isinstance(t, dict)]
+    return {
+        "status": r["status"], "endpoint": r["endpoint"], "transport": r["transport"],
+        "tools_count": r["tools_count"], "tools_preview": preview,
+        "latency_ms": r["latency_ms"], "error": r["error"],
+    }
+
+
 @router.post("/mcp/clients")
 def register_client(body: dict, request: Request):
     cu = current_user(request)
@@ -150,9 +169,11 @@ def clients(request: Request):
         except Exception:
             off = set()
         r["disabled_tools"] = sorted(off)
+        from ..services.agent.tool_exec import is_readonly
         for t in r["tools"]:
             if isinstance(t, dict):
                 t["enabled"] = 0 if t.get("name") in off else 1
+                t["readonly"] = bool(is_readonly(t.get("name") or ""))
         r["tools_enabled"] = sum(1 for t in r["tools"] if isinstance(t, dict) and t.get("enabled"))
     return {"items": rows}
 
@@ -233,7 +254,7 @@ def edit_client(cid: str, body: dict, request: Request):
 
 @router.post("/mcp/clients/{cid}/tools/toggle")
 def toggle_client_tool(cid: str, body: dict, request: Request):
-    """v3.24 #70 单个远程工具启停（原型 data-client-tool 同口径）。
+    """单个或批量远程工具启停（兼容单工具 name 与批量 names 数组）。
 
     停用只写 disabled_tools_json 名单，不动 discovered_tools_json（发现结果保留），
     因此重新启用不需要再连一次服务端。capability.list_remote_tools 按名单剔除，
@@ -244,20 +265,29 @@ def toggle_client_tool(cid: str, body: dict, request: Request):
     c = tool_repo.get_client(cid)
     if not c:
         raise err("NOT_FOUND", "客户端不存在")
-    name = (body.get("name") or "").strip()
-    if not name:
-        raise err("VALIDATION_ERROR", "缺少工具名 name")
+    raw_names = body.get("names")
+    if isinstance(raw_names, list) and raw_names:
+        names = [str(x).strip() for x in raw_names if str(x).strip()]
+    else:
+        one_name = (body.get("name") or "").strip()
+        names = [one_name] if one_name else []
+    if not names:
+        raise err("VALIDATION_ERROR", "缺少工具名 name 或 names")
     try:
         off = set(json.loads(c.get("disabled_tools_json") or "[]"))
     except Exception:
         off = set()
     on = body.get("enabled") not in (0, False, "0")
-    if on:
-        off.discard(name)
-    else:
-        off.add(name)
-    tool_repo.set_client_disabled_tools(cid, json.dumps(sorted(off), ensure_ascii=False))
-    return {"ok": True, "name": name, "enabled": 1 if on else 0, "disabled_count": len(off)}
+    for nm in names:
+        if on:
+            off.discard(nm)
+        else:
+            off.add(nm)
+    sorted_off = sorted(off)
+    tool_repo.set_client_disabled_tools(cid, json.dumps(sorted_off, ensure_ascii=False))
+    events.publish("mcp.client.changed", {"client_id": cid, "action": "tools_toggled"}, producer="MCPBridge")
+    return {"ok": True, "name": names[0], "names": names, "enabled": 1 if on else 0,
+            "disabled_count": len(sorted_off), "disabled_tools": sorted_off}
 
 
 @router.delete("/mcp/clients/{cid}")

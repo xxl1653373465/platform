@@ -80,36 +80,26 @@ export function groupHead(title,sub,btn){
 export const TR_LABEL={sse:'SSE',http:'Streamable HTTP',stdio:'stdio'};
 export const domLabel=d=>DOMAIN_LABEL[d]||d||'—';
 
-/* MCP 客户端卡片（原型 clientCard 同结构）：名称+状态+传输 / 描述 / 端点行 /
-   发现工具数 / 工具清单（可逐个启停、看参数）/ 右侧操作。 */
+/* MCP 客户端卡片：名称+状态+传输 / 描述 / 端点行 / 工具统计 + 宽屏双栏工具管理器入口 */
 export function clientCard(c){
   const on=c.status==='connected'&&c.enabled!==0;
   const st=c.enabled===0?chip('已停用','gray'):(c.status==='connected'?chip('已连接','green'):chip('连接失败','red'));
   const tools=c.tools||[];
-  const rows=tools.slice(0,60).map(t=>{
-    const nm=typeof t==='string'?t:(t.name||'');
-    const en=typeof t==='string'?1:(t.enabled!==0?1:0);
-    const key=c.client_id+':'+nm;
-    return `<div class="tool-row ${en?'':'locked'}">
-      <div><div class="tr-name">${esc(nm)}<span class="tr-state ${en?'ok':'off'}">${en?'已启用':'已停用'}</span></div>
-        ${typeof t==='object'&&t.description?`<div class="tr-d">${esc(String(t.description).slice(0,90))}</div>`:''}</div>
-      <div class="tr-r">
-        <label class="pf-row" style="gap:4px;font-size:10px"><input type="checkbox" data-ctool="${esc(key)}" ${en?'checked':''} data-gate="config"> 启用</label>
-        <button class="btn tiny" type="button" data-cschema="${esc(key)}">查看参数</button></div></div>`;
-  }).join('');
+  const enCnt=c.tools_enabled??tools.length;
+  const roCnt=tools.filter(t=>typeof t==='object'&&t.readonly).length;
   return `<div class="client-card ${on?'':'off'}" data-client-card="${esc(c.client_id)}" data-card-click="mc:${esc(c.client_id)}">
     <div class="client-head"><div style="min-width:0">
       <div class="client-name">${esc(c.name)}${st}${chip(TR_LABEL[c.transport]||c.transport||'—','gray')}</div>
       <div class="client-desc">${c.description?esc(c.description):'<span style="color:#a6b3c1">未填写描述</span>'}</div></div>
       <div class="client-actions">
-        <button class="btn tiny" type="button" data-test="${esc(c.client_id)}">重新连接</button>
+        ${tools.length?`<button class="btn tiny primary" type="button" data-mc-tools="${esc(c.client_id)}">管理工具 (${tools.length})</button>`:''}
+        <button class="btn tiny" type="button" data-test="${esc(c.client_id)}">重连扫描</button>
         <button class="btn tiny" type="button" data-gate="config" data-mc-edit="${esc(c.client_id)}">编辑</button>
         <button class="btn tiny" type="button" data-gate="config" data-mc-tags="${esc(c.client_id)}" data-nm="${esc(c.name)}">分类</button>
         <button class="btn tiny" type="button" data-gate="config" data-cstop="${esc(c.client_id)}">停止</button>
         <button class="btn tiny" type="button" data-gate="config" data-mc-del="${esc(c.client_id)}">删除</button></div></div>
     <div class="client-target">${esc(c.transport||'远程')} · ${esc(c.endpoint||'—')}${c.auth&&c.auth!=='none'?' · 鉴权 '+esc(c.auth):''} · 更新 ${esc(fmtTime(c.updated_at||c.created_at))}</div>
-    <div class="client-meta">${chip('发现 '+tools.length+' 个工具','blue')}${chip((c.tools_enabled??tools.length)+' 启用','gray')}${tagChips(c.facet_tags)}</div>
-    ${tools.length?`<details class="tl-details"><summary>展开工具清单（${tools.length}）</summary><div class="tool-list" style="margin-top:7px">${rows}${tools.length>60?`<div class="pf-mini">仅显示前 60 个，共 ${tools.length} 个</div>`:''}</div></details>`:''}
+    <div class="client-meta">${chip('发现 '+tools.length+' 个工具','blue')}<span data-mc-enabled-cnt="${esc(c.client_id)}">${chip(enCnt+' 启用','gray')}</span>${roCnt?chip(roCnt+' 只读','teal'):''}${tagChips(c.facet_tags)}</div>
   </div>`;
 }
 /* MCP 服务卡片（原型 mcp-row）：名称+发布态 / 端点 / 域+版本+工具数 / 发布·从该 MCP 新建工具·改分类·删除 */

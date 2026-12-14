@@ -162,10 +162,11 @@ def _anthropic(cfg: dict, messages: list[dict], api_model: str, temperature: flo
 def models() -> list[str]:
     """默认服务商的模型列表（兼容旧调用方；新代码用 llm_config.discover_models）。"""
     cfg = llm_config.resolve(None, kind="chat")
-    if not cfg["api_key"]:
+    if not cfg["api_key"] and cfg["base_url"].startswith("https://"):
         return []
     try:
-        r = sync_client().get(cfg["base_url"] + "/models", headers=llm_config.auth_headers(cfg), timeout=20)
+        r = sync_client().get(llm_config.build_models_url(cfg["base_url"]),
+                              headers=llm_config.auth_headers(cfg), timeout=20)
         r.raise_for_status()
         return [m["id"] for m in r.json().get("data", [])]
     except Exception:

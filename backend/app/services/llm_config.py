@@ -101,6 +101,10 @@ def redact_provider(row: dict) -> dict:
     """api_key 脱敏：任何读出路径都不允许明文外泄。"""
     out = dict(row)
     out["api_key"] = MASK if row.get("api_key") else ""
+    try:
+        out["headers"] = json.loads(row.get("headers_json") or "{}")
+    except Exception:
+        out["headers"] = {}
     return out
 
 
@@ -132,6 +136,55 @@ def build_chat_url(base_url: str) -> str:
     return base + "/chat/completions"
 
 
+def build_models_url(base_url: str) -> str:
+    """智能拼接 /models 发现端点（兼容完整端点、/v1 基址、裸主机）。"""
+    base = (base_url or "").rstrip("/")
+    if base.endswith("/models"):
+        return base
+    for suf in ("/chat/completions", "/embeddings", "/embed", "/rerank"):
+        if base.endswith(suf):
+            base = base[:-len(suf)].rstrip("/")
+            break
+    if "/v1" not in base and "/api" not in base:
+        base += "/v1"
+    return base + "/models"
+
+
+def build_embed_url(base_url: str) -> str:
+    """智能拼接向量化端点：兼容完整端点（/embeddings、TEI /embed、Ollama /api/embed(s)）、/v1 基址与裸主机。"""
+    base = (base_url or "").rstrip("/")
+    for suf in ("/embeddings", "/embed", "/api/embed", "/api/embeddings"):
+        if base.endswith(suf):
+            return base
+    if "/v1" not in base:
+        base += "/v1"
+    return base + "/embeddings"
+
+
+def build_rerank_url(base_url: str) -> str:
+    """智能拼接重排端点：兼容完整端点（/rerank、DashScope text-rerank、/score）、/v1 基址与裸主机。"""
+    base = (base_url or "").rstrip("/")
+    for suf in ("/rerank", "/text-rerank", "/score"):
+        if base.endswith(suf):
+            return base
+    return base + "/rerank"
+
+
+def _alt_v1_url(url: str, leaf: str) -> str | None:
+    """在 /v1/<leaf> 与 /<leaf> 之间生成备用地址，抹平 vLLM/TEI/网关版本路径差异。"""
+    if url.endswith(f"/v1/{leaf}"):
+        return url[:-len(f"/v1/{leaf}")] + f"/{leaf}"
+    if url.endswith(f"/{leaf}") and f"/v1/{leaf}" not in url:
+        return url[:-len(f"/{leaf}")] + f"/v1/{leaf}"
+    return None
+
+
+def _normalize_vec(vec: list) -> list[float]:
+    arr = [float(x) for x in vec]
+    norm = sum(x * x for x in arr) ** 0.5 or 1.0
+    return [float(x / norm) for x in arr]
+
+
 def clean_model(model: str, known_providers: tuple = ()) -> str:
     """去掉 provider/ 前缀，只把真正的 provider 名切掉（白名单判定）。
 
@@ -157,7 +210,7 @@ def discover_models(provider_id: str) -> list[str]:
            "api": p["api"], "headers": json.loads(p.get("headers_json") or "{}")}
     try:
         from ..core.http_pool import sync_client
-        r = sync_client().get(cfg["base_url"] + "/models", headers=auth_headers(cfg), timeout=20)
+        r = sync_client().get(build_models_url(cfg["base_url"]), headers=auth_headers(cfg), timeout=20)
         r.raise_for_status()
         return [m["id"] for m in r.json().get("data", [])]
     except Exception as exc:
@@ -192,20 +245,65 @@ def test_model(model_id: str) -> dict:
 
 
 # ---------------------------------------------------------------- 远程 embedding
-def embed_via_api(cfg: dict, text: str) -> list[float]:
-    """OpenAI 兼容 /embeddings；返回归一化向量。失败抛异常由调用方降级。"""
-    from ..core.http_pool import sync_client
-    r = sync_client().post(cfg["base_url"] + "/embeddings", headers=auth_headers(cfg),
-                           json={"model": cfg["model"], "input": text}, timeout=60)
+def _parse_embed_vectors(data, expected: int) -> list[list[float]] | None:
+    """统一解析 OpenAI / TEI / Ollama 多种 embedding 响应结构。"""
+    if isinstance(data, list) and data:
+        if isinstance(data[0], (int, float)):
+            return [_normalize_vec(data)]
+        if isinstance(data[0], list):
+            return [_normalize_vec(v) for v in data]
+    if isinstance(data, dict):
+        if isinstance(data.get("data"), list) and data["data"]:
+            rows = sorted(data["data"], key=lambda x: x.get("index", 0))
+            if all(isinstance(it, dict) and isinstance(it.get("embedding"), list) for it in rows):
+                return [_normalize_vec(it["embedding"]) for it in rows]
+        if isinstance(data.get("embeddings"), list) and data["embeddings"]:
+            return [_normalize_vec(v) for v in data["embeddings"]]
+        if isinstance(data.get("embedding"), list) and expected == 1:
+            return [_normalize_vec(data["embedding"])]
+    return None
+
+
+def _post_embed(cli, cfg: dict, items: list[str]) -> list[list[float]]:
+    """发送一批 embedding 请求：自动适配 OpenAI/vLLM、TEI(/embed) 与 Ollama(/api/embed(s))。"""
+    url = build_embed_url(cfg["base_url"])
+    hdrs = auth_headers(cfg)
+    if url.endswith("/api/embeddings"):
+        if len(items) != 1:
+            return [_post_embed(cli, cfg, [t])[0] for t in items]
+        r = cli.post(url, headers=hdrs, json={"model": cfg["model"], "prompt": items[0]}, timeout=60)
+    elif url.endswith("/api/embed"):
+        r = cli.post(url, headers=hdrs, json={"model": cfg["model"], "input": items if len(items) > 1 else items[0]}, timeout=60)
+    elif url.endswith("/embed"):
+        r = cli.post(url, headers=hdrs, json={"inputs": items if len(items) > 1 else items[0]}, timeout=60)
+    else:
+        payload_in = items if len(items) > 1 else items[0]
+        r = cli.post(url, headers=hdrs, json={"model": cfg["model"], "input": payload_in}, timeout=60)
+        # 裸主机指向 TEI 服务时，/v1/embeddings 可能 404/422 → 自动回退尝试 TEI /embed
+        if r.status_code in (404, 422):
+            base_no_v1 = cfg["base_url"].rstrip("/")
+            if base_no_v1.endswith("/v1"):
+                base_no_v1 = base_no_v1[:-3].rstrip("/")
+            r_tei = cli.post(base_no_v1 + "/embed", headers=hdrs,
+                             json={"inputs": payload_in}, timeout=60)
+            if r_tei.status_code < 400:
+                r = r_tei
     if r.status_code >= 400:
         raise err("LLM_UNAVAILABLE", f"embedding HTTP {r.status_code}: {r.text[:300]}")
-    vec = r.json()["data"][0]["embedding"]
-    norm = sum(x * x for x in vec) ** 0.5 or 1.0
-    return [float(x / norm) for x in vec]
+    vecs = _parse_embed_vectors(r.json(), len(items))
+    if not vecs or len(vecs) != len(items):
+        raise err("LLM_UNAVAILABLE", f"embedding 响应格式异常：{r.text[:300]}")
+    return vecs
+
+
+def embed_via_api(cfg: dict, text: str) -> list[float]:
+    """多协议远程 embedding（OpenAI/vLLM/TEI/Ollama）；返回归一化向量。"""
+    from ..core.http_pool import sync_client
+    return _post_embed(sync_client(), cfg, [text])[0]
 
 
 def embed_batch_via_api(cfg: dict, texts: list[str], batch_size: int = 16) -> list[list[float]]:
-    """OpenAI 兼容批量 /embeddings（复用长连接，按 batch_size 切片发送，遇网关不支持数组时自动降级单条）。"""
+    """多协议批量 embedding（复用长连接，按 batch_size 切片发送，遇网关不支持数组时自动降级单条）。"""
     if not texts:
         return []
     from ..core.http_pool import sync_client
@@ -213,69 +311,111 @@ def embed_batch_via_api(cfg: dict, texts: list[str], batch_size: int = 16) -> li
     out: list[list[float]] = []
     for start in range(0, len(texts), batch_size):
         chunk = texts[start:start + batch_size]
-        r = cli.post(cfg["base_url"] + "/embeddings", headers=auth_headers(cfg),
-                     json={"model": cfg["model"], "input": chunk}, timeout=60)
-        if r.status_code >= 400:
+        try:
+            out.extend(_post_embed(cli, cfg, chunk))
+        except Exception:
+            if len(chunk) == 1:
+                raise
             # 某些非标准网关不接受数组 input：退回逐条复用同一长连接
             for t in chunk:
-                out.append(embed_via_api(cfg, t))
-            continue
-        rows = sorted(r.json().get("data") or [], key=lambda x: x.get("index", 0))
-        if len(rows) != len(chunk):
-            for t in chunk:
-                out.append(embed_via_api(cfg, t))
-            continue
-        for item in rows:
-            vec = item["embedding"]
-            norm = sum(x * x for x in vec) ** 0.5 or 1.0
-            out.append([float(x / norm) for x in vec])
+                out.extend(_post_embed(cli, cfg, [t]))
     return out
 
 
 # ---------------------------------------------------------------- 远程 reranker
-def rerank_via_api(cfg: dict, query_text: str, documents: list[str], top_n: int | None = None) -> list[dict]:
-    """调用 Reranker 模型（兼容 Jina/Cohere/TEI/vLLM 等 /rerank 接口）。
-
-    请求体：{model, query, documents, top_n}
-    返回：[{index, relevance_score}] 按分数降序。
-    内网部署的 bge-reranker / gte-reranker 等通常走 TEI /rerank 或 OpenAI 兼容 /rerank。
-    """
-    from ..core.http_pool import sync_client
-    body: dict = {"model": cfg["model"], "query": query_text, "documents": documents}
-    if top_n:
-        body["top_n"] = top_n
-    r = sync_client().post(cfg["base_url"] + "/rerank", headers=auth_headers(cfg), json=body, timeout=60)
-    if r.status_code >= 400:
-        raise err("LLM_UNAVAILABLE", f"rerank HTTP {r.status_code}: {r.text[:300]}")
-    data = r.json()
-    # 兼容两种响应格式：{results:[...]} 或 {data:[...]}
-    results = data.get("results") or data.get("data") or []
-    out = [{"index": item.get("index", i), "relevance_score": float(item.get("relevance_score", item.get("score", 0)))}
-           for i, item in enumerate(results)]
+def _parse_rerank_items(data) -> list[dict]:
+    """统一解析 Cohere/Jina/vLLM（{results/data}）、TEI（顶层 list）与 DashScope（{output:{results}}）。"""
+    if isinstance(data, list):
+        results = data
+    elif isinstance(data, dict):
+        raw_out = data.get("output")
+        out_obj = raw_out if isinstance(raw_out, dict) else {}
+        results = data.get("results") or data.get("data") or out_obj.get("results") or []
+    else:
+        results = []
+    out = [
+        {"index": int(item.get("index", i)),
+         "relevance_score": float(item.get("relevance_score", item.get("score", 0)))}
+        for i, item in enumerate(results) if isinstance(item, dict)
+    ]
     out.sort(key=lambda x: -x["relevance_score"])
     return out
 
 
+def rerank_via_api(cfg: dict, query_text: str, documents: list[str], top_n: int | None = None) -> list[dict]:
+    """多协议 Reranker（兼容 Cohere/Jina/vLLM/Xinference、HuggingFace TEI 与 DashScope 原生接口）。
+
+    返回：[{index, relevance_score}] 按分数降序。
+    """
+    from ..core.http_pool import sync_client
+    cli = sync_client()
+    hdrs = auth_headers(cfg)
+    url = build_rerank_url(cfg["base_url"])
+
+    # 1) 阿里云 DashScope 原生 text-rerank 协议
+    if "dashscope" in url.lower() and "text-rerank" in url.lower():
+        body: dict = {
+            "model": cfg["model"],
+            "input": {"query": query_text, "documents": documents},
+            "parameters": {"return_documents": False, "top_n": top_n or len(documents)},
+        }
+        r = cli.post(url, headers=hdrs, json=body, timeout=60)
+        if r.status_code >= 400:
+            raise err("LLM_UNAVAILABLE", f"rerank HTTP {r.status_code}: {r.text[:300]}")
+        return _parse_rerank_items(r.json())
+
+    # 2) 标准 Cohere / Jina / vLLM / Xinference /rerank（404 时自动在 /rerank ↔ /v1/rerank 之间切换重试）
+    body = {"model": cfg["model"], "query": query_text, "documents": documents}
+    if top_n:
+        body["top_n"] = top_n
+    r = cli.post(url, headers=hdrs, json=body, timeout=60)
+    if r.status_code == 404:
+        alt = _alt_v1_url(url, "rerank")
+        if alt:
+            r2 = cli.post(alt, headers=hdrs, json=body, timeout=60)
+            if r2.status_code != 404:
+                r, url = r2, alt
+
+    # 3) TEI /rerank 协议自动兜底（TEI 要求 {query, texts} 而非 documents，标准请求会返 422/400）
+    if r.status_code in (400, 422):
+        tei_body: dict = {"query": query_text, "texts": documents, "truncate": True}
+        r_tei = cli.post(url, headers=hdrs, json=tei_body, timeout=60)
+        if r_tei.status_code < 400:
+            r = r_tei
+
+    if r.status_code >= 400:
+        raise err("LLM_UNAVAILABLE", f"rerank HTTP {r.status_code}: {r.text[:300]}")
+    out = _parse_rerank_items(r.json())
+    return out[:top_n] if top_n else out
+
+
 # ---------------------------------------------------------------- 写操作（供 API 层）
 def save_provider(body: dict, provider_id: str | None = None) -> str:
-    api = body.get("api", "openai-chat")
-    if api not in SUPPORTED_APIS:
-        raise err("VALIDATION_ERROR", f"不支持的协议：{api}（可选 {'/'.join(SUPPORTED_APIS)}）")
-    if not body.get("base_url"):
-        raise err("VALIDATION_ERROR", "base_url 必填")
-    headers = body.get("headers") or {}
-    if not isinstance(headers, dict):
-        raise err("VALIDATION_ERROR", "headers 必须是对象")
     pid = provider_id or uid("lp-")
     old = llm_repo.get_provider_row(pid) if provider_id else None
     if provider_id and not old:
         raise err("NOT_FOUND", "服务商不存在")
-    # 脱敏还原：前端回传 ******** 表示「不改 key」
-    key = body.get("api_key", "")
-    if key == MASK:
+    api = body.get("api") or (old["api"] if old else "openai-chat")
+    if api not in SUPPORTED_APIS:
+        raise err("VALIDATION_ERROR", f"不支持的协议：{api}（可选 {'/'.join(SUPPORTED_APIS)}）")
+    raw_url = body.get("base_url") if "base_url" in body else (old["base_url"] if old else "")
+    if not raw_url:
+        raise err("VALIDATION_ERROR", "base_url 必填")
+    if "headers" in body:
+        headers = body.get("headers") or {}
+        if not isinstance(headers, dict):
+            raise err("VALIDATION_ERROR", "headers 必须是对象")
+        headers_json = json.dumps(headers, ensure_ascii=False)
+    else:
+        headers_json = (old.get("headers_json") if old else None) or "{}"
+    # 脱敏还原：前端回传 ******** 或 PATCH 未传 api_key 时保留库中真值
+    if "api_key" in body:
+        key = body.get("api_key", "")
+        if key == MASK:
+            key = old["api_key"] if old else ""
+    else:
         key = old["api_key"] if old else ""
-    headers_json = json.dumps(headers, ensure_ascii=False)
-    base_url = body["base_url"].rstrip("/")
+    base_url = str(raw_url).rstrip("/")
     with transaction():
         if old:
             llm_repo.update_provider(pid, body.get("name", old["name"]), base_url, key, api,

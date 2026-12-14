@@ -518,12 +518,13 @@ def vector_status():
 
 @router.post("/knowledge/qa")
 def knowledge_qa(body: KnowledgeQARequest, request: Request):
-    """知识库测试问答（RAG）：检索片段 → LLM 依据片段作答 → 返回答案+引用。
+    """知识库测试问答（RAG）：双通道检索（正文段 + 结构化条目）→ LLM 依据片段作答 → 返回答案+引用。
 
     与 /vector/query 的边界：query 只返回检索片段（调试检索质量），
     qa 在其上补一步「根据用户问题和返回内容生成回答」，并附来源库名，
     供知识库页「测试」页签直接对话验证。
     """
+    import re as _re
     data = body.model_dump(exclude_unset=True, by_alias=True)
     cu = current_user(request)
     require(cu, "knowledge_read")
@@ -531,17 +532,46 @@ def knowledge_qa(body: KnowledgeQARequest, request: Request):
     if not question:
         raise err("VALIDATION_ERROR", "query 不能为空")
     libs = data.get("library_ids") or None
-    rag = retrieve.hybrid(question, libs, int(data.get("top_k", 6)))
+    top_k = int(data.get("top_k", 6))
+    rag = retrieve.hybrid(question, libs, top_k)
     # 库 id → 名称/领域：引用要让用户知道「来自哪个库」
     lib_rows = knowledge_repo.library_names()
     lib_map = {r["library_id"]: r for r in lib_rows}
+    def _clean(s: str) -> str:
+        return _re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", s or "").strip()
+
     sources = [{"chunk_id": i["chunk_id"], "library_id": i["library_id"],
                 "library_name": (lib_map.get(i["library_id"]) or {}).get("name", i["library_id"]),
                 "domain": (lib_map.get(i["library_id"]) or {}).get("domain", ""),
-                "score": i["score"], "text": i["text"][:220]} for i in rag["items"]]
+                "score": i["score"], "text": _clean(i["text"])[:320]} for i in rag["items"]]
+    # 兜底条目通道：覆盖 10 个只有种子条目（vectors=0）的知识库，避免测试问答恒为空
+    if len(sources) < 2:
+        try:
+            from ..services.knowledge import facets
+            kr = facets.resolve_for(query_text=question, library_ids=libs, limit=top_k)
+            for grp in (kr.get("groups") or {}).values():
+                for e in grp:
+                    lid = e.get("library_id") or ""
+                    body_txt = _clean(f"{e.get('title', '')}：{e.get('summary') or e.get('content') or ''}")
+                    if not body_txt:
+                        continue
+                    sources.append({
+                        "chunk_id": e.get("entry_id") or "",
+                        "library_id": lid,
+                        "library_name": (lib_map.get(lid) or {}).get("name", lid),
+                        "domain": (lib_map.get(lid) or {}).get("domain", ""),
+                        "score": round(float(e.get("match_score") or 1), 3),
+                        "text": body_txt[:320],
+                    })
+                    if len(sources) >= top_k:
+                        break
+                if len(sources) >= top_k:
+                    break
+        except Exception:
+            pass
     if not sources:
         return {"answer": "知识库中没有检索到与该问题相关的内容。请先上传文档入库，或换个问法。",
-                "sources": [], "degraded": rag["degraded"], "model": None}
+                "sources": [], "degraded": rag["degraded"], "model": None, "no_hit": True}
     ctx = "\n".join(f"[{n+1}]（{s['library_name']}）{s['text']}" for n, s in enumerate(sources))
     prompt = ("你是知识库测试助手。仅依据下面的检索片段回答用户问题，"
               "句末用 [n] 标注依据；片段覆盖不到的部分明确说「知识库未涵盖」，不要编造。\n\n"
@@ -550,12 +580,14 @@ def knowledge_qa(body: KnowledgeQARequest, request: Request):
     try:
         r = llm.chat([{"role": "user", "content": prompt}],
                      model_id=data.get("model_id") or None,
-                     temperature=0.2, max_tokens=900, timeout=90)
-        return {"answer": r["content"], "sources": sources, "degraded": rag["degraded"],
+                     temperature=0.2, max_tokens=2048, timeout=90)
+        ans = (r.get("content") or "").strip() or "（模型未返回正文，请检查模型配置或重试）"
+        return {"answer": ans, "sources": sources, "degraded": rag["degraded"],
                 "model": r.get("label") or r.get("model"), "latency_ms": r.get("latency_ms")}
     except Exception as exc:
         # LLM 不可用时降级：直接给检索片段，测试检索链路仍然可用
+        err_msg = getattr(exc, "message", None) or str(exc)
         return {"answer": "（LLM 不可用，仅展示检索片段）\n" + "\n".join(
                     f"[{n+1}] {s['text']}" for n, s in enumerate(sources)),
                 "sources": sources, "degraded": rag["degraded"] + ["llm_unavailable"],
-                "model": None, "llm_error": str(exc)}
+                "model": None, "llm_error": err_msg}

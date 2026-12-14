@@ -12,18 +12,28 @@ export function makeLlm({root,providers,llmModels}){
         toast('已切换','ok');location.reload(); }catch(e){toast(esc(e.message),'err')}});
     /* ===== 大模型配置中心 ===== */
     const llmOut=root.querySelector('#llm-out');
+    const parseHeadersInput=(raw)=>{
+      const s=(raw||'').trim();
+      if(!s) return {};
+      let obj;
+      try{ obj=JSON.parse(s); }catch{ throw new Error('自定义 Headers 必须是合法 JSON 对象，如 {"X-Token":"abc"}'); }
+      if(!obj || typeof obj!=='object' || Array.isArray(obj)) throw new Error('自定义 Headers 必须是 JSON 对象');
+      return obj;
+    };
     /* ＋新增服务商 / ＋新增模型（大模型配置不参与统一分类：它是连接配置，不是知识对象） */
     root.querySelector('#lp-new')?.addEventListener('click',()=>{
       const m=modal(`<h3>新增服务商</h3><div class="pf-form" style="margin-top:8px">
-        <label class="pf-field" style="grid-column:1/-1"><b>名称</b><input class="pf-input" id="lp-name" placeholder="如：本地 vLLM / 内网网关"></label>
-        <label class="pf-field" style="grid-column:1/-1"><b>Base URL</b><input class="pf-input" id="lp-url" placeholder="http://127.0.0.1:8000/v1"></label>
-        <label class="pf-field"><b>协议</b><select class="pf-select" id="lp-api"><option value="openai-chat">OpenAI 兼容</option><option value="anthropic-messages">Anthropic</option></select></label>
-        <label class="pf-field"><b>API Key（可空）</b><input class="pf-input" id="lp-key" type="password" placeholder="本地 vLLM 可留空"></label></div>
+        <label class="pf-field" style="grid-column:1/-1"><b>名称</b><input class="pf-input" id="lp-name" placeholder="如：内网 vLLM / TEI / Ollama / 百炼"></label>
+        <label class="pf-field" style="grid-column:1/-1"><b>Base URL</b><input class="pf-input" id="lp-url" placeholder="http://10.0.0.5:8000 或 http://10.0.0.5:8000/v1（自动补全，也支持 TEI/DashScope 完整端点）"></label>
+        <label class="pf-field"><b>协议</b><select class="pf-select" id="lp-api"><option value="openai-chat">OpenAI 兼容（含 vLLM / SGLang / Ollama / TEI）</option><option value="anthropic-messages">Anthropic</option></select></label>
+        <label class="pf-field"><b>API Key（可空）</b><input class="pf-input" id="lp-key" type="password" placeholder="内网 vLLM / TEI 可留空"></label>
+        <label class="pf-field" style="grid-column:1/-1"><b>自定义请求头 Headers（JSON，可空）</b><textarea class="pf-textarea pf-mono" id="lp-headers" rows="2" placeholder='内网网关额外鉴权头，如 {"X-Gateway-Token": "..."}'></textarea></label></div>
         <div class="pf-actions" style="justify-content:flex-end;margin-top:10px"><button class="btn" data-x>取消</button><button class="btn primary" data-ok>保存服务商</button></div>`,{wide:true});
       m.el.querySelector('[data-x]').onclick=m.close;
       m.el.querySelector('[data-ok]').onclick=async()=>{try{
+        const headers=parseHeadersInput(m.el.querySelector('#lp-headers').value);
         await post('/llm/providers',{name:m.el.querySelector('#lp-name').value,base_url:m.el.querySelector('#lp-url').value,
-          api:m.el.querySelector('#lp-api').value,api_key:m.el.querySelector('#lp-key').value});
+          api:m.el.querySelector('#lp-api').value,api_key:m.el.querySelector('#lp-key').value,headers});
         m.close();toast('服务商已保存','ok');location.reload();}catch(e){toast(esc(e.message),'err')}};
     });
     root.querySelector('#lm-new')?.addEventListener('click',()=>{
@@ -43,16 +53,19 @@ export function makeLlm({root,providers,llmModels}){
     });
     root.querySelectorAll('[data-lp-edit]').forEach(b=>b.onclick=async()=>{
       const p=providers.find(x=>x.provider_id===b.dataset.lpEdit)||{};
+      const hdrStr=p.headers&&Object.keys(p.headers).length?JSON.stringify(p.headers,null,2):'';
       const m=modal(`<h3>编辑服务商</h3><div class="pf-form">
         <label class="pf-field" style="grid-column:1/-1"><b>名称</b><input class="pf-input" id="ep-name" value="${esc(p.name||'')}"></label>
         <label class="pf-field" style="grid-column:1/-1"><b>Base URL</b><input class="pf-input" id="ep-url" value="${esc(p.base_url||'')}"></label>
         <label class="pf-field"><b>协议</b><select class="pf-select" id="ep-api"><option value="openai-chat" ${p.api==='openai-chat'?'selected':''}>OpenAI 兼容</option><option value="anthropic-messages" ${p.api==='anthropic-messages'?'selected':''}>Anthropic</option></select></label>
-        <label class="pf-field"><b>API Key（********=不改）</b><input class="pf-input" id="ep-key" value="${esc(p.api_key||'')}"></label></div>
+        <label class="pf-field"><b>API Key（********=不改）</b><input class="pf-input" id="ep-key" value="${esc(p.api_key||'')}"></label>
+        <label class="pf-field" style="grid-column:1/-1"><b>自定义请求头 Headers（JSON，可空）</b><textarea class="pf-textarea pf-mono" id="ep-headers" rows="2" placeholder='{"X-Gateway-Token": "..."}'>${esc(hdrStr)}</textarea></label></div>
         <div class="pf-actions" style="justify-content:flex-end"><button class="btn" data-x>取消</button><button class="btn primary" data-ok>保存</button></div>`);
       m.el.querySelector('[data-x]').onclick=m.close;
       m.el.querySelector('[data-ok]').onclick=async()=>{try{
+        const headers=parseHeadersInput(m.el.querySelector('#ep-headers').value);
         await patch('/llm/providers/'+p.provider_id,{name:m.el.querySelector('#ep-name').value,base_url:m.el.querySelector('#ep-url').value,
-          api:m.el.querySelector('#ep-api').value,api_key:m.el.querySelector('#ep-key').value});
+          api:m.el.querySelector('#ep-api').value,api_key:m.el.querySelector('#ep-key').value,headers});
         m.close();toast('已保存','ok');location.reload();}catch(e){toast(esc(e.message),'err')}};
     });
     root.querySelectorAll('[data-lp-del]').forEach(b=>b.onclick=async()=>{
@@ -61,20 +74,36 @@ export function makeLlm({root,providers,llmModels}){
     root.querySelectorAll('[data-lp-discover]').forEach(b=>b.onclick=async()=>{
       llmOut.textContent='正在调服务商 /models 发现模型…';
       try{const d=await post('/llm/providers/'+b.dataset.lpDiscover+'/discover',{});
-        const m=modal(`<h3>发现 ${d.models.length} 个模型（勾选添加为对话模型）</h3>
-          <div style="max-height:320px;overflow:auto">${d.models.map((n,i)=>`<label class="pf-row" style="gap:6px;padding:3px 0"><input type="checkbox" data-dm="${esc(n)}" ${i<3?'checked':''}><span class="pf-mono pf-mini">${esc(n)}</span></label>`).join('')||'<div class="pf-empty">未发现模型</div>'}</div>
-          <div class="pf-actions" style="justify-content:flex-end"><button class="btn" data-x>取消</button><button class="btn primary" data-ok>添加所选</button></div>`,{wide:true});
+        const m=modal(`<h3>发现 ${d.models.length} 个模型</h3>
+          <div class="pf-row" style="margin:6px 0 8px"><span class="pf-mini">添加类型：</span>
+            <select class="pf-select" id="dm-kind" style="width:180px">
+              <option value="chat">对话（Chat）</option>
+              <option value="embedding">向量化（Embedding）</option>
+              <option value="reranker">精排（Reranker）</option>
+            </select></div>
+          <div style="max-height:300px;overflow:auto">${d.models.map((n,i)=>`<label class="pf-row" style="gap:6px;padding:3px 0"><input type="checkbox" data-dm="${esc(n)}" ${i<3?'checked':''}><span class="pf-mono pf-mini">${esc(n)}</span></label>`).join('')||'<div class="pf-empty">未发现模型</div>'}</div>
+          <div class="pf-actions" style="justify-content:flex-end;margin-top:10px"><button class="btn" data-x>取消</button><button class="btn primary" data-ok>添加所选</button></div>`,{wide:true});
         m.el.querySelector('[data-x]').onclick=m.close;
         m.el.querySelector('[data-ok]').onclick=async()=>{
           const sel=[...m.el.querySelectorAll('[data-dm]:checked')].map(x=>x.dataset.dm);
-          try{for(const n of sel){await post('/llm/models',{provider_id:b.dataset.lpDiscover,api_model:n,kind:'chat'});}
-            m.close();toast(`已添加 ${sel.length} 个模型`,'ok');location.reload();}catch(e){toast(esc(e.message),'err')}};
+          const kind=m.el.querySelector('#dm-kind')?.value||'chat';
+          try{for(const n of sel){await post('/llm/models',{provider_id:b.dataset.lpDiscover,api_model:n,kind});}
+            m.close();toast(`已添加 ${sel.length} 个 ${kind} 模型`,'ok');location.reload();}catch(e){toast(esc(e.message),'err')}};
         llmOut.textContent='';
       }catch(e){llmOut.innerHTML=chip('发现失败','bad')+' '+esc(e.message)}});
     root.querySelectorAll('[data-lm-test]').forEach(b=>b.onclick=async()=>{
       llmOut.textContent='连通性测试中…';
       try{const d=await post('/llm/models/'+b.dataset.lmTest+'/test',{});
-        llmOut.innerHTML=d.ok?chip('连通成功 '+d.latency_ms+'ms','ok')+' '+esc(d.reply||('向量维度 '+d.dimension))
+        let detail='';
+        if(d.ok){
+          if(d.kind==='embedding') detail='向量维度 '+d.dimension;
+          else if(d.kind==='reranker'){
+            const top=(d.scores||[])[0];
+            const sc=top&&typeof top.relevance_score==='number'?top.relevance_score.toFixed(4):'—';
+            detail=`重排 ${(d.scores||[]).length} 条，最高分 ${sc}`;
+          }else detail=d.reply||'';
+        }
+        llmOut.innerHTML=d.ok?chip('连通成功 '+d.latency_ms+'ms','ok')+' '+esc(detail)
           :chip('失败','bad')+' '+esc(d.error||'');
       }catch(e){llmOut.innerHTML=chip('失败','bad')+' '+esc(e.message)}});
     root.querySelectorAll('[data-lm-edit]').forEach(b=>b.onclick=async()=>{
