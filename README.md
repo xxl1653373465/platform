@@ -24,7 +24,7 @@ E:\气动\智能平台\platform\scripts\start_all.bat
 | 网格任务 | api/tasks.py、services/mesh_engine.py | 8 阶段 DAG、HITL、水位/质量闸门、失败卡、重试、产物 |
 | 脏几何 | api/mesh_ops.py、pages/defect.js | 11 类缺陷清单、方案执行、干净数模交接；模型未提供时返回 MODEL_MISSING |
 | 智能问答 | api/chat.py、services/llm.py、capture_judge.py | 真实 LLM + RRF RAG、可选模型、来源标注（知识库+记忆）、Enter 发送、智能沉淀（先判值不值）、5 秒提示卡 |
-| 智能体模式 | api/agent_mode.py、services/agent/*（9 模块） | LLM 工具调用循环：实时能力发现、分层计划、只读并行/写串行、规则反思、断点续跑；`POST /agent/run`(SSE)，与确定性引擎并存互不影响 |
+| 智能体模式 | api/agent_mode.py、services/agent/*（11 模块） | LLM 工具调用循环：实时能力发现、分层计划、只读并行/写串行、规则反思、断点续跑；`POST /agent/run`(SSE)，与确定性引擎并存互不影响 |
 | 大模型配置 | api/llm_admin.py、services/llm_config.py | 多服务商 Provider+Model 两级（OpenAI/Anthropic）、发现模型、测试、默认互斥、Key 脱敏；07「大模型」页签 |
 | 智能体注册表 | api/agent_registry.py、services/agent_registry.py | 可新增/分类（业务/功能）/挂工具与 Skill 白名单/启停删；总调度 call_agent 互调（深度上限 3）；07「智能体」页签 |
 | 知识库 | api/knowledge.py、services/knowledge/* | 新建库（选领域+向量模型）、上传→解析→分块→向量化→Milvus、FTS5+向量 RRF、RAG 问答测试、图谱领域过滤 |
@@ -49,6 +49,69 @@ E:\气动\智能平台\环境\03-Python运行时\runtime\python.exe E:\气动\�
 ## 双击启动
 
 直接双击 `scripts\start_all.bat`。脚本会自动定位工程与 Python 运行时、检查 8010、等待健康检查通过后打开浏览器；已运行时只打开浏览器，不会重复启动；失败时窗口停留并显示原因。
+
+## v3.54 功能增强（2026-12-14）· Skill 多文件包与目录树 + 对话体验修复 + 三路检索闭环与严格挂载隔离
+
+### 1. Skill 多文件上传与 IDE 式双栏目录树
+- 新增 `services/skill_pkg.py`：支持单/多文件、保留层级文件夹与 ZIP 安全解包，启动自动关联内置 Skill 目录包。
+- 新增 `POST /skills/upload` 与 `GET /skills/{id}/files`；前端提供上传预览与宽屏双栏目录树 / Markdown / 源码查看器。
+
+### 2. 会话切换防空白与智能自动滚动
+- `core.js` 改为按完整 `location.hash` 拦截过期渲染；`chat.js` 并行加载 + 20s 宽限期回放；`agent_mode.py` 中断/异常/仅工具调用场景的持久化兜底。
+- 新增智能自动跟随滚动与悬浮「↓ 回到底部」提示按钮；管道日志与深度思考区同步防抢滚。
+
+### 3. Skill / 知识库 / 记忆三路检索闭环
+- 提示词显式输出 `skill_id`，`read_skill` 支持 id/名称双兜底；修复中文 n-gram 与跨语言词根匹配及白名单截断顺序。
+- `query_knowledge` 透传 agent 与 `explicit=True`，区分显式白名单与启发式路由；`fts_probe` 真实生效，facets 包容 general 条目。
+- `agent_mode.py` 接入 `session_memory` 回写并扩充 CFD 参数正则；`memory_recall` 增补同义词与 `published_only` 分离；记忆预算提至 1200 并统一 `chat.py` 口径。
+
+### 4. 方案 A 三路严格挂载隔离（m008）
+- 新增 `m008_agent_mount_modes` 迁移（`tools_mode / skills_mode / knowledge_mode`）：新建默认「全部仅已挂载」（未挂=0），存量平滑迁移。
+- 全链路裁剪工具/Skill/知识库目录提示词与执行期权限（覆盖 `read_skill / query_knowledge / read_knowledge_entry / read_knowledge_chunk / chat.py`）。
+- 前端升级三标签统一挂载选择器：支持按 MCP 客户端整包一键勾选、只读快捷选与新建/编辑统一配置。
+
+## v3.53 体验优化（2026-12-13）· 智能体验与视觉升级 + 进行中会话断点续接修复
+
+### 前端智能体验与视觉质感
+- `chat.js`：接入 `reasoning_chunk` 可折叠深度思考卡、红色停止生成按钮（联动 `POST /agent/cancel/{sid}`）、文内 `[n]/(Mn)` 高亮可点击证据溯源抽屉、回答底部上下文行动芯片及工作台预填交接。
+- `flow-pipeline.js`：高频 CFD/平台工具中文业务语义映射、关键入参摘要与运行中节点实时秒表。
+- 新增 `copilot.js` 全局 AI 副驾驶侧滑抽屉（顶栏按钮 + Ctrl+K 呼出，自动感知页面/任务/服务上下文并提供快捷建议，支持流式思考与完整页交接）。
+- `workbench.js`：顶部新增自然语言智能指挥舱指令栏，替换原生 `prompt()` 驳回弹窗为自定义模态框。
+- `core.js / platform.css`：浅色/深色工程蓝图主题一键切换（localStorage 持久化）、骨架屏加载与全局 tabular-nums。
+
+### 进行中会话断点续接
+- `chat_runs.py`：为进行中会话新增事件缓冲（相邻 `text_chunk/reasoning_chunk` 自动合并）与线程安全实时订阅广播 `subscribe()/record_event()`。
+- `agent_mode.py / chat.py`：新增 `GET /api/v1/agent/stream/{sid}` 断点续接流端点，并在异常/取消/收尾路径确保广播 `agent.run.finished`。
+- `chat.js`：打开状态为「进行中」但本地 `_runs` 无登记的会话（刷新页面、从副驾驶跳入或跨页签）时，自动展示运行态与停止按钮，通过 `/agent/stream/{sid}` 重放缓冲事件并无缝续接实时流。
+
+### 回归证据
+ruff 0 / pyright 0、前端 ESM 36 模块 / 101 import / 578 符号 0 错误、`event_schema_check` 15/15、实机浏览器 0 报错、断点续接端到端通过。
+
+## v3.52 架构优化（2026-12-13）· 全栈架构与安全性能深度优化（Phase 1-4）
+
+### Phase 1 · 核心 Bug 止血与高危安全防线
+- 修复 `events.publish` seq 竞态、`services_mgr.restart` 端口缓存击穿与 FD 泄漏、`mesh_engine.retry` 取消标志与版本覆盖、`flow.py` cleanFiles 双重序列化、`tools(/test)` 误建测试客户端、`defect_store/m002` 事务与删除安全。
+- 修复 agent loop 原地改写 history 破坏 `_dirty_from` 游标、`context.py` 负预算切片、`llm_stream` 重试污染 `tool_states`、`chat_memory` 摘要缓存失效与 orphan tool 消息。
+- 补齐执行期工具白名单与只读约束、`call_agent` 调度权与递归深度校验、路径穿越守卫（`safe_segment/safe_path_under/ensure_under_any`）、禁用 `allow_pickle=True`、MCP token 脱敏与 stdio 限制、前端多处 XSS 转义与弹窗活体容器刷新修复。
+
+### Phase 2 · 并发异步与数据一致性加固
+- SSE `/events` 改纯异步 `async_wait_for_change`（0 线程池占用）；agent loop 同步 I/O 卸载 `asyncio.to_thread`；`mcp_bridge` 原生 async `acall_tool` + 真实超时 + token 透传 + 跨会话端点写锁。
+- `chat_runs` 会话级互斥锁（409 冲突保护）、取消回调与 `/agent/cancel/{sid}`、有界队列背压、删会话取消后台任务；子智能体 `sub_sid` 复用隔离、剩余预算裁剪与 usage 汇总。
+- 新增迁移 m007（`knowledge_entry.file_id` + 7 个复合热索引）；入库单事务+失败回滚、删条目级联清理、taxonomy 统一双写、`approvals.approve` 原子条件更新与 catalog 失效。
+
+### Phase 3 · 性能热点、N+1 消除与前端泄漏优化
+- 消除 facets（`tag_tree` 2 SQL / `facet_matrix` 4 SQL / `resolve_for` 5 SQL）、`chat/sessions` 窗口函数查询、capability 单次 `list_skills`、`agent_registry` 批量标签 N+1；graph 合并去重 refs、写真实 `schema_version`、Neo4j 锁与退避重连及删边同步。
+- 新增 `core/http_pool.py` 共享 httpx 连接池并接入 lifespan；`llm_config` 新增 `embed_batch_via_api` 批量向量化。
+- 前端 `flow-pipeline.js` 动态绑解全局指针监听 + `beginBatch/endBatch` 批量回放；`mesh.js` SSE 防抖单飞合并；`chat.js` 流式 AbortController 与事件缓冲上限；`kb-facets.js` 并发拉取。
+
+### Phase 4 · 架构治理与模块化收口
+- 补齐 `defect_ops / parts_ops` 22 个工作流写端点 `require(train)` 鉴权、文档上传大小/二进制校验、`CORS_ORIGINS` 环境变量支持与 `/api/v1/meta` 路径下发。
+- capability 提示词远程工具名去重（约减半 token）、`context.prune_messages_for_window` 早期工具回执折叠、`db.prune_old_records` 启动滚动归档。
+- `loop.py`（1320 → 814 行）拆分为 `loop_knowledge.py` 与 `loop_builtin.py`（100% 兼容导出）。
+- `mesh.js` 统一复用 `ui.js mdToHtml`、核心页面接入动态 `defaultPath` 替换硬编码绝对路径、`platform.css` 对齐 `.sidebar` 246px 宽度。
+
+### 回归证据
+ruff 0 / pyright 0、前端 ESM 35 模块 / 98 import / 561 符号 0 错误、专项 86/86、离线回归 390/390、8010 实时冒烟 128/128 PASS。
 
 ## v3.51 工程优化（2026-12-13）· 门禁转绿 + 目录缓存失效接线 + v3.50 离线回归 + Git 版本控制
 
