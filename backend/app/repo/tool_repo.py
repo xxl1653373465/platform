@@ -46,10 +46,10 @@ def set_tool_enabled(tool_id: str, enabled: int) -> None:
 
 
 def insert_tool(tid: str, label: str, domain: str, service_id: str,
-                description: str, schema_json: str) -> None:
-    execute("""INSERT INTO tool(tool_id,label,domain,mcp_service_id,enabled,description,schema_json,created_at)
-               VALUES(?,?,?,?,1,?,?,?)""",
-            (tid, label, domain, service_id, description, schema_json, now()))
+                description: str, schema_json: str, gs_function: str = "") -> None:
+    execute("""INSERT INTO tool(tool_id,label,domain,mcp_service_id,enabled,description,schema_json,gs_function,created_at)
+               VALUES(?,?,?,?,1,?,?,?,?)""",
+            (tid, label, domain, service_id, description, schema_json, gs_function or None, now()))
 
 
 def update_tool(tool_id: str, fields: dict) -> None:
@@ -123,9 +123,10 @@ def delete_client(cid: str) -> None:
 
 # ---------------------------------------------------------------- mcp_service
 
-def insert_service(sid: str, name: str, endpoint: str, domain: str, version: str) -> None:
-    execute("INSERT INTO mcp_service(service_id,name,endpoint,domain,version,status,created_at) VALUES(?,?,?,?,?,'draft',?)",
-            (sid, name, endpoint, domain, version, now()))
+def insert_service(sid: str, name: str, endpoint: str, domain: str, version: str,
+                   protocol: str = "mcp") -> None:
+    execute("INSERT INTO mcp_service(service_id,name,endpoint,domain,version,protocol,status,created_at) VALUES(?,?,?,?,?,?,'draft',?)",
+            (sid, name, endpoint, domain, version, protocol or "mcp", now()))
 
 
 def list_services() -> list[dict]:

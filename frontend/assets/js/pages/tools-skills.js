@@ -123,7 +123,12 @@ async function openSkillExplorer(skillId, skillAll) {
   let flatFiles = res.files || [];
   let activePath = (flatFiles.find(f => f.is_entry) || flatFiles[0] || {}).path || 'SKILL.md';
   let viewMode = 'preview'; // 'preview' | 'raw'
+  let editMode = false;
+  let editDraft = '';
+  let editDirty = false;
+  let pkgMutated = false;
   let filterKw = '';
+  const canCfg = can('config');
   const fileCache = new Map();
 
   const m = modal(`
@@ -138,8 +143,9 @@ async function openSkillExplorer(skillId, skillAll) {
         </div>
         <div class="pf-mini" style="margin-top:4px">触发：${esc(s.trigger || '—')}${s.description ? ' · ' + esc(s.description) : ''}</div>
       </div>
-      <div class="pf-row" style="flex:0 0 auto">
-        ${can('config') ? `<button type="button" class="btn tiny primary" id="sk-exp-add">＋ 上传补充文件</button>
+      <div class="pf-row" style="flex:0 0 auto;gap:6px">
+        ${canCfg ? `<button type="button" class="btn tiny" id="sk-exp-new-file">＋ 新建文件</button>
+          <button type="button" class="btn tiny primary" id="sk-exp-add">＋ 上传补充文件</button>
           <input type="file" id="sk-exp-file-in" multiple hidden>
           <input type="file" id="sk-exp-dir-in" webkitdirectory directory multiple hidden>` : ''}
         <button type="button" class="btn tiny" data-x>关闭</button>
@@ -153,16 +159,20 @@ async function openSkillExplorer(skillId, skillAll) {
           <input type="text" class="pf-input sk-tree-filter" id="sk-tree-filter" placeholder="筛选文件…">
         </div>
         <div class="sk-tree-list" id="sk-tree-list"></div>
-        ${res.source_path ? `<div class="sk-tree-foot pf-mono" title="${esc(res.source_path)}">${esc(res.source_path)}</div>` : ''}
+        <div class="sk-tree-foot pf-mono" id="sk-tree-foot" title="${esc(res.source_path || '')}">${esc(res.source_path || '')}</div>
       </aside>
       <section class="sk-view-pane">
         <div class="sk-view-bar">
           <div class="sk-view-crumb pf-mono" id="sk-view-crumb">${esc(activePath)}</div>
           <div class="sk-view-meta pf-mini" id="sk-view-meta"></div>
-          <div class="pf-row" style="gap:4px">
+          <div class="pf-row" style="gap:4px;flex-wrap:wrap">
             <button type="button" class="btn tiny on" id="sk-mode-prev">渲染预览</button>
             <button type="button" class="btn tiny" id="sk-mode-raw">源码</button>
             <button type="button" class="btn tiny" id="sk-copy">复制</button>
+            ${canCfg ? `<button type="button" class="btn tiny primary" id="sk-edit-btn">编辑</button>
+              <button type="button" class="btn tiny primary" id="sk-save-btn" hidden>保存 (Ctrl+S)</button>
+              <button type="button" class="btn tiny" id="sk-cancel-btn" hidden>取消</button>
+              <button type="button" class="btn tiny ghost" id="sk-del-btn" style="color:#d93025">删除</button>` : ''}
           </div>
         </div>
         <div class="sk-view-body" id="sk-view-body"><div class="pf-empty">正在读取文件内容…</div></div>
@@ -173,26 +183,75 @@ async function openSkillExplorer(skillId, skillAll) {
   if (modalBox) modalBox.classList.add('sk-explorer-modal');
 
   const treeListEl = m.el.querySelector('#sk-tree-list');
+  const treeFootEl = m.el.querySelector('#sk-tree-foot');
   const crumbEl = m.el.querySelector('#sk-view-crumb');
   const metaEl = m.el.querySelector('#sk-view-meta');
   const bodyEl = m.el.querySelector('#sk-view-body');
   const prevBtn = m.el.querySelector('#sk-mode-prev');
   const rawBtn = m.el.querySelector('#sk-mode-raw');
+  const copyBtn = m.el.querySelector('#sk-copy');
+  const editBtn = m.el.querySelector('#sk-edit-btn');
+  const saveBtn = m.el.querySelector('#sk-save-btn');
+  const cancelBtn = m.el.querySelector('#sk-cancel-btn');
+  const delBtn = m.el.querySelector('#sk-del-btn');
   const cntEl = m.el.querySelector('#sk-exp-cnt');
 
   const paintTree = () => {
     treeListEl.innerHTML = renderTreeNodes(treeData, activePath, filterKw);
   };
 
+  const syncBarButtons = (data) => {
+    const isMd = ((data && data.ext) || '').toLowerCase() === '.md';
+    const isEntry = activePath === 'SKILL.md' || flatFiles.length <= 1;
+    if (prevBtn) prevBtn.hidden = editMode || !isMd;
+    if (rawBtn) rawBtn.hidden = editMode;
+    if (copyBtn) copyBtn.hidden = editMode;
+    if (editBtn) editBtn.hidden = editMode;
+    if (saveBtn) saveBtn.hidden = !editMode;
+    if (cancelBtn) cancelBtn.hidden = !editMode;
+    if (delBtn) {
+      delBtn.hidden = editMode || isEntry;
+      delBtn.title = isEntry ? '主文件 SKILL.md 不可删除' : `删除文件 ${activePath}`;
+    }
+    if (!editMode) {
+      const usePreview = isMd && viewMode === 'preview';
+      prevBtn?.classList.toggle('primary', usePreview);
+      rawBtn?.classList.toggle('primary', !usePreview);
+    }
+  };
+
   const renderFileContent = (data) => {
     if (!data) return;
-    crumbEl.textContent = data.path || activePath;
-    metaEl.textContent = `${fmtBytes(data.size)} · ${data.lines || 0} 行`;
+    crumbEl.textContent = (data.path || activePath) + (editMode && editDirty ? ' *' : '');
+    const curText = editMode ? editDraft : (data.content || '');
+    const curLines = curText ? curText.split('\n').length : 0;
+    metaEl.textContent = editMode
+      ? `编辑中 · ${curLines} 行 · ${curText.length} 字`
+      : `${fmtBytes(data.size)} · ${data.lines || 0} 行`;
+    syncBarButtons(data);
+
+    if (editMode) {
+      bodyEl.innerHTML = `<textarea class="pf-textarea pf-mono" id="sk-edit-ta" style="width:100%;height:100%;min-height:420px;box-sizing:border-box;resize:none;border:0;border-radius:0;padding:14px;font-size:12.5px;line-height:1.65;background:#fcfdff"></textarea>`;
+      const ta = bodyEl.querySelector('#sk-edit-ta');
+      ta.value = editDraft;
+      ta.focus();
+      ta.addEventListener('input', () => {
+        editDraft = ta.value;
+        editDirty = editDraft !== (data.content || '');
+        crumbEl.textContent = (data.path || activePath) + (editDirty ? ' *' : '');
+        metaEl.textContent = `编辑中 · ${editDraft ? editDraft.split('\n').length : 0} 行 · ${editDraft.length} 字`;
+      });
+      ta.addEventListener('keydown', (ev) => {
+        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+          ev.preventDefault();
+          doSaveFile();
+        }
+      });
+      return;
+    }
+
     const isMd = (data.ext || '').toLowerCase() === '.md';
-    prevBtn.hidden = !isMd;
     const usePreview = isMd && viewMode === 'preview';
-    prevBtn.classList.toggle('primary', usePreview);
-    rawBtn.classList.toggle('primary', !usePreview);
     if (usePreview) {
       bodyEl.innerHTML = `<div class="sk-md-doc md">${mdToHtml(data.content || '')}</div>`;
     } else {
@@ -200,21 +259,58 @@ async function openSkillExplorer(skillId, skillAll) {
     }
   };
 
-  const openFile = async (relPath) => {
+  const doSaveFile = async () => {
+    if (!editMode) return;
+    if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '保存中…'; }
+    try {
+      const saved = await patch(`/skills/${encodeURIComponent(skillId)}/files/content`, {
+        path: activePath,
+        content: editDraft,
+      });
+      treeData = saved.tree || treeData;
+      flatFiles = saved.files || flatFiles;
+      if (cntEl) cntEl.textContent = `${flatFiles.length} 个文件`;
+      if (treeFootEl && saved.source_path) { treeFootEl.textContent = saved.source_path; treeFootEl.title = saved.source_path; }
+      fileCache.set(activePath, saved.file);
+      editMode = false;
+      editDirty = false;
+      pkgMutated = true;
+      paintTree();
+      renderFileContent(saved.file);
+      toast('文件已保存，智能体下一轮对话生效', 'ok');
+    } catch (e) {
+      toast('保存失败：' + esc(e.message), 'err');
+    } finally {
+      if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = '保存 (Ctrl+S)'; }
+    }
+  };
+
+  const openFile = async (relPath, enterEdit = false) => {
+    if (editMode && editDirty && relPath !== activePath) {
+      if (!await confirmBox('未保存的修改', `当前文件「${activePath}」有未保存修改，确定放弃并切换文件？`)) return;
+    }
+    editMode = false;
+    editDirty = false;
     activePath = relPath;
     paintTree();
-    if (fileCache.has(relPath)) {
-      renderFileContent(fileCache.get(relPath));
-      return;
+    let data = fileCache.get(relPath);
+    if (!data) {
+      bodyEl.innerHTML = '<div class="pf-empty">正在加载文件…</div>';
+      try {
+        data = await get(`/skills/${encodeURIComponent(skillId)}/resources/read?path=${encodeURIComponent(relPath)}`);
+        fileCache.set(relPath, data);
+      } catch (e) {
+        bodyEl.innerHTML = `<div class="pf-empty">读取失败：${esc(e.message)}</div>`;
+        return;
+      }
     }
-    bodyEl.innerHTML = '<div class="pf-empty">正在加载文件…</div>';
-    try {
-      const data = await get(`/skills/${encodeURIComponent(skillId)}/resources/read?path=${encodeURIComponent(relPath)}`);
-      fileCache.set(relPath, data);
-      if (activePath === relPath) renderFileContent(data);
-    } catch (e) {
-      bodyEl.innerHTML = `<div class="pf-empty">读取失败：${esc(e.message)}</div>`;
+    if (activePath !== relPath) return;
+    if (enterEdit && canCfg) {
+      editMode = true;
+      editDraft = data.content || '';
+      editDirty = false;
     }
+    renderFileContent(data);
   };
 
   treeListEl.addEventListener('click', (e) => {
@@ -228,13 +324,83 @@ async function openSkillExplorer(skillId, skillAll) {
   });
   prevBtn?.addEventListener('click', () => { viewMode = 'preview'; renderFileContent(fileCache.get(activePath)); });
   rawBtn?.addEventListener('click', () => { viewMode = 'raw'; renderFileContent(fileCache.get(activePath)); });
-  m.el.querySelector('#sk-copy')?.addEventListener('click', async () => {
+  copyBtn?.addEventListener('click', async () => {
     const cur = fileCache.get(activePath);
     if (!cur) return;
     try { await navigator.clipboard.writeText(cur.content || ''); toast('已复制到剪贴板', 'ok'); }
     catch { toast('复制失败', 'err'); }
   });
-  m.el.querySelector('[data-x]').onclick = m.close;
+  editBtn?.addEventListener('click', () => {
+    const cur = fileCache.get(activePath);
+    if (!cur) return;
+    editMode = true;
+    editDraft = cur.content || '';
+    editDirty = false;
+    renderFileContent(cur);
+  });
+  saveBtn?.addEventListener('click', doSaveFile);
+  cancelBtn?.addEventListener('click', async () => {
+    if (editDirty && !await confirmBox('放弃修改', '确定放弃当前未保存的修改？')) return;
+    editMode = false;
+    editDirty = false;
+    renderFileContent(fileCache.get(activePath));
+  });
+  delBtn?.addEventListener('click', async () => {
+    if (activePath === 'SKILL.md') { toast('主文件 SKILL.md 不可删除', 'warn'); return; }
+    if (!await confirmBox('删除文件', `确定删除「${activePath}」？删除后不可撤销，智能体下一轮即不可见。`)) return;
+    try {
+      const d = await del(`/skills/${encodeURIComponent(skillId)}/files?path=${encodeURIComponent(activePath)}`);
+      treeData = d.tree || [];
+      flatFiles = d.files || [];
+      fileCache.delete(activePath);
+      pkgMutated = true;
+      if (cntEl) cntEl.textContent = `${flatFiles.length} 个文件`;
+      if (treeFootEl && d.source_path) { treeFootEl.textContent = d.source_path; treeFootEl.title = d.source_path; }
+      toast(`已删除 ${activePath}`, 'ok');
+      const next = (flatFiles.find(f => f.is_entry) || flatFiles[0] || {}).path || 'SKILL.md';
+      openFile(next);
+    } catch (e) {
+      toast('删除失败：' + esc(e.message), 'err');
+    }
+  });
+  m.el.querySelector('#sk-exp-new-file')?.addEventListener('click', () => {
+    const sub = modal(`<h3>在「${esc(s.name)}」中新建文件</h3>
+      <div class="pf-form" style="margin-top:8px">
+        <label class="pf-field" style="grid-column:1/-1"><b>相对路径（支持子目录，如 references/guide.md）</b>
+          <input class="pf-input pf-mono" id="sk-nf-path" placeholder="references/new-doc.md"></label>
+      </div>
+      <div class="pf-mini" style="margin-top:6px">支持 .md / .txt / .json / .yaml / .py / .sh / .csv 等文本文件，创建后自动进入编辑模式。</div>
+      <div class="pf-actions" style="justify-content:flex-end;margin-top:10px">
+        <button type="button" class="btn" data-x>取消</button>
+        <button type="button" class="btn primary" id="sk-nf-ok">创建并编辑</button>
+      </div>`);
+    sub.el.querySelector('[data-x]').onclick = sub.close;
+    const inp = sub.el.querySelector('#sk-nf-path');
+    inp.focus();
+    sub.el.querySelector('#sk-nf-ok').onclick = async () => {
+      const rel = (inp.value || '').trim().replace(/\\/g, '/');
+      if (!rel) { toast('请输入文件路径', 'warn'); return; }
+      try {
+        const saved = await patch(`/skills/${encodeURIComponent(skillId)}/files/content`, { path: rel, content: '' });
+        sub.close();
+        treeData = saved.tree || treeData;
+        flatFiles = saved.files || flatFiles;
+        pkgMutated = true;
+        if (cntEl) cntEl.textContent = `${flatFiles.length} 个文件`;
+        if (treeFootEl && saved.source_path) { treeFootEl.textContent = saved.source_path; treeFootEl.title = saved.source_path; }
+        fileCache.set(rel, saved.file);
+        toast(`已创建 ${rel}`, 'ok');
+        openFile(rel, true);
+      } catch (e) { toast('创建失败：' + esc(e.message), 'err'); }
+    };
+  });
+  m.el.querySelector('[data-x]').onclick = async () => {
+    if (editMode && editDirty) {
+      if (!await confirmBox('未保存的修改', `文件「${activePath}」有未保存修改，确定直接关闭？`)) return;
+    }
+    m.close();
+    if (pkgMutated) rerender();
+  };
 
   /* 管理员直接在浏览器弹窗内补充上传文件/文件夹/ZIP */
   const addBtn = m.el.querySelector('#sk-exp-add');
@@ -252,6 +418,7 @@ async function openSkillExplorer(skillId, skillAll) {
       treeData = up.tree || [];
       flatFiles = up.files || [];
       fileCache.clear();
+      pkgMutated = true;
       if (cntEl) cntEl.textContent = `${flatFiles.length} 个文件`;
       toast(`已上传 ${up.uploaded} 个文件，共 ${up.total_files} 个文件`, 'ok');
       paintTree();

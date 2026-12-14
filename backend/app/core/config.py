@@ -22,6 +22,10 @@ GRIDSTAR_AGENT_ROOT = GS_ROOT / "GridStarAgent"
 GRIDSTAR_EXE = GS_ROOT / "GridStar" / "GridStar.exe"
 GRIDSTAR_MCP = os.environ.get("GRIDSTAR_MCP_ENDPOINT", "http://127.0.0.1:5656")
 GRIDSTAR_MCP_SSE = GRIDSTAR_MCP + "/sse"
+# 平台自有 MCP 薄封装（自 GridStarAgent/agent 移植）：由 services_mgr 拉起，
+# 不再依赖外部 GridStarAgent 工程。GridStarAgent 的 res/skills、res/demo 仍被引用，
+# 故 GRIDSTAR_AGENT_ROOT 保留。
+GRIDSTAR_MCP_DIR = BASE_DIR / "backend" / "gridstar_mcp"
 
 def _load_env_file() -> None:
     path = BASE_DIR / ".env"

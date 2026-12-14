@@ -34,7 +34,7 @@ export function svcCard(s){
       <button class="btn tiny ${conn?'':'primary'}" type="button" data-start="${s.service_id}" data-gate="config" ${planned||conn?'disabled':''}>启动</button>
       <button class="btn tiny" type="button" data-stop="${s.service_id}" data-gate="config" ${conn?'':'disabled'}>停止</button>
       <button class="btn tiny" type="button" data-restart="${s.service_id}" data-gate="config" ${dis}>重启</button>
-      <span class="grow"></span><a class="btn tiny ghost" href="#/governance?tab=monitor">监控</a></div>
+      <span class="grow"></span>${s.service_id==='gridstar'?'<button class="btn tiny ghost" type="button" id="runtime-cfg" data-gate="config" title="配置程序路径、后端 HTTP 地址与 MCP 端口">运行配置</button>':''}<a class="btn tiny ghost" href="#/governance?tab=monitor">监控</a></div>
   </div></article>`;
 }
 /* 可用性总览：四格总数 + 分域可用（原型 renderStats 同口径） */
@@ -64,7 +64,7 @@ export function availHTML(d){
    因为平台工具就是挂在 MCP 服务上的能力，放一起才是同一件事。 */
 export function tabs(a,counts){
   const c=counts||{};
-  return `<div class="pf-tabs">${[['services','MCP 服务'],['clients','MCP 客户端'],['skills','Skill'],['llm','大模型'],['agents','智能体']]
+  return `<div class="pf-tabs">${[['mcp','MCP 与工具'],['skills','Skill'],['llm','大模型'],['agents','智能体']]
     .map(x=>`<div class="pf-tab ${a===x[0]?'active':''}" data-tab="${x[0]}">${x[1]}${c[x[0]]!=null?`<span class="tb-count">${c[x[0]]}</span>`:''}</div>`).join('')}</div>`;
 }
 /* 分组标题：新增按钮统一放在各自分组标题最右侧（与知识库/记忆页同一处理） */
@@ -102,16 +102,21 @@ export function clientCard(c){
     <div class="client-meta">${chip('发现 '+tools.length+' 个工具','blue')}<span data-mc-enabled-cnt="${esc(c.client_id)}">${chip(enCnt+' 启用','gray')}</span>${roCnt?chip(roCnt+' 只读','teal'):''}${tagChips(c.facet_tags)}</div>
   </div>`;
 }
-/* MCP 服务卡片（原型 mcp-row）：名称+发布态 / 端点 / 域+版本+工具数 / 发布·从该 MCP 新建工具·改分类·删除 */
+/* MCP / HTTP 直调服务卡片：名称+发布态+协议+端口可达 / 后端端点 + 自动封装 MCP 地址 / 操作栏 */
 export function mcpCard(s){
   const pub=s.status==='published';
+  const isHttp=(s.protocol||'mcp')==='http-rpc';
+  const reach=s.reachable?chip('端口在线','green'):chip('端口未通','gray');
+  const gwPath=s.gateway_mcp_path||(`/mcp/${s.service_id}/mcp`);
+  const gwUrl=(typeof location!=='undefined'&&location.origin&&location.origin!=='null')?(location.origin+gwPath):gwPath;
   return `<div class="mcp-row" data-card-click="ms:${esc(s.service_id)}">
-    <div class="mh"><span class="mn">${esc(s.name)}</span>${pub?chip('已发布','green'):chip('草稿','amber')}</div>
-    <div class="me">${esc(s.endpoint||'—')}</div>
-    <div class="mm">${chip(domLabel(s.domain),'blue')}${chip('v'+(s.version||'1.0.0'),'gray')}${chip((s.tools_count||0)+' 个工具','gray')}${tagChips(s.facet_tags)}
+    <div class="mh"><span class="mn">${esc(s.name)}</span>${pub?chip('已发布','green'):chip('草稿','amber')}${isHttp?chip('HTTP 直调 + 动态MCP','teal'):chip('MCP','blue')}${reach}</div>
+    <div class="me"><span>后端：${esc(s.endpoint||'—')}</span>${pub?`<div class="pf-mini" style="margin-top:3px;display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span>标准 MCP：<code class="pf-mono">${esc(gwUrl)}</code></span><button class="btn tiny ghost" type="button" data-copy-mcp="${esc(gwUrl)}" style="padding:1px 6px">复制 MCP</button></div>`:''}</div>
+    <div class="mm">${chip(domLabel(s.domain),'blue')}${chip('v'+(s.version||'1.0.0'),'gray')}<span data-ms-cnt="${esc(s.service_id)}">${chip((s.tools_count||0)+' 个工具','gray')}</span>${tagChips(s.facet_tags)}
       <span class="grow"></span>
       ${pub?'':`<button class="btn tiny primary" type="button" data-gate="config" data-pub="${esc(s.service_id)}">发布服务</button>`}
-      <button class="btn tiny" type="button" data-gate="config" data-nt-from="${esc(s.service_id)}">从该 MCP 新建工具</button>
+      <button class="btn tiny ${pub?'primary':''}" type="button" data-ms-tools="${esc(s.service_id)}">管理工具 (${s.tools_count||0})</button>
+      <button class="btn tiny" type="button" data-gate="config" data-ms-sync="${esc(s.service_id)}">扫描同步</button>
       <button class="btn tiny" type="button" data-gate="config" data-ms-edit="${esc(s.service_id)}">编辑</button>
       <button class="btn tiny" type="button" data-gate="config" data-ms-tags="${esc(s.service_id)}" data-nm="${esc(s.name)}">改分类</button>
       <button class="btn tiny" type="button" data-gate="config" data-ms-del="${esc(s.service_id)}">删除</button></div></div>`;
@@ -155,16 +160,20 @@ export function agentCard(a,llmModels){
       <button class="btn tiny" type="button" data-gate="config" data-ag-toggle="${esc(a.agent_id)}" data-on="${a.enabled?0:1}">${a.enabled?'停用':'启用'}</button>
       ${a.builtin?'':`<button class="btn tiny" type="button" data-gate="config" data-ag-del="${esc(a.agent_id)}">删除</button>`}</div></div>`;
 }
-/* 平台工具卡片（原型 tool-row）：工具名+id+可用态 / 描述 / 分类 / 启停·参数·编辑·删除 */
+/* 平台工具卡片：工具名+id+可用态+后端来源 / 描述 / 分类 / 启停·测试·参数·编辑·删除 */
 export function toolCard(t){
   const ok=toolAvailable(t);
+  const protoChip=t.service_protocol==='http-rpc'?chip('HTTP直调','teal'):'';
+  const svcHint=t.service_endpoint?`${t.service_name||''} (${t.service_endpoint})`:domLabel(t.domain);
+  const pCnt=Object.keys((t.schema&&t.schema.properties)||{}).length;
   return `<div class="tool-row ${ok?'':'locked'}" data-card-click="nt:${esc(t.tool_id)}">
-    <div><div class="tr-name">${esc(t.label||t.tool_id)}<span class="tr-state ${ok?'ok':'off'}">${ok?'可用':'灰显'}</span></div>
+    <div><div class="tr-name">${esc(t.label||t.tool_id)}${protoChip}<span class="tr-state ${ok?'ok':'off'}">${ok?'可用':'灰显'}</span></div>
       <div class="tr-d">${esc(t.description||'')}</div>
       <div class="chips-wrap" style="margin-top:3px">${tagChips(t.facet_tags)}</div>
-      <div class="tr-m"><span>${esc(t.tool_id)}</span><span>${esc(domLabel(t.domain))}</span></div></div>
+      <div class="tr-m"><span>${esc(t.tool_id)}</span><span>参数 ${pCnt} 个</span><span>${esc(svcHint)}</span></div></div>
     <div class="tr-r">
       <button class="btn tiny" type="button" data-gate="config" data-toggle="${esc(t.tool_id)}">${t.enabled?'停用':'启用'}</button>
+      <button class="btn tiny primary" type="button" data-gate="config" data-tool-test="${esc(t.tool_id)}">测试</button>
       <button class="btn tiny" type="button" data-schema="${esc(t.tool_id)}">参数</button>
       <button class="btn tiny" type="button" data-gate="config" data-tool-edit="${esc(t.tool_id)}">编辑</button>
       <button class="btn tiny" type="button" data-gate="config" data-tool-del="${esc(t.tool_id)}">删除</button></div></div>`;
@@ -212,7 +221,7 @@ export const cardBox=(key,size,inner)=>`<div data-plist="${key}" data-psize="${s
    现在的口径（与原型 CFD.gate() 一致）：入口按钮**不标 data-gate、永远可点**，
    权限判定放在点击动作里 —— 有权限直接开新增弹窗，无权限弹「切换为管理员并新增」。
    实现见下面 mount() 里的 guardEntry()，一处代码覆盖全部入口，不改任何新增逻辑。 */
-export const ENTRY_IDS=['mc-new','mc-json','ms-new','nt-new','sk-new','sk-import-open','ag-new','lp-new','lm-new'];
+export const ENTRY_IDS=['mc-new','mc-json','ms-new','nt-new','nt-batch','sk-new','sk-import-open','ag-new','lp-new','lm-new'];
 
 /* 整卡可点主操作属性清单（Skill 卡片默认直接打开双栏文件浏览器）。 */
 export const EDIT_ATTR={mc:'data-mc-edit',ms:'data-ms-edit',sk:'data-sk-view',nt:'data-tool-edit',ag:'data-ag-edit',lp:'data-lp-edit',lm:'data-lm-edit'};

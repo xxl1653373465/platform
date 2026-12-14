@@ -6,7 +6,7 @@
 import {get,post,patch,del,esc,chip,statusChip,toast,modal,confirmBox,fmtTime,state,can,icon,mountListPagers,onCleanup} from '../core.js';
 import {mountPicker,tagChips,openEntityTags} from '../taxonomy.js';
 import {applyGates} from '../ui.js';
-import {svcCard,availHTML,tabs,groupHead,cardBox,clientCard,mcpCard,skillCard,agentCard,toolCard,providerCard,modelCard,ENTRY_IDS,EDIT_ATTR} from './tools-common.js';
+import {svcCard,availHTML,tabs,groupHead,cardBox,clientCard,mcpCard,skillCard,agentCard,providerCard,modelCard,ENTRY_IDS,EDIT_ATTR} from './tools-common.js';
 import {makeClients} from './tools-clients.js';
 import {makeServices} from './tools-services.js';
 import {makeSkills} from './tools-skills.js';
@@ -15,9 +15,9 @@ import {makeAgents} from './tools-agents.js';
 import {makePlatformTools} from './tools-platform.js';
 
 export default async function(q){
-  // 旧深链兼容：?tab=tools / ?tab=new 都落到 MCP 服务；?tab=caps 落到 MCP 客户端
-  const raw=q.tab||'services';
-  const active=(raw==='tools'||raw==='new')?'services':(raw==='caps'?'clients':raw);
+  // 旧深链兼容：?tab=services / ?tab=clients / ?tab=tools / ?tab=new / ?tab=caps 统一落到合并后的「MCP 与工具」页签
+  const raw=q.tab||'mcp';
+  const active=(raw==='tools'||raw==='new'||raw==='services'||raw==='clients'||raw==='caps')?'mcp':raw;
   const [sv,tools,clients,services,skills,logs]=await Promise.all([get('/services'),get('/tools'),get('/mcp/clients'),get('/mcp/services'),get('/skills'),get('/mcp/logs')]);
   state.services=sv.items;
   // 大模型配置中心 + 智能体注册表（独立 try：新模块异常不能拖垮整页）
@@ -29,8 +29,7 @@ export default async function(q){
   try{ skillAll=(await get('/skills?enabled_only=0')).items; }catch{ skillAll=skills.items; }
   const av=availHTML({tools:tools.items,services:services.items,skills:skillAll,svcs:sv.items});
   const html=`<div class="page-head"><div><div class="page-kicker"><i></i>07 · 知识与服务</div><h1 class="page-title">工具与服务</h1>
-    <p class="page-sub">三软件服务状态 → 工具/Skill/MCP 可用性 → 挂载给智能体</p></div>
-    <div class="head-tags">${chip(sv.connected+' / '+sv.items.length+' 服务已连接',sv.connected?'ok':'warn')}<button class="btn small primary" id="start-grid" data-gate="config">启动 GridStar</button></div></div>
+    <p class="page-sub">三软件服务状态 → 工具/Skill/MCP 可用性 → 挂载给智能体</p></div></div>
   <!-- v3.22 与原型 07 同构：左三软件服务大卡 + 右可用性总览 -->
   <div class="tool-hero">
     <section class="card" style="border-top:3px solid #2b7be4">
@@ -49,31 +48,25 @@ export default async function(q){
   </div>
   ${!can('config')?`<div class="pf-empty" style="margin-bottom:12px">当前身份「${esc(state.me?.name||'')}」无 MCP/工具配置权限：可浏览全部配置；新增 / 编辑 / 启停 / 删除需平台管理员。<div style="margin-top:8px"><button class="btn small primary" type="button" id="tl-switch-admin">切换为管理员</button></div></div>`:''}
   <div class="pf-between" style="align-items:flex-end;gap:10px">
-    <div style="flex:1 1 auto;min-width:0">${tabs(active,{services:services.items.length,clients:clients.items.length,skills:skills.items.length,llm:llmModels.length,agents:agentList.filter(a=>a.enabled).length})}</div>
+    <div style="flex:1 1 auto;min-width:0">${tabs(active,{mcp:services.items.length+clients.items.length,skills:skills.items.length,llm:llmModels.length,agents:agentList.filter(a=>a.enabled).length})}</div>
     <div class="pf-row" style="flex:0 0 auto;padding-bottom:14px">
       <a class="btn small" href="#/governance?tab=monitor">服务监控 →</a>
       <button class="btn small" type="button" id="cap-probe" title="查看智能体当前能发现哪些能力（调试用）">能力自检</button>
     </div>
   </div>
-  <div class="pf-pane ${active==='clients'?'active':''}" data-pane="clients">
-    ${groupHead('MCP 客户端','注册外部 MCP 服务端并发现其工具；连接后远程工具立刻进入智能体可用能力清单。',
-      '<button class="btn small primary" id="mc-new">＋ 新增 MCP 客户端</button><button class="btn small" id="mc-json">粘贴 mcpServers JSON</button>')}
-    <section class="pf-sec"><div class="pf-between"><h3>已注册 MCP 客户端</h3><span class="pf-mini">${clients.items.length} 个</span></div>
-    ${cardBox('tl-clients',6,clients.items.map(clientCard).join('')||'<div class="pf-empty">尚未注册客户端；GridStarAgent 在 5656。点本组标题右侧「＋ 新增 MCP 客户端」。</div>')}
-    <div class="pf-mini" style="margin-top:8px">连接日志：</div><div class="pf-feed" style="margin-top:5px">${logs.items.slice(0,8).map(l=>`<div class="pf-evt"><span class="sq">${esc(fmtTime(l.ts))}</span><span class="ty">${esc(l.level)}</span><span>${esc(l.message)}</span></div>`).join('')}</div></section></div>
-  <div class="pf-pane ${active==='services'?'active':''}" data-pane="services">
-    ${groupHead('MCP 服务（服务端）','把平台能力发布成 MCP 服务；草稿不可被工具引用，发布后才能挂工具。',
-      '<button class="btn small primary" id="ms-new">＋ 新建 MCP 服务</button>')}
-    <section class="pf-sec">${cardBox('tl-services',8,services.items.map(mcpCard).join('')||'<div class="pf-empty">暂无 MCP 服务，点本组标题右侧「＋ 新建 MCP 服务」。</div>')}</section>
-    <!-- 平台工具并入本页：工具就是挂在 MCP 服务上的能力，原「工具技能」「新建工具」两个页签因此删除 -->
-    <section class="pf-sec" style="margin-top:12px">
-      ${groupHead('平台工具（挂在 MCP 服务上）','可用性 = 工具启用 ∧ 所属服务 connected。新建工具只能选 published 服务，否则返回 MCP_NOT_PUBLISHED。',
-        '<button class="btn small primary" id="nt-new">＋ 新建工具</button>')}
-      <div class="pf-grid g2"><section><div class="pf-between"><b style="font-size:12px">网格域工具</b><span class="pf-mini">${tools.items.filter(t=>t.domain==='mesh').length} 个</span></div>
-        ${cardBox('tl-mesh',8,tools.items.filter(t=>t.domain==='mesh').map(toolCard).join('')||'<div class="pf-empty">暂无网格域工具</div>')}</section>
-      <section><div class="pf-between"><b style="font-size:12px">其他域工具</b><span class="pf-mini">${tools.items.filter(t=>t.domain!=='mesh').length} 个</span></div>
-        ${cardBox('tl-other',8,tools.items.filter(t=>t.domain!=='mesh').map(toolCard).join('')||'<div class="pf-empty">暂无</div>')}</section></div>
-      <div class="pf-mini" style="margin-top:8px">调用统一经 ToolExecutionService：Schema 校验 → 权限 → 配额 → adapter → 台账。GridStar 返回 <span class="pf-mono">{"result":"&lt;json&gt;"}</span> 需二次解析；恒定值/空返回按不可用处理（skipped+note），禁止重试。</div></section></div>
+  <div class="pf-pane ${active==='mcp'?'active':''}" data-pane="mcp">
+    ${groupHead('平台托管端口（动态薄封装 MCP）','接入 1314 / 1315 等未写代码封装的 HTTP 端口：发布后自动封装为标准 MCP，支持扫描同步、批量导入、可视化改参数与在线测试；本平台智能体直接可用，无需重复加到外部接入。',
+      '<button class="btn small" id="nt-batch">批量导入工具</button><button class="btn small" id="nt-new">＋ 新建工具</button><button class="btn small primary" id="ms-new">＋ 新增端口服务</button>')}
+    <section class="pf-sec">${cardBox('tl-services',8,services.items.map(mcpCard).join('')||'<div class="pf-empty">暂无托管端口服务，点右侧「＋ 新增端口服务」。</div>')}</section>
+    <div class="soft-divider" style="margin:14px 0"></div>
+    ${groupHead('外部 MCP 接入（已封装服务端）','接入已写好封装的 MCP 服务端（如 5656 GridStarAgent 或第三方 MCP），填端口即可自动扫描发现工具并开关启停。',
+      '<button class="btn small" id="mc-json">粘贴 mcpServers JSON</button><button class="btn small primary" id="mc-new">＋ 接入外部 MCP</button>')}
+    <section class="pf-sec">
+      ${cardBox('tl-clients',6,clients.items.map(clientCard).join('')||'<div class="pf-empty">尚未接入外部 MCP；GridStarAgent 在 5656。点右侧「＋ 接入外部 MCP」。</div>')}
+      <details style="margin-top:8px"><summary class="pf-mini" style="cursor:pointer">查看连接日志（最近 ${Math.min(logs.items.length,8)} 条）</summary>
+        <div class="pf-feed" style="margin-top:5px">${logs.items.slice(0,8).map(l=>`<div class="pf-evt"><span class="sq">${esc(fmtTime(l.ts))}</span><span class="ty">${esc(l.level)}</span><span>${esc(l.message)}</span></div>`).join('')||'<div class="pf-mini">暂无日志</div>'}</div>
+      </details>
+    </section></div>
   <div class="pf-pane ${active==='skills'?'active':''}" data-pane="skills">
     ${groupHead('Skill','正文与步骤会被智能体真实加载并注入提示词；新增/修改/删除后下一轮对话立刻生效，无需重启。',
       '<button class="btn small primary" id="sk-new">＋ 新建 Skill</button><button class="btn small" id="sk-import-open">从磁盘导入 SKILL.md</button>')}

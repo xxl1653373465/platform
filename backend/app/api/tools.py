@@ -2,6 +2,7 @@
 import json, re
 from fastapi import APIRouter, File, Form, Request, UploadFile
 from ..core.security import current_user, require
+
 from ..core.db import uid
 from ..core.errors import err
 from ..core import events
@@ -11,10 +12,30 @@ from ..repo import tool_repo
 router = APIRouter(prefix="/api/v1", tags=["tools"])
 
 
+def _endpoint_reachable(endpoint: str) -> bool:
+    """检查服务端点（支持端口号 / http://host:port/...）当前 TCP 端口是否可达。"""
+    from urllib.parse import urlparse
+    from ..services import services_mgr
+    ep = (endpoint or "").strip()
+    if not ep:
+        return False
+    if ep.isdigit() and 1 <= int(ep) <= 65535:
+        return services_mgr.port_open(int(ep), "127.0.0.1")
+    if "://" not in ep and ":" in ep:
+        ep = "http://" + ep
+    p = urlparse(ep)
+    if not p.hostname:
+        return False
+    port = p.port or (443 if p.scheme == "https" else 80)
+    return services_mgr.port_open(port, p.hostname)
+
+
 @router.get("/tools")
 def tools(domain: str = ""):
     rows = tool_repo.list_tools(domain)
-    svc = tool_repo.get_service("gridstar") or {}
+    svc_default = tool_repo.get_service("gridstar") or {}
+    svc_map = {s["service_id"]: s for s in tool_repo.list_services()}
+    reach_cache: dict[str, bool] = {}
     # 统一分类标签（跨模块共用章节），单独字段不覆盖既有 category/tags
     try:
         from ..services import taxonomy
@@ -23,7 +44,21 @@ def tools(domain: str = ""):
         ft = {}
     for r in rows:
         r["schema"] = json.loads(r.get("schema_json") or "{}")
-        r["available"] = bool(r["enabled"]) and svc.get("status") == "connected"
+        ms = svc_map.get(r.get("mcp_service_id") or "")
+        if ms and ms.get("endpoint"):
+            sid = ms["service_id"]
+            if sid not in reach_cache:
+                reach_cache[sid] = _endpoint_reachable(ms["endpoint"])
+            svc_ok = reach_cache[sid]
+            r["service_name"] = ms.get("name") or sid
+            r["service_endpoint"] = ms.get("endpoint") or ""
+            r["service_protocol"] = ms.get("protocol") or "mcp"
+        else:
+            svc_ok = svc_default.get("status") == "connected"
+            r["service_name"] = ""
+            r["service_endpoint"] = ""
+            r["service_protocol"] = "mcp"
+        r["available"] = bool(r["enabled"]) and svc_ok
         r["facet_tags"] = ft.get(r["tool_id"], [])
     return {"items": rows}
 
@@ -50,6 +85,27 @@ def schema(tool_id: str):
     return {"tool_id": tool_id, "schema": json.loads(t.get("schema_json") or "{}")}
 
 
+@router.post("/tools/{tool_id}/test")
+async def test_platform_tool(tool_id: str, body: dict | None = None, *, request: Request):
+    """在线测试单个已登记平台工具：按所属服务的协议直调 HTTP-RPC（如 :1314）或 MCP 转发（如 :5656）。"""
+    cu = current_user(request)
+    require(cu, "config")
+    t = tool_repo.get_tool(tool_id)
+    if not t:
+        raise err("NOT_FOUND", "工具不存在")
+    fn = (t.get("gs_function") or "").strip() or tool_id
+    svc = tool_repo.get_mcp_service(t.get("mcp_service_id") or "") or {}
+    proto = (svc.get("protocol") or "mcp").strip().lower()
+    ep = (svc.get("endpoint") or "").strip()
+    args = (body or {}).get("args") if isinstance(body, dict) else {}
+    if not isinstance(args, dict):
+        raise err("VALIDATION_ERROR", "args 必须是 JSON 对象")
+    if proto == "http-rpc":
+        return await mcp_bridge.acall_http_rpc(fn, args, endpoint=ep, timeout_ms=30000)
+    return await mcp_bridge.acall_tool("CallGridStarFunction", {"function": fn, "param": args},
+                                       endpoint=ep or None, timeout_ms=30000)
+
+
 @router.post("/tools")
 def create_tool(body: dict, request: Request):
     cu = current_user(request)
@@ -60,8 +116,15 @@ def create_tool(body: dict, request: Request):
     if svc["status"] != "published":
         raise err("MCP_NOT_PUBLISHED", "所选 MCP 服务为草稿，发布后才能创建工具")
     tid = body.get("tool_id") or ("tool." + uid()[:6])
+    # 直注：默认以 tool_id 为后端函数名，执行经 CallGridStarFunction 通用转发，
+    # 发往所属服务的端点——主后端与新增后端（如 :1314）一视同仁，无需新增封装代码。
+    # 显式传 gs_function 可覆盖；传空串则仅作目录登记、不可直调。
+    gs_fn = body.get("gs_function")
+    if gs_fn is None:
+        gs_fn = tid
     tool_repo.insert_tool(tid, body.get("label", tid), body.get("domain", "mesh"), svc["service_id"],
-                          body.get("description", ""), json.dumps(body.get("schema") or {}, ensure_ascii=False))
+                          body.get("description", ""), json.dumps(body.get("schema") or {}, ensure_ascii=False),
+                          gs_function=str(gs_fn or "").strip())
     # 统一分类：新建时直接选全平台共用章节（tag_ids），不传则不挂
     _apply_tags("tool", tid, body)
     return {"tool_id": tid, "ok": True}
@@ -83,16 +146,362 @@ def _apply_tags(etype: str, eid: str, body: dict) -> None:
 def ai_write(body: dict, request: Request):
     cu = current_user(request)
     require(cu, "config")
-    label = body.get("label", "")
-    domain = body.get("domain", "mesh")
-    prompt = ("为 CFD 网格平台的新工具生成描述与 JSON Schema。只输出 JSON：{description,schema,notes}。"
-              f"工具中文名：{label}；业务域：{domain}；补充：{body.get('description','')}")
+    tid = (body.get("tool_id") or "").strip()
+    label = (body.get("label") or "").strip()
+    domain = (body.get("domain") or "mesh").strip()
+    prompt = ("为 CFD 网格/几何平台的新工具生成描述与标准 JSON Schema（每个参数必须带中文 description）。"
+              "只输出 JSON：{\"description\":\"...\",\"schema\":{\"type\":\"object\",\"properties\":{...},\"required\":[...]},\"notes\":\"...\"}。"
+              f"函数名/工具ID：{tid or '未指定'}；工具中文名：{label or '未指定'}；业务域：{domain}；补充说明：{body.get('description','')}")
     try:
-        r = llm.chat([{"role": "user", "content": prompt}], temperature=0.2, max_tokens=700, json_mode=True)
+        r = llm.chat([{"role": "user", "content": prompt}], temperature=0.2, max_tokens=900, json_mode=True)
         data = json.loads(r["content"])
+        if isinstance(data, dict):
+            data["schema"] = _normalize_tool_schema(data)
         return {"draft": data, "model": r.get("model"), "latency_ms": r.get("latency_ms")}
     except Exception as exc:
         raise err("LLM_UNAVAILABLE", f"AI 帮写失败：{exc}") from exc
+
+
+def _normalize_tool_schema(item: dict) -> dict:
+    """将标准 JSON Schema 或简写 params 列表/字典统一规范化为标准 JSON Schema。"""
+    raw_sc = (item.get("schema") or item.get("inputSchema")
+              or item.get("input_schema") or item.get("parameters"))
+    if isinstance(raw_sc, str):
+        try:
+            raw_sc = json.loads(raw_sc)
+        except Exception:
+            raw_sc = None
+    if isinstance(raw_sc, dict) and raw_sc.get("properties") is not None:
+        raw_props = raw_sc.get("properties")
+        raw_req = raw_sc.get("required")
+        sc_props = raw_props if isinstance(raw_props, dict) else {}
+        sc_req = [str(x) for x in raw_req if str(x)] if isinstance(raw_req, list) else []
+        out: dict = {"type": "object", "properties": sc_props, "required": sc_req}
+        if "additionalProperties" in raw_sc:
+            out["additionalProperties"] = raw_sc["additionalProperties"]
+        return out
+
+    params = item.get("params")
+    if isinstance(params, str):
+        try:
+            params = json.loads(params)
+        except Exception:
+            params = None
+    props: dict[str, dict] = {}
+    req: list[str] = []
+    valid_types = {"string", "number", "integer", "boolean", "array", "object"}
+    if isinstance(params, list):
+        for p in params:
+            if not isinstance(p, dict):
+                continue
+            pname = str(p.get("name") or p.get("key") or "").strip()
+            if not pname:
+                continue
+            ptype = str(p.get("type") or "string").strip().lower()
+            if ptype in ("float", "double"):
+                ptype = "number"
+            elif ptype in ("int", "long"):
+                ptype = "integer"
+            elif ptype in ("bool",):
+                ptype = "boolean"
+            elif ptype in ("list",):
+                ptype = "array"
+            elif ptype in ("dict", "map", "json"):
+                ptype = "object"
+            elif ptype not in valid_types:
+                ptype = "string"
+            spec: dict = {"type": ptype}
+            pdesc = str(p.get("description") or p.get("desc") or "").strip()
+            if pdesc:
+                spec["description"] = pdesc
+            if "default" in p and p["default"] is not None and p["default"] != "":
+                spec["default"] = p["default"]
+            if isinstance(p.get("enum"), list) and p["enum"]:
+                spec["enum"] = p["enum"]
+            props[pname] = spec
+            if p.get("required") in (True, 1, "true", "1"):
+                req.append(pname)
+    elif isinstance(params, dict):
+        for pname, pv in params.items():
+            pn = str(pname).strip()
+            if not pn:
+                continue
+            if isinstance(pv, dict):
+                ptype = str(pv.get("type") or "string").strip().lower()
+                if ptype not in valid_types:
+                    ptype = "string"
+                spec = {"type": ptype}
+                if pv.get("description") or pv.get("desc"):
+                    spec["description"] = str(pv.get("description") or pv.get("desc")).strip()
+                if "default" in pv and pv["default"] is not None and pv["default"] != "":
+                    spec["default"] = pv["default"]
+                props[pn] = spec
+                if pv.get("required") in (True, 1, "true", "1"):
+                    req.append(pn)
+            else:
+                props[pn] = {"type": "string", "description": str(pv)}
+    return {"type": "object", "properties": props, "required": req}
+
+
+def _normalize_batch_item(raw: dict, default_domain: str = "mesh") -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    tid = str(raw.get("tool_id") or raw.get("name") or raw.get("function") or "").strip()
+    if not tid:
+        return None
+    gs_fn = str(raw.get("gs_function") or raw.get("function") or raw.get("name") or tid).strip()
+    label = str(raw.get("label") or raw.get("title") or tid).strip()
+    domain = str(raw.get("domain") or default_domain or "mesh").strip() or "mesh"
+    desc = str(raw.get("description") or raw.get("desc") or raw.get("summary") or "").strip()
+    sc = _normalize_tool_schema(raw)
+    return {
+        "tool_id": tid,
+        "gs_function": gs_fn,
+        "label": label,
+        "domain": domain,
+        "description": desc,
+        "schema": sc,
+        "param_count": len((sc.get("properties") or {})),
+    }
+
+
+def _upsert_batch_tools(items: list[dict], svc: dict, default_domain: str = "mesh",
+                        mode: str = "upsert", tag_ids: list | None = None) -> dict:
+    sid = svc["service_id"]
+    sid_tail = re.sub(r"[^A-Za-z0-9_-]", "", sid)[-6:] or "svc"
+    created, updated, skipped = 0, 0, 0
+    errors: list[dict] = []
+    saved: list[dict] = []
+    for idx, raw in enumerate(items):
+        norm = _normalize_batch_item(raw, default_domain=default_domain)
+        if not norm:
+            errors.append({"index": idx, "error": "缺少有效 tool_id / name"})
+            continue
+        tid = norm["tool_id"]
+        fn = norm["gs_function"]
+        existing = tool_repo.get_tool(tid)
+        if existing and existing.get("mcp_service_id") != sid:
+            # 跨服务同名函数自动命名空间共存，不抢占原服务工具，gs_function 保持真实函数名
+            tid = f"{tid}__{sid_tail}"
+            existing = tool_repo.get_tool(tid)
+        schema_str = json.dumps(norm["schema"], ensure_ascii=False)
+        if existing:
+            if mode == "skip_existing":
+                skipped += 1
+                saved.append({"tool_id": tid, "action": "skipped", "gs_function": fn})
+                continue
+            fields: dict = {
+                "domain": norm["domain"],
+                "schema_json": schema_str,
+                "gs_function": fn,
+            }
+            if norm["label"] and norm["label"] != norm["tool_id"]:
+                fields["label"] = norm["label"]
+            elif not existing.get("label"):
+                fields["label"] = norm["label"]
+            if norm["description"]:
+                fields["description"] = norm["description"]
+            tool_repo.update_tool(tid, fields)
+            if tag_ids is not None:
+                _apply_tags("tool", tid, {"tag_ids": tag_ids})
+            updated += 1
+            saved.append({"tool_id": tid, "action": "updated", "gs_function": fn})
+        else:
+            tool_repo.insert_tool(tid, norm["label"], norm["domain"], sid,
+                                  norm["description"], schema_str, gs_function=fn)
+            if tag_ids is not None:
+                _apply_tags("tool", tid, {"tag_ids": tag_ids})
+            created += 1
+            saved.append({"tool_id": tid, "action": "created", "gs_function": fn})
+    return {
+        "ok": True,
+        "service_id": sid,
+        "created": created,
+        "updated": updated,
+        "skipped": skipped,
+        "errors": errors,
+        "total": created + updated + skipped,
+        "items": saved,
+    }
+
+
+@router.post("/tools/batch")
+def batch_import_tools(body: dict, request: Request):
+    """批量导入/更新平台工具（支持标准 JSON Schema 与简写 params 数组）。"""
+    cu = current_user(request)
+    require(cu, "config")
+    svc = tool_repo.get_mcp_service(body.get("mcp_service_id"))
+    if not svc:
+        raise err("NOT_FOUND", "所选后端服务不存在")
+    if svc["status"] != "published":
+        raise err("MCP_NOT_PUBLISHED", "所选服务为草稿，发布后才能批量导入工具")
+    raw_items = body.get("items")
+    if raw_items is None and isinstance(body.get("json_text"), str):
+        try:
+            parsed = json.loads(body["json_text"])
+            raw_items = parsed.get("items") or parsed.get("tools") or parsed.get("functions") if isinstance(parsed, dict) else parsed
+        except Exception as exc:
+            raise err("VALIDATION_ERROR", f"JSON 解析失败：{exc}") from exc
+    if not isinstance(raw_items, list) or not raw_items:
+        raise err("VALIDATION_ERROR", "items 必须为非空工具数组")
+    mode = str(body.get("mode") or "upsert").strip().lower()
+    if mode not in ("upsert", "skip_existing"):
+        mode = "upsert"
+    default_domain = str(body.get("domain") or svc.get("domain") or "mesh").strip() or "mesh"
+    tag_ids = body.get("tag_ids") if isinstance(body.get("tag_ids"), list) else None
+    res = _upsert_batch_tools(raw_items, svc, default_domain=default_domain, mode=mode, tag_ids=tag_ids)
+    events.publish("tool.batch_imported", {"service_id": svc["service_id"],
+                                           "created": res["created"], "updated": res["updated"]},
+                   producer="ToolRegistry")
+    return res
+
+
+@router.post("/tools/ai-parse-batch")
+def ai_parse_batch_tools(body: dict, request: Request):
+    """用大模型将接口文档 / C++ 头文件 / 函数清单文本解析为标准批量导入工具清单。"""
+    cu = current_user(request)
+    require(cu, "config")
+    text = (body.get("text") or "").strip()
+    if not text:
+        raise err("VALIDATION_ERROR", "请粘贴接口文档或函数清单内容")
+    domain = (body.get("domain") or "geometry").strip()
+    prompt = (
+        "请从下面的接口文档 / 代码 / 函数说明中提取所有可供智能体调用的工具定义。\n"
+        "严格输出 JSON 对象：{\"items\":[{\"tool_id\":\"函数名\",\"label\":\"中文名称\","
+        "\"description\":\"何时调用及作用说明\",\"params\":[{\"name\":\"参数名\","
+        "\"type\":\"string|number|integer|boolean|array|object\",\"required\":true,"
+        "\"default\":null,\"description\":\"参数中文说明\"}]}]}。\n"
+        "要求：tool_id 必须严格保留文档中的原始函数名，不要自行改名；所有参数说明尽量完整清晰。\n\n"
+        f"业务域默认：{domain}\n文档内容：\n{text[:12000]}"
+    )
+    try:
+        r = llm.chat([{"role": "user", "content": prompt}], temperature=0.1, max_tokens=3200, json_mode=True)
+        parsed = json.loads(r["content"])
+        raw_list = parsed.get("items") if isinstance(parsed, dict) else parsed
+        if not isinstance(raw_list, list):
+            raise ValueError("模型未返回 items 数组")
+        norm = [x for x in (_normalize_batch_item(it, default_domain=domain) for it in raw_list) if x]
+        return {"items": norm, "count": len(norm), "model": r.get("model"), "latency_ms": r.get("latency_ms")}
+    except Exception as exc:
+        raise err("LLM_UNAVAILABLE", f"AI 解析接口文档失败：{exc}") from exc
+
+
+def _extract_func_list(payload) -> list[dict] | None:
+    """从 ListFunctions / GET /functions 响应中提取工具定义列表（兼容字符串二次 JSON 解析）。"""
+    cur = payload
+    for _ in range(2):
+        if isinstance(cur, str):
+            s = cur.strip()
+            if s[:1] in "[{" and s[-1:] in "]}":
+                try:
+                    cur = json.loads(s)
+                    continue
+                except Exception:
+                    return None
+        break
+    if isinstance(cur, list):
+        return [x for x in cur if isinstance(x, dict)]
+    if isinstance(cur, dict):
+        for k in ("items", "functions", "tools", "result", "data"):
+            v = cur.get(k)
+            if isinstance(v, (list, str, dict)):
+                sub = _extract_func_list(v)
+                if sub is not None:
+                    return sub
+    return None
+
+
+@router.post("/mcp/services/{sid}/sync")
+async def sync_service_tools(sid: str, body: dict | None = None, *, request: Request):
+    """从后端服务一键扫描并同步工具清单（http-rpc 调 ListFunctions 或 GET /functions；mcp 调 tools/list）。"""
+    cu = current_user(request)
+    require(cu, "config")
+    svc = tool_repo.get_mcp_service(sid)
+    if not svc:
+        raise err("NOT_FOUND", "后端服务不存在")
+    b = body if isinstance(body, dict) else {}
+    dry_run = bool(b.get("dry_run"))
+    if not dry_run and svc["status"] != "published":
+        raise err("MCP_NOT_PUBLISHED", "服务为草稿，请先发布再同步工具入库")
+    proto = (svc.get("protocol") or "mcp").strip().lower()
+    ep = (svc.get("endpoint") or "").strip()
+    if not ep:
+        raise err("VALIDATION_ERROR", "服务未配置端点地址")
+    default_domain = str(b.get("domain") or svc.get("domain") or "mesh").strip() or "mesh"
+    mode = str(b.get("mode") or "upsert").strip().lower()
+    fn_name = str(b.get("function") or "ListFunctions").strip() or "ListFunctions"
+
+    raw_items: list[dict] | None = None
+    source_used = ""
+    last_err = ""
+    if proto == "http-rpc":
+        res = await mcp_bridge.acall_http_rpc(fn_name, {}, endpoint=ep, timeout_ms=20000)
+        if res.get("ok"):
+            raw_items = _extract_func_list(res.get("result"))
+            source_used = f"POST {res.get('endpoint')} ({fn_name})"
+        else:
+            last_err = str(res.get("error") or "调用失败")
+        if raw_items is None and fn_name == "ListFunctions":
+            # 兜底约定：部分 HTTP 服务可能提供 GET /functions
+            try:
+                import httpx
+                ep_norm = mcp_bridge.normalize_http_rpc_endpoint(ep)
+                async with httpx.AsyncClient(timeout=10.0, trust_env=False) as cli:
+                    r = await cli.get(ep_norm + "/functions")
+                if r.status_code < 400:
+                    raw_items = _extract_func_list(r.json())
+                    source_used = f"GET {ep_norm}/functions"
+            except Exception as exc:
+                if not last_err:
+                    last_err = f"{type(exc).__name__}: {exc}"
+        if raw_items is None:
+            raise err("SERVICE_UNAVAILABLE",
+                      f"未能从 {ep} 获取函数清单（已尝试 {fn_name} 与 GET /functions）：{last_err or '返回格式不是工具数组'}")
+    else:
+        try:
+            ep_mcp = mcp_bridge._normalize_endpoint(ep, "sse")
+            discovered = await mcp_bridge._alist(ep_mcp)
+            raw_items = [t for t in discovered if isinstance(t, dict) and t.get("name") != "CallGridStarFunction"]
+            source_used = f"MCP tools/list ({ep_mcp})"
+        except Exception as exc:
+            raise err("SERVICE_UNAVAILABLE", f"MCP 扫描失败：{type(exc).__name__}: {exc}") from exc
+
+    norm_items: list[dict] = []
+    sid_tail = re.sub(r"[^A-Za-z0-9_-]", "", sid)[-6:] or "svc"
+    new_cnt, upd_cnt = 0, 0
+    for it in raw_items:
+        n = _normalize_batch_item(it, default_domain=default_domain)
+        if not n:
+            continue
+        existing = tool_repo.get_tool(n["tool_id"])
+        if existing and existing.get("mcp_service_id") != sid:
+            n["target_tool_id"] = f"{n['tool_id']}__{sid_tail}"
+            existing = tool_repo.get_tool(n["target_tool_id"])
+        else:
+            n["target_tool_id"] = n["tool_id"]
+        n["sync_status"] = "update" if existing else "new"
+        if existing:
+            upd_cnt += 1
+        else:
+            new_cnt += 1
+        norm_items.append(n)
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "service_id": sid,
+            "protocol": proto,
+            "source": source_used,
+            "count": len(norm_items),
+            "new_count": new_cnt,
+            "update_count": upd_cnt,
+            "items": norm_items,
+        }
+    res = _upsert_batch_tools(norm_items, svc, default_domain=default_domain, mode=mode)
+    events.publish("tool.synced", {"service_id": sid, "created": res["created"], "updated": res["updated"]},
+                   producer="ToolRegistry")
+    return {**res, "dry_run": False, "source": source_used}
 
 
 @router.post("/mcp/clients/probe")
@@ -204,11 +613,25 @@ def stop_client(cid: str, request: Request):
 def create_service(body: dict, request: Request):
     cu = current_user(request)
     require(cu, "config")
+    proto = (body.get("protocol") or "mcp").strip().lower()
+    if proto not in ("mcp", "http-rpc"):
+        raise err("VALIDATION_ERROR", "protocol 只能是 mcp 或 http-rpc")
+    ep = (body.get("endpoint") or "").strip()
+    if proto == "http-rpc" and ep:
+        ep = mcp_bridge.normalize_http_rpc_endpoint(ep)
+    elif ep.isdigit() and 1 <= int(ep) <= 65535:
+        ep = f"http://127.0.0.1:{ep}"
+    elif ep and "://" not in ep and ":" in ep:
+        ep = "http://" + ep
     sid = uid("svc-")
-    tool_repo.insert_service(sid, body.get("name", "MCP 服务"), body.get("endpoint", ""),
-                             body.get("domain", "mesh"), body.get("version", "1.0.0"))
+    tool_repo.insert_service(sid, body.get("name", "后端服务"), ep,
+                             body.get("domain", "mesh"), body.get("version", "1.0.0"),
+                             protocol=proto)
+    if body.get("publish"):
+        tool_repo.publish_service(sid)
     _apply_tags("mcp_service", sid, body)
-    return {"service_id": sid, "status": "draft"}
+    return {"service_id": sid, "status": "published" if body.get("publish") else "draft",
+            "protocol": proto, "endpoint": ep}
 
 
 @router.get("/mcp/services")
@@ -223,6 +646,9 @@ def mcp_services():
     # 不在前端再算一遍（两套 id 不同名的坑见 tools.js 注释）。
     cnt = {r["mcp_service_id"]: r["n"] for r in tool_repo.count_tools_by_service()}
     for r in rows:
+        r["protocol"] = (r.get("protocol") or "mcp").strip().lower()
+        r["reachable"] = _endpoint_reachable(r.get("endpoint") or "")
+        r["gateway_mcp_path"] = f"/mcp/{r['service_id']}/mcp"
         r["facet_tags"] = ft.get(r["service_id"], [])
         r["tools_count"] = cnt.get(r["service_id"], 0)
     return {"items": rows}
@@ -309,9 +735,25 @@ def remove_client(cid: str, request: Request):
 def edit_mcp_service(sid: str, body: dict, request: Request):
     cu = current_user(request)
     require(cu, "config")
-    if not tool_repo.service_exists(sid):
+    old = tool_repo.get_mcp_service(sid)
+    if not old:
         raise err("NOT_FOUND", "MCP 服务不存在")
-    allowed = {k: v for k, v in body.items() if k in ("name", "endpoint", "domain", "version")}
+    allowed = {k: v for k, v in body.items() if k in ("name", "endpoint", "domain", "version", "protocol")}
+    if "protocol" in allowed:
+        proto = str(allowed["protocol"] or "mcp").strip().lower()
+        if proto not in ("mcp", "http-rpc"):
+            raise err("VALIDATION_ERROR", "protocol 只能是 mcp 或 http-rpc")
+        allowed["protocol"] = proto
+    else:
+        proto = (old.get("protocol") or "mcp").strip().lower()
+    if "endpoint" in allowed and allowed["endpoint"]:
+        ep = str(allowed["endpoint"]).strip()
+        if proto == "http-rpc":
+            allowed["endpoint"] = mcp_bridge.normalize_http_rpc_endpoint(ep)
+        elif ep.isdigit() and 1 <= int(ep) <= 65535:
+            allowed["endpoint"] = f"http://127.0.0.1:{ep}"
+        elif "://" not in ep and ":" in ep:
+            allowed["endpoint"] = "http://" + ep
     tool_repo.update_service(sid, allowed)
     _apply_tags("mcp_service", sid, body)
     return {"ok": True}
@@ -355,7 +797,7 @@ def edit_tool(tool_id: str, body: dict, request: Request):
     if not tool_repo.tool_exists(tool_id):
         raise err("NOT_FOUND", "工具不存在")
     allowed = {k: v for k, v in body.items()
-               if k in ("label", "description", "domain", "category", "remote_name")}
+               if k in ("label", "description", "domain", "category", "remote_name", "gs_function")}
     if "tags" in body:
         allowed["tags"] = json.dumps(body["tags"] or [], ensure_ascii=False)
     if "schema" in body:
@@ -597,6 +1039,28 @@ async def upload_skill_files(
         "files": pkg["files"],
         "tree": pkg["tree"],
     }
+
+
+@router.patch("/skills/{skill_id}/files/content")
+def save_skill_file_content(skill_id: str, body: dict, request: Request):
+    """在线编辑或新建 Skill 包内单个文件（对内置只读目录自动写时复制），保存后智能体下一轮即生效。"""
+    cu = current_user(request)
+    require(cu, "config")
+    path = str((body or {}).get("path") or "").strip()
+    content = str((body or {}).get("content") or "")
+    res = skill_pkg.save_package_file(skill_id, path, content)
+    events.publish("skill.updated", {"skill_id": skill_id, "file": path}, producer="SkillRegistry")
+    return res
+
+
+@router.delete("/skills/{skill_id}/files")
+def delete_skill_file(skill_id: str, path: str, request: Request):
+    """删除 Skill 包内单个文件（主文件 SKILL.md 不可删），同步更新目录树与资源清单。"""
+    cu = current_user(request)
+    require(cu, "config")
+    res = skill_pkg.delete_package_file(skill_id, path)
+    events.publish("skill.updated", {"skill_id": skill_id, "deleted_file": path}, producer="SkillRegistry")
+    return res
 
 
 @router.post("/skills/import")

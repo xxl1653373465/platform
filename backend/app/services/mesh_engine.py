@@ -2,11 +2,11 @@
 import json, os, threading, time, traceback
 from pathlib import Path
 from typing import cast
-from ..core.config import DATA_DIR, GRIDSTAR_MCP_SSE
+from ..core.config import DATA_DIR
 from ..core.db import now
 from ..core import events
 from ..repo import flow_repo, memory_repo, mesh_repo, mesh_task_repo
-from . import mcp_bridge
+from . import mcp_bridge, runtime_cfg
 from .mesh_dag import STAGES
 from .mesh_gates import watertight_gate, min_angle_gate, quality_gates, find_key
 
@@ -297,7 +297,7 @@ def _parse_min_angle(result) -> float | None:
 def _tool(task, name, args, sandbox):
     if sandbox:
         return {"ok": True, "tool": name, "result": {"status": "success", "sandbox": True}, "duration_ms": 120}
-    return mcp_bridge.call_tool(name, args, endpoint=GRIDSTAR_MCP_SSE)
+    return mcp_bridge.call_tool(name, args, endpoint=runtime_cfg.mcp_sse())
 
 
 def _tool_success(result) -> bool:
@@ -492,7 +492,7 @@ def _execute_stage(task_id: str, task: dict, params: dict, s: dict, sandbox: boo
                     "retryable": True, "evidence": gate}
         tol = 0.001
         if not sandbox:
-            tr = mcp_bridge.call_tool("GetDealWatertightTolenrance", {}, endpoint=GRIDSTAR_MCP_SSE)
+            tr = mcp_bridge.call_tool("GetDealWatertightTolenrance", {}, endpoint=runtime_cfg.mcp_sse())
             if tr.get("ok"):
                 tol = find_key(tr.get("result"), ("tolenrance", "tolerance", "value"), 0.001) or 0.001
         max_try = 15 if params.get("pipeline") == "missile" else 2
@@ -536,17 +536,17 @@ def _execute_stage(task_id: str, task: dict, params: dict, s: dict, sandbox: boo
 
     if key == "surface":
         if not sandbox:
-            dim = mcp_bridge.call_tool("GetMissileDimensions", {}, endpoint=GRIDSTAR_MCP_SSE)
+            dim = mcp_bridge.call_tool("GetMissileDimensions", {}, endpoint=runtime_cfg.mcp_sse())
             metrics["dimensions"] = dim.get("result")
         r = _tool(task, "MissileSurfMeshGenerate", {}, sandbox)
         if not r.get("ok"):
             return {"ok": False, "code": "TOOL_ERROR", "message": r.get("error") or "MissileSurfMeshGenerate 失败", "retryable": True}
         angle = 14.2 if sandbox else None
         if not sandbox:
-            dom = mcp_bridge.call_tool("GetAllObjectByType", {"type": 6}, endpoint=GRIDSTAR_MCP_SSE)
+            dom = mcp_bridge.call_tool("GetAllObjectByType", {"type": 6}, endpoint=runtime_cfg.mcp_sse())
             domain_ids = _ids_of(dom.get("result"))
             metrics["domain_ids"] = domain_ids
-            ex = mcp_bridge.call_tool("ExamineDomain", {"examType": "MinmumAngle", "ids": domain_ids}, endpoint=GRIDSTAR_MCP_SSE)
+            ex = mcp_bridge.call_tool("ExamineDomain", {"examType": "MinmumAngle", "ids": domain_ids}, endpoint=runtime_cfg.mcp_sse())
             angle = _parse_min_angle(ex)
         metrics["min_angle"] = angle
         gate = min_angle_gate({"min_angle": angle} if angle is not None else {})
@@ -573,7 +573,7 @@ def _execute_stage(task_id: str, task: dict, params: dict, s: dict, sandbox: boo
     if key == "space":
         ids = "5,6,7" if sandbox else None
         if not sandbox:
-            objs = mcp_bridge.call_tool("GetAllObjectByType", {"type": 7}, endpoint=GRIDSTAR_MCP_SSE)
+            objs = mcp_bridge.call_tool("GetAllObjectByType", {"type": 7}, endpoint=runtime_cfg.mcp_sse())
             vals = find_key(objs.get("result"), ("info", "ids", "id", "data"), None)
             if isinstance(vals, list):
                 ids = ",".join(str(v) for v in vals)
@@ -596,8 +596,8 @@ def _execute_stage(task_id: str, task: dict, params: dict, s: dict, sandbox: boo
         metrics["bc_property"] = -10
         if not sandbox:
             domain_ids = metrics.get("domain_ids") or _ids_of(
-                mcp_bridge.call_tool("GetAllObjectByType", {"type": 6}, endpoint=GRIDSTAR_MCP_SSE).get("result"))
-            ex = mcp_bridge.call_tool("ExamineDomain", {"examType": "MinmumAngle", "ids": domain_ids}, endpoint=GRIDSTAR_MCP_SSE)
+                mcp_bridge.call_tool("GetAllObjectByType", {"type": 6}, endpoint=runtime_cfg.mcp_sse()).get("result"))
+            ex = mcp_bridge.call_tool("ExamineDomain", {"examType": "MinmumAngle", "ids": domain_ids}, endpoint=runtime_cfg.mcp_sse())
             angle = _parse_min_angle(ex)
             if angle is not None:
                 metrics["min_angle"] = angle
@@ -614,7 +614,7 @@ def _execute_stage(task_id: str, task: dict, params: dict, s: dict, sandbox: boo
             out.parent.mkdir(parents=True, exist_ok=True)
             r = mcp_bridge.call_tool("ExportGrid", {"outType": "CGNS_3.21", "objType": "Block", "name": str(out),
                                                    "outIDs": metrics.get("block_ids") or "", "dataType": 0,
-                                                   "precision": 2, "unit": "0"}, endpoint=GRIDSTAR_MCP_SSE)
+                                                   "precision": 2, "unit": "0"}, endpoint=runtime_cfg.mcp_sse())
             if not r.get("ok") or not _tool_success(r.get("result")):
                 return {"ok": False, "code": "TOOL_ERROR", "message": r.get("error") or "CGNS 导出失败", "retryable": True, "evidence": r.get("result")}
             if not out.exists():

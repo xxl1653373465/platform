@@ -129,9 +129,17 @@ class ToolExecutor:
         self.endpoint = endpoint
         self.sandbox = sandbox          # True 时不真调 MCP，返回沙箱占位结果
         self._write_lock = asyncio.Lock()
-        # 工具名 → 所属客户端 endpoint。多个 MCP 客户端时按名路由，
+        # 工具名 → 所属客户端 endpoint 与协议/鉴权元数据。多个 MCP/HTTP 后端时按名路由，
         # 由主循环每轮从 capability.discover() 刷新。
         self.routes: dict[str, str] = {}
+        self.route_meta: dict[str, dict] = {}
+        # GridStar MCP 直注工具名集合（via_generic）：翻译为 CallGridStarFunction 转发；
+        # HTTP-RPC 直调工具名集合（via_http_rpc）：直接 HTTP POST {"function","param"} 到目标端口（如 1314）。
+        self.generic_tools: set[str] = set()
+        self.http_rpc_tools: set[str] = set()
+        # tool_id → 真实 MCP 工具名。跨后端同名工具的 tool_id 带命名空间后缀，
+        # 发往 MCP 时必须还原为 remote_name；无映射时按原名调用。
+        self.remote_names: dict[str, str] = {}
         # 执行期安全防线：主循环每轮刷新的权威允许工具集与只读约束。
         # None 表示未启用集合限制（如离线单测/无白名单沙箱）；集合非 None 时严格拒绝集合外调用。
         self.allowed_tools: set[str] | None = None
@@ -192,12 +200,27 @@ class ToolExecutor:
         return out
 
     async def _call_mcp(self, name: str, args: dict) -> str:
-        """原生异步调 MCP（不再经线程池 + asyncio.run 反复重建事件循环）。"""
+        """原生异步调 MCP / HTTP-RPC（多端口直调与 MCP 客户端统一路由）。"""
         ep = self.routes.get(name) or self.endpoint or None
         if self.allowed_tools is not None and not ep:
-            return json.dumps({"status": "error", "message": f"工具「{name}」缺少有效 MCP 路由，已拒绝回退默认端点"},
+            return json.dumps({"status": "error", "message": f"工具「{name}」缺少有效路由端点，已拒绝回退默认端点"},
                               ensure_ascii=False)
-        res = await mcp_bridge.acall_tool(name, args, endpoint=ep)
+        wire = self.remote_names.get(name, name)
+        meta = self.route_meta.get(name) or {}
+        tr = meta.get("transport") or "sse"
+        auth = meta.get("auth") or "none"
+        token = meta.get("token") or ""
+        if name in self.http_rpc_tools:
+            # 多端口 HTTP-RPC 直调（如 :1314 / :1315）：免 MCP 中转直接发 GridStar 同款 POST JSON
+            res = await mcp_bridge.acall_http_rpc(wire, args, endpoint=ep or "")
+        elif name in self.generic_tools:
+            # GridStar MCP 直注工具：翻译为通用转发，函数名与参数原样发往目标 MCP 端点
+            res = await mcp_bridge.acall_tool("CallGridStarFunction",
+                                              {"function": wire, "param": args},
+                                              endpoint=ep, transport=tr, auth=auth, token=token)
+        else:
+            res = await mcp_bridge.acall_tool(wire, args, endpoint=ep,
+                                              transport=tr, auth=auth, token=token)
         if not res.get("ok"):
             return json.dumps({"status": "error", "message": res.get("error") or "调用失败"},
                               ensure_ascii=False)
@@ -230,7 +253,9 @@ def to_openai_schema(tools: list[dict]) -> list[dict]:
     """
     out = []
     for t in tools:
-        name = t.get("remote_name") or t.get("tool_id") or ""
+        # 模型可见名统一为 tool_id：跨后端同名工具带命名空间后缀，
+        # 与路由表/全量名单一致；真实 MCP 名在执行期经 remote_names 还原。
+        name = t.get("tool_id") or t.get("remote_name") or ""
         if not name:
             continue
         params = t.get("schema") or {}
@@ -241,6 +266,6 @@ def to_openai_schema(tools: list[dict]) -> list[dict]:
                       "additionalProperties": True}
         out.append({"type": "function",
                     "function": {"name": name,
-                                 "description": (t.get("description") or t.get("label") or name)[:300],
+                                 "description": (t.get("description") or t.get("label") or name)[:800],
                                  "parameters": params}})
     return out

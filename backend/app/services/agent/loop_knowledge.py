@@ -194,7 +194,7 @@ def _pick_remote(remote: list[dict], limit: int, must: set[str]) -> list[dict]:
         return remote[:limit]
 
     def _n(t: dict) -> str:
-        return (t.get("remote_name") or t.get("tool_id") or "").lower()
+        return (t.get("tool_id") or t.get("remote_name") or "").lower()
 
     forced = [t for t in remote if _n(t) in must]
     rest = [t for t in remote if _n(t) not in must]

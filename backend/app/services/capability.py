@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import json
 import re
+from urllib.parse import urlparse
 
 from ..repo import tool_repo
+from . import runtime_cfg
 
 
 # 中文意图 → 英文工具名词根映射。
@@ -84,20 +86,49 @@ def list_tools(domain: str = "", category: str = "", only_enabled: bool = True) 
     return out
 
 
+def _norm_ep(ep: str) -> str:
+    """端点归一化：判定「同一个后端」。/sse 后缀、尾斜杠、localhost 别名视为同一。"""
+    ep = (ep or "").strip().rstrip("/")
+    if ep.endswith("/sse"):
+        ep = ep[:-4].rstrip("/")
+    return ep.replace("://localhost", "://127.0.0.1")
+
+
+def _ns_tool_id(name: str, suffix: str, used: set[str]) -> str:
+    """为跨后端同名工具生成命名空间 ID（首个保留原名，其余 name__来源ID）。
+
+    模型可见名即 OpenAI function name，只允许 [A-Za-z0-9_-] 且 ≤64 字符，
+    故后缀取 client_id/service_id 并净化；仍冲突时追加数字尾缀。
+    """
+    s = re.sub(r"[^A-Za-z0-9_-]", "_", suffix or "x")
+    tid = f"{name}__{s}"[:64]
+    base, i = tid, 2
+    while tid in used:
+        tail = f"_{i}"
+        tid = base[:64 - len(tail)] + tail
+        i += 1
+    return tid
+
+
 def list_remote_tools(only_connected: bool = True, dedup: bool = True) -> list[dict]:
-    """MCP 客户端发现的远程工具（实时读 discovered_tools_json）。
+    """MCP 客户端发现的远程工具 + GridStar 直注工具（实时读库）。
 
     客户端被删除或停用后，这里的工具随之消失——这正是「感知删除」的实现。
 
-    两处修复（移植智能体循环时发现）：
-    1. **按工具名去重**。同一个 GridStar 服务被注册成多个 MCP 客户端时，
-       同名工具会重复出现几十次（实测 2592 条里大量重名），
-       既撑爆提示词又让模型困惑。按 name 保留最新注册的一份。
-    2. **带上 inputSchema**。原实现只取 name/description，
-       参数结构丢失后模型不知道该怎么传参，干脆不调工具。
+    多后端共存（1313 + 1314 + 更多）：
+    - 同一后端（端点归一化后相同）被注册成多个客户端 → 按 (端点, 名) 去重，
+      只保留一份，避免同名工具重复几十次撑爆提示词；
+    - 不同后端的同名工具 → 首个保留原名，其余得 `名__来源ID` 命名空间 ID，
+      同时进入能力清单、按各自端点路由；执行时 tool_exec 经 remote_name
+      映射回真实 MCP 工具名。模型可见名统一为 tool_id。
+    - 逐工具停用按 (端点, 名) 记录：停用一个客户端不误伤其他后端的同名工具，
+      同一后端的同名工具也不会被别的客户端「补回」（停了却还在）。
     """
     out: list[dict] = []
-    seen: set[str] = set()
+    used_ids: set[str] = set()
+    bare_owner: dict[str, str] = {}        # 原名 -> 首个占用者的归一化端点
+    emitted: set[tuple[str, str]] = set()  # (端点, 名) 已产出
+    blocked: set[tuple[str, str]] = set()  # (端点, 名) 被显式停用
     for c in tool_repo.list_clients():
         if only_connected and c.get("status") != "connected":
             continue
@@ -114,26 +145,93 @@ def list_remote_tools(only_connected: bool = True, dedup: bool = True) -> list[d
             off = set(json.loads(c.get("disabled_tools_json") or "[]"))
         except Exception:
             off = set()
+        ep = _norm_ep(c.get("endpoint") or "")
         for n in names:
             name = n if isinstance(n, str) else (n.get("name") or "")
             if not name:
                 continue
+            if name == "CallGridStarFunction":
+                # 通用转发是内部执行通道，不暴露给模型：防止绕过工具白名单/
+                # 挂载隔离按名直调任意 GridStar 函数。
+                continue
             if name in off:
-                # v3.24 #70 被**显式停用**的工具要占位（seen），否则同一个 GridStar
-                # 被注册成多个客户端时，去重会从另一个客户端把同名工具补回来，
-                # 表现为「停了却还在」。显式停用是人的决定，优先级高于「保留最新一份」。
-                seen.add(name)
+                blocked.add((ep, name))
                 continue
-            if dedup and name in seen:
+            if (ep, name) in blocked or (ep, name) in emitted:
                 continue
-            seen.add(name)
+            tid = name
+            if name in bare_owner and bare_owner[name] != ep and dedup:
+                tid = _ns_tool_id(name, c["client_id"], used_ids)
+            else:
+                bare_owner.setdefault(name, ep)
+            used_ids.add(tid)
+            emitted.add((ep, name))
             meta = n if isinstance(n, dict) else {}
-            out.append({"tool_id": name, "label": name, "remote_name": name,
+            desc = meta.get("description", "")
+            label = name
+            if tid != name:
+                label = f"{name}（{c['name']}）"
+                desc = f"[后端：{c['name']}] {desc}"
+            out.append({"tool_id": tid, "label": label, "remote_name": name,
                         "client_id": c["client_id"], "client_name": c["name"],
                         "endpoint": c.get("endpoint") or "",
+                        "transport": c.get("transport") or "sse",
+                        "auth": c.get("auth") or "none",
+                        "token": c.get("token") or "",
                         "origin": "mcp", "enabled": 1, "domain": "mcp",
-                        "description": meta.get("description", ""),
+                        "description": desc,
                         "schema": meta.get("inputSchema") or meta.get("input_schema") or {}})
+    # GridStar 直注工具（tool 表 gs_function 非空）：GridStar.exe 新注册的函数
+    # 在前端登记名称与参数 schema 后即进入可调用清单，无需新增 MCP 封装。
+    # 执行时 tool_exec 翻译为 CallGridStarFunction 通用转发（via_generic 标记）。
+    # 路由按所属 MCP 服务的端点：第二个后端（如 :1314）注册独立服务/封装实例后，
+    # 挂在其下的直注工具自动发往对应端点；未配端点时兜底本地托管实例。
+    # 同后端已有同名 MCP 封装时让位（静态封装优先）；跨后端同名则命名空间共存。
+    for t in tool_repo.discover_tools(only_enabled=True):
+        fn = (t.get("gs_function") or "").strip()
+        if not fn or fn == "CallGridStarFunction":
+            continue
+        try:
+            schema = json.loads(t.get("schema_json") or "{}")
+        except Exception:
+            schema = {}
+        svc = tool_repo.get_mcp_service(t.get("mcp_service_id") or "") or {}
+        proto = (svc.get("protocol") or "mcp").strip().lower()
+        ep_raw = (svc.get("endpoint") or "").strip().rstrip("/")
+        if proto == "http-rpc":
+            if ep_raw.isdigit() and 1 <= int(ep_raw) <= 65535:
+                ep_raw = f"http://127.0.0.1:{ep_raw}"
+            elif ep_raw and "://" not in ep_raw and ":" in ep_raw:
+                ep_raw = "http://" + ep_raw
+            ep_raw = ep_raw or runtime_cfg.http_url()
+        else:
+            if ep_raw and urlparse(ep_raw).path in ("", "/"):
+                ep_raw += "/sse"
+            ep_raw = ep_raw or runtime_cfg.mcp_sse()
+        ep = _norm_ep(ep_raw)
+        if (ep, fn) in emitted or (ep, fn) in blocked:
+            continue
+        tid = fn
+        if fn in bare_owner and bare_owner[fn] != ep and dedup:
+            tid = _ns_tool_id(fn, t.get("mcp_service_id") or "gs", used_ids)
+        else:
+            bare_owner.setdefault(fn, ep)
+        used_ids.add(tid)
+        emitted.add((ep, fn))
+        label = t.get("label") or fn
+        desc = t.get("description") or ""
+        if tid != fn:
+            src = svc.get("name") or "直注"
+            label = f"{label}（{src}）"
+            desc = f"[后端：{src}] {desc}"
+        out.append({"tool_id": tid, "label": label, "remote_name": fn,
+                    "client_id": "", "client_name": svc.get("name") or ("HTTP 直调" if proto == "http-rpc" else "GridStar 直注"),
+                    "endpoint": ep_raw, "origin": "platform", "enabled": 1,
+                    "domain": t.get("domain") or "mesh",
+                    "via_generic": proto != "http-rpc",
+                    "via_http_rpc": proto == "http-rpc",
+                    "protocol": proto,
+                    "description": desc, "schema": schema})
     return out
 
 
@@ -355,7 +453,8 @@ def discover(query_text: str = "", domain: str = "", top_tools: int = 12,
         # v3.50：全量工具名（不受 top_tools 截断）。提示词据此告知模型
         # 「平台一共有这些工具」，避免它把未加载 schema 的工具误判为不存在。
         "tool_all_names": [t["tool_id"] for t in tools],
-        "remote_all_names": [t.get("remote_name") or t["tool_id"] for t in remote],
+        # 模型可见名统一为 tool_id（跨后端同名时为命名空间 ID），与 schema/路由一致
+        "remote_all_names": [t["tool_id"] for t in remote],
         "skills": skills, "matched_skills": matched,
         "categories": cats, "facets": fs, "degraded": degraded,
         "live": True,  # 标记：本清单为实时查询结果，非缓存
@@ -418,7 +517,7 @@ def build_capability_prompt(d: dict) -> str:
             lines.append(f"- {t['tool_id']}：{(t.get('description') or t.get('label') or '')[:80]}")
     remote_all = d.get("remote_all_names") or [t["tool_id"] for t in (d.get("remote_tools") or [])]
     if remote_all:
-        loaded = [t.get("remote_name") or t["tool_id"] for t in (d.get("remote_tools") or [])]
+        loaded = [t["tool_id"] for t in (d.get("remote_tools") or [])]
         loaded_set = set(loaded)
         rest = [n for n in remote_all if n not in loaded_set]
         lines.append("【MCP 远程工具（共 %d 个，**全部真实可用**）】" % d.get("remote_total", len(remote_all)))

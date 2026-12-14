@@ -353,6 +353,142 @@ def read_package_file(skill_id: str, rel_path: str, skill_row: dict | None = Non
     }
 
 
+def _sync_skill_db_after_fs(skill_id: str, row: dict, target_dir: Path, edited_rel: str = "") -> dict:
+    """磁盘文件变更后同步回写 skill 表的 source_path / steps_json.resources / content。"""
+    files = scan_skill_files(target_dir)
+    resources = [f["path"] for f in files if not f["is_entry"]]
+    entry_md = target_dir / "SKILL.md"
+    if not entry_md.is_file() and files:
+        entry_md = target_dir / files[0]["path"]
+    old_steps: list = []
+    try:
+        parsed = json.loads(row.get("steps_json") or "[]")
+        old_steps = parsed.get("steps", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+    except Exception:
+        old_steps = []
+    steps_json = (
+        json.dumps({"steps": old_steps, "resources": resources}, ensure_ascii=False)
+        if resources else json.dumps(old_steps, ensure_ascii=False)
+    )
+    fields: dict = {
+        "source_path": str(entry_md) if entry_md.is_file() else "",
+        "steps_json": steps_json,
+    }
+    if row.get("source") == "manual":
+        fields["source"] = "upload"
+    if entry_md.is_file() and (not edited_rel or edited_rel == "SKILL.md" or entry_md.name == Path(edited_rel).name):
+        text = entry_md.read_text(encoding="utf-8", errors="replace")
+        meta, body = parse_skill_md(text)
+        if body or edited_rel == "SKILL.md":
+            fields["content"] = body
+        if meta.get("description") and edited_rel == "SKILL.md":
+            fields["description"] = meta["description"]
+        if meta.get("trigger") and edited_rel == "SKILL.md":
+            fields["trigger"] = meta["trigger"]
+    tool_repo.update_skill(skill_id, fields)
+    return {
+        "files": files,
+        "resources": resources,
+        "tree": build_file_tree(files),
+        "source_path": str(target_dir),
+    }
+
+
+def _ensure_writable_dir(skill_id: str, row: dict) -> Path:
+    """确保 Skill 在 DATA_DIR/skills/<skill_id>/ 拥有可写托管目录（内置/外部目录写时复制，绝不改动原目录）。"""
+    target_dir = (SKILLS_DATA_DIR / safe_segment(skill_id, label="skill_id")).resolve()
+    if not target_dir.is_relative_to(SKILLS_DATA_DIR.resolve()):
+        raise err("SCOPE_FORBIDDEN", "非法 Skill 存储目录")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    existing = resolve_skill_dir(skill_id, row.get("name", ""), row.get("source_path") or "")
+    if existing and existing.is_dir() and existing.resolve() != target_dir:
+        for f in scan_skill_files(existing):
+            src = existing / f["path"]
+            dst = target_dir / f["path"]
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not dst.exists():
+                shutil.copy2(src, dst)
+    elif not existing:
+        # 纯手工 Skill 首次编辑文件时把 DB 正文物化为 SKILL.md
+        entry = target_dir / "SKILL.md"
+        if not entry.exists():
+            entry.write_text(row.get("content") or row.get("description") or "", encoding="utf-8")
+    return target_dir
+
+
+def save_package_file(skill_id: str, rel_path: str, content: str, skill_row: dict | None = None) -> dict:
+    """新建或编辑 Skill 包内指定文件并同步 DB；对外部内置目录执行写时复制。"""
+    row = skill_row or tool_repo.get_skill(skill_id)
+    if not row:
+        raise err("NOT_FOUND", "Skill 不存在")
+    rel = _sanitize_rel_path(rel_path)
+    ext = Path(rel).suffix.lower()
+    if ext not in ALLOWED_EXTS:
+        raise err("VALIDATION_ERROR", f"不支持的 Skill 文件类型（{ext or '无扩展名'}）：{rel}")
+    raw = (content or "").encode("utf-8")
+    if len(raw) > MAX_SINGLE_FILE_BYTES:
+        raise err("VALIDATION_ERROR", f"单文件超过 2 MB 上限：{rel}")
+    target_dir = _ensure_writable_dir(skill_id, row)
+    dst = (target_dir / rel).resolve()
+    if not dst.is_relative_to(target_dir):
+        raise err("SCOPE_FORBIDDEN", f"文件路径越出 Skill 目录：{rel}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(raw)
+    synced = _sync_skill_db_after_fs(skill_id, row, target_dir, edited_rel=rel)
+    text = content or ""
+    return {
+        "ok": True,
+        "skill_id": skill_id,
+        "file": {
+            "skill_id": skill_id,
+            "path": rel,
+            "name": dst.name,
+            "ext": ext,
+            "size": len(raw),
+            "lines": text.count("\n") + (1 if text else 0),
+            "content": text,
+        },
+        "total_files": len(synced["files"]),
+        **synced,
+    }
+
+
+def delete_package_file(skill_id: str, rel_path: str, skill_row: dict | None = None) -> dict:
+    """删除 Skill 包内单个文件（禁止删除主文件 SKILL.md 或最后一个文件），并清理空子目录。"""
+    row = skill_row or tool_repo.get_skill(skill_id)
+    if not row:
+        raise err("NOT_FOUND", "Skill 不存在")
+    rel = _sanitize_rel_path(rel_path)
+    if rel == "SKILL.md":
+        raise err("VALIDATION_ERROR", "主文件 SKILL.md 不可删除；如需移除整个 Skill 请在卡片上点击删除")
+    target_dir = _ensure_writable_dir(skill_id, row)
+    dst = (target_dir / rel).resolve()
+    if not dst.is_relative_to(target_dir):
+        raise err("SCOPE_FORBIDDEN", f"文件路径越出 Skill 目录：{rel}")
+    if not dst.exists() or not dst.is_file():
+        raise err("NOT_FOUND", f"文件不存在：{rel}")
+    cur_files = scan_skill_files(target_dir)
+    if len(cur_files) <= 1:
+        raise err("VALIDATION_ERROR", "Skill 包至少保留一个文件；如需移除整个 Skill 请在卡片上点击删除")
+    dst.unlink()
+    # 清理变空的父子目录（绝不删除 target_dir 自身）
+    parent = dst.parent
+    while parent != target_dir and parent.is_relative_to(target_dir):
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+    synced = _sync_skill_db_after_fs(skill_id, row, target_dir)
+    return {
+        "ok": True,
+        "skill_id": skill_id,
+        "deleted": rel,
+        "total_files": len(synced["files"]),
+        **synced,
+    }
+
+
 def cleanup_uploaded_dir(source_path: str | None) -> None:
     """删除托管上传的 Skill 目录（严格限定仅清理 DATA_DIR/skills 下目录，绝不碰外部目录）。"""
     if not source_path:

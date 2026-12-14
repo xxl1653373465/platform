@@ -42,11 +42,13 @@ def _registry():
     from . import (m001_baseline, m002_legacy_repair, m003_incremental_columns,
                    m004_facet_tombstone, m005_agent_knowledge_config,
                    m006_hot_query_indexes, m007_entry_file_and_indexes,
-                   m008_agent_mount_modes)
+                   m008_agent_mount_modes, m009_tool_gs_function,
+                   m010_app_setting, m011_mcp_service_protocol)
     return [m001_baseline, m002_legacy_repair, m003_incremental_columns,
             m004_facet_tombstone, m005_agent_knowledge_config,
             m006_hot_query_indexes, m007_entry_file_and_indexes,
-            m008_agent_mount_modes]
+            m008_agent_mount_modes, m009_tool_gs_function,
+            m010_app_setting, m011_mcp_service_protocol]
 
 
 def run_migrations(c: sqlite3.Connection) -> int:

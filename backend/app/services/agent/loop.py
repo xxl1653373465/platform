@@ -317,10 +317,13 @@ async def run_agent_loop(
         full_routes = {t["tool_id"]: t.get("endpoint", "") for t in full_remote if t.get("endpoint")}
         has_tool_restrict = agent is not None and agent_registry.effective_mode(agent, "tools") == "mounted"
         if not executor.sandbox or is_dispatcher or has_tool_restrict:
-            allowed_ext: set[str] = {
-                (t.get("remote_name") or t.get("tool_id") or "")
-                for t in full_remote if (t.get("remote_name") or t.get("tool_id"))
-            }
+            allowed_ext: set[str] = set()
+            for t in full_remote:
+                # tool_id 是模型可见名（跨后端同名带命名空间后缀），remote_name 一并放行
+                if t.get("tool_id"):
+                    allowed_ext.add(t["tool_id"])
+                if t.get("remote_name"):
+                    allowed_ext.add(t["remote_name"])
             allowed_ext.update(caps.get("remote_all_names") or [])
             allowed_ext.update(caps.get("tool_all_names") or [])
             executor.allowed_tools = allowed_ext
@@ -334,8 +337,22 @@ async def run_agent_loop(
         cap_prompt = capability.build_capability_prompt(caps)
         remote = caps.get("remote_tools") or []
         mcp_tools = to_openai_schema(remote)
-        # 刷新工具路由：保留裁剪前的完整允许路由，同名工具去重后发往对应客户端
+        # 刷新工具路由：保留裁剪前的完整允许路由，按 tool_id 发往对应客户端/后端
         executor.routes = full_routes
+        executor.route_meta = {
+            t["tool_id"]: {
+                "transport": t.get("transport") or "sse",
+                "auth": t.get("auth") or "none",
+                "token": t.get("token") or "",
+            }
+            for t in full_remote if t.get("tool_id")
+        }
+        # tool_id → 真实 MCP/后端函数名：跨后端同名工具的 tool_id 带命名空间后缀，执行时还原
+        executor.remote_names = {t["tool_id"]: (t.get("remote_name") or t["tool_id"])
+                                 for t in full_remote}
+        # GridStar MCP 直注工具（经 CallGridStarFunction 转发）与多端口 HTTP-RPC 直调工具（免中转直发）
+        executor.generic_tools = {t["tool_id"] for t in full_remote if t.get("via_generic")}
+        executor.http_rpc_tools = {t["tool_id"] for t in full_remote if t.get("via_http_rpc")}
         all_tools = mcp_tools + INTERNAL_TOOLS
 
         # ---- 总调度：暴露 call_agent + 实时智能体目录 ----

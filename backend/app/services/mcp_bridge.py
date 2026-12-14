@@ -146,6 +146,78 @@ async def acall_tool(name: str, args: dict | None = None, endpoint: str | None =
                 "endpoint": ep}
 
 
+def normalize_http_rpc_endpoint(endpoint: str) -> str:
+    """规范化 GridStar 同款 HTTP-RPC 后端端点（支持纯端口号 1314、IP:端口 或 http/https）。"""
+    ep = (endpoint or "").strip().rstrip("/")
+    if not ep:
+        raise err("VALIDATION_ERROR", "HTTP-RPC 端点不能为空")
+    if ep.isdigit() and 1 <= int(ep) <= 65535:
+        ep = f"http://127.0.0.1:{ep}"
+    elif "://" not in ep and ":" in ep:
+        ep = "http://" + ep
+    parsed = urlparse(ep)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise err("VALIDATION_ERROR", f"非法 HTTP-RPC 地址（支持端口号、IP:端口 或 http/https）：{endpoint}")
+    return ep
+
+
+def _rpc_server_error(payload: Any) -> str:
+    """与 gridstar_mcp/client.py 同口径：识别后端在 HTTP 200 JSON 中自报的业务失败。"""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("error", "errorMessage", "error_message", "errMsg"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for key in ("success", "ok"):
+        if payload.get(key) is False:
+            return f"后端返回 {key}=false"
+    if payload.get("failed") is True:
+        return "后端返回 failed=true"
+    return ""
+
+
+async def acall_http_rpc(function: str, args: dict | None = None, endpoint: str = "",
+                         timeout_ms: int = 300000) -> dict:
+    """直接以 GridStar 同款 HTTP POST JSON 协议调用任意端口（如 1313 / 1314 / 1315），无需 MCP 中转。"""
+    import httpx
+    ep = normalize_http_rpc_endpoint(endpoint)
+    timeout_s = max(5.0, float(timeout_ms or 300000) / 1000.0)
+    started = time.time()
+    body = {"function": function, "param": args or {}}
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s, trust_env=False) as cli:
+            r = await cli.post(ep, headers={"Content-Type": "application/json"}, json=body)
+        if r.status_code >= 400:
+            return {"ok": False, "tool": function, "args": args or {}, "result": None,
+                    "error": f"HTTP {r.status_code}: {r.text[:400]}",
+                    "duration_ms": int((time.time() - started) * 1000), "endpoint": ep}
+        try:
+            data = r.json()
+        except Exception:
+            return {"ok": True, "tool": function, "args": args or {}, "result": r.text, "error": None,
+                    "duration_ms": int((time.time() - started) * 1000), "endpoint": ep}
+        if not isinstance(data, dict):
+            return {"ok": True, "tool": function, "args": args or {}, "result": data, "error": None,
+                    "duration_ms": int((time.time() - started) * 1000), "endpoint": ep}
+        result_val = data.get("result") if "result" in data else data
+        err_txt = _rpc_server_error(data)
+        explicit_ok = result_val is True or (isinstance(result_val, str) and result_val.strip().lower() == "true")
+        if err_txt and not explicit_ok:
+            return {"ok": False, "tool": function, "args": args or {}, "result": result_val, "error": err_txt,
+                    "duration_ms": int((time.time() - started) * 1000), "endpoint": ep}
+        return {"ok": True, "tool": function, "args": args or {}, "result": result_val, "error": None,
+                "duration_ms": int((time.time() - started) * 1000), "endpoint": ep}
+    except httpx.TimeoutException:
+        return {"ok": False, "tool": function, "args": args or {}, "result": None,
+                "error": f"TimeoutError: HTTP-RPC 调用超时（>{int(timeout_s)}s）",
+                "duration_ms": int((time.time() - started) * 1000), "endpoint": ep}
+    except Exception as exc:
+        return {"ok": False, "tool": function, "args": args or {}, "result": None,
+                "error": f"{type(exc).__name__}: {exc}",
+                "duration_ms": int((time.time() - started) * 1000), "endpoint": ep}
+
+
 def call_tool(name: str, args: dict | None = None, endpoint: str | None = None,
               transport: str = "sse", timeout_ms: int = 300000,
               auth: str = "none", token: str = "") -> dict:
