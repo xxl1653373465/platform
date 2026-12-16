@@ -31,7 +31,7 @@ def judge_rule(content: str) -> dict:
 
 
 def judge(session_id: str, content: str, agent: str = "OrchestratorAgent", reply: str = "",
-          submitter: str = "") -> dict:
+          submitter: str = "", source: str = "智能问答对话沉淀") -> dict:
     """判定一轮对话是否值得沉淀、沉淀到哪。
 
     2026-12-01 优化（用户反馈：不是每次对话都要沉淀）：
@@ -87,7 +87,7 @@ def judge(session_id: str, content: str, agent: str = "OrchestratorAgent", reply
         out["type"] = "ambiguous"
     card_id = uid("cc-")
     approval_repo.insert_capture_card(card_id, session_id, out["type"], out["summary"], out["title"],
-                                      json.dumps(out["tags"], ensure_ascii=False), "智能问答对话沉淀",
+                                      json.dumps(out["tags"], ensure_ascii=False), source,
                                       "pending", out["rule"], out["judged_by"])
     out["card_id"] = card_id
     out["session_id"] = session_id
@@ -99,7 +99,7 @@ def judge(session_id: str, content: str, agent: str = "OrchestratorAgent", reply
         from ..repo import approval_repo as _repo
         _module = "memory" if out["type"] == "memory" else "knowledge"
         _appr.create_pending(_module, title=out["title"], summary=out["summary"],
-                             tags=out["tags"], source="智能问答对话沉淀", scope=out["scope"],
+                             tags=out["tags"], source=source, scope=out["scope"],
                              submitter=submitter or "system", rule=out["rule"],
                              target="memory" if _module == "memory" else "lib-mesh",
                              type_="experience" if _module == "memory" else "knowledge")

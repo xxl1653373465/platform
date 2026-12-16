@@ -221,6 +221,34 @@ def patch_config(body: dict, request: Request):
     return {"ok": True, "changed": changed, "config": {**_CONFIG}}
 
 
+def _build_agent_capture_text(reply: str, seen_calls: dict, sub_agents: dict) -> str:
+    """为全局经验沉淀判定拼接紧凑的工具执行与反思摘要，帮助判定器识别踩坑/改参/成功基线。"""
+    lines: list[str] = []
+    for c in list(seen_calls.values())[:10]:
+        nm = c.get("tool") or c.get("name") or ""
+        if not nm or nm in ("create_plan", "update_plan", "load_tools", "read_skill"):
+            continue
+        ok = c.get("ok")
+        status = "成功" if ok else ("失败" if ok is False else "执行")
+        args_s = json.dumps(c.get("args") or {}, ensure_ascii=False)[:120]
+        extra = ""
+        if ok is False and c.get("error"):
+            extra = f"（错误：{str(c.get('error'))[:80]}）"
+        lines.append(f"- {nm}({args_s}) -> {status}{extra}")
+    for sa in list(sub_agents.values())[:4]:
+        sa_name = sa.get("name") or sa.get("agent_id") or "子智能体"
+        for c in list((sa.get("_seen") or {}).values())[:6]:
+            nm = c.get("tool") or c.get("name") or ""
+            if not nm or nm in ("create_plan", "update_plan", "load_tools", "read_skill"):
+                continue
+            status = "成功" if c.get("ok") else ("失败" if c.get("ok") is False else "执行")
+            lines.append(f"- [{sa_name}] {nm} -> {status}")
+    if not lines:
+        return reply
+    digest = "\n".join(lines[:14])[:600]
+    return f"{reply}\n\n[本轮工具执行摘要]\n{digest}"
+
+
 @router.post("/agent/run")
 async def run(body: dict, request: Request):
     """运行智能体循环，SSE 返回事件流。
@@ -519,6 +547,29 @@ async def run(body: dict, request: Request):
                     events.publish("agent.run.finished",
                                    {"session_id": sid, "turns": eff_done.get("turns"),
                                     "stop_reason": eff_done.get("stop_reason")}, producer="AgentLoop")
+                    # 智能体正常完成任务后异步触发全局经验/知识沉淀判定（不阻塞最终回复下发；沙箱/暂停/异常跳过）
+                    _sr = eff_done.get("stop_reason") or ""
+                    if (not sandbox and reply and not ask_payload
+                            and _sr not in ("waiting_user", "error", "cancelled")):
+                        _judge_reply = _build_agent_capture_text(reply, seen_calls, sub_agents)
+                        _submitter = cu.get("name") or "system"
+
+                        async def _run_capture_judge(
+                            _sid: str = sid, _msg: str = message, _ag: str = agent_name,
+                            _rep: str = _judge_reply, _sub: str = _submitter,
+                        ) -> None:
+                            try:
+                                from ..services import capture_judge
+                                await asyncio.to_thread(
+                                    capture_judge.judge, _sid, _msg, _ag,
+                                    reply=_rep, submitter=_sub, source="智能体对话沉淀",
+                                )
+                            except Exception as exc:
+                                logger.warning("智能体经验沉淀判定失败：%s", exc)
+
+                        _jt = asyncio.create_task(_run_capture_judge())
+                        _BG_TASKS.add(_jt)
+                        _jt.add_done_callback(_BG_TASKS.discard)
         except Exception as exc:
             logger.warning("智能体收尾失败：%s", exc)
         finally:
