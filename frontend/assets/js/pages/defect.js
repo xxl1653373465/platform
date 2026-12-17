@@ -690,7 +690,7 @@ export default async function (q) {
         const mid = D.trainModel;
         const lm = modelOf(mid);
         const pend = D.pendingByModel[mid] || 0;
-        const dir = ANNO_DIR + '\\' + (mid || 'model');
+        const dir = ANNO_DIR() + '\\' + (mid || 'model');
         const running = D.train.status === 'running';
         const active = (lm.versions || []).find(v => v.status === 'active') || {};
         box.innerHTML = `
@@ -890,7 +890,7 @@ export default async function (q) {
           </div>
           <label class="field mt8"><span>位置描述</span><input class="input" id="cf-loc" value="${esc(d.location)}"></label>
           <label class="field mt8"><span>纠错备注</span><input class="input" id="cf-note" placeholder="例如：尾段对接环实际为 2 处，第 3 处是识别重复"></label>
-          <div class="note-line mt10"><span class="ic">✦</span><span>保存即回流 <b id="cf-target-model">${esc(t.model)}</b> 的标注样本（${esc(ANNO_DIR)}，corrected=true），并进入该模型的增量训练样本池。</span></div>
+          <div class="note-line mt10"><span class="ic">✦</span><span>保存即回流 <b id="cf-target-model">${esc(t.model)}</b> 的标注样本（${esc(ANNO_DIR())}，corrected=true），并进入该模型的增量训练样本池。</span></div>
           <div class="pf-actions" style="justify-content:flex-end"><button class="btn" data-x>取消</button><button class="btn primary" id="cf-save">保存并回流</button></div>`, { wide: true });
         m.el.querySelector('[data-x]').onclick = m.close;
         m.el.querySelector('#cf-type').onchange = e => {
@@ -1019,7 +1019,7 @@ export default async function (q) {
         try {
           const before = totalQty();
           const r = await post('/defect/plan/execute', {
-            plan: D.plan, cleanFiles: existNames.map(cleanName), cleanDir: EXPORT_DIR,
+            plan: D.plan, cleanFiles: existNames.map(cleanName), cleanDir: EXPORT_DIR(),
             before, round: D.round, real: false,
           });
           clearInterval(timer);
@@ -1104,7 +1104,7 @@ export default async function (q) {
         const files = D.cleanFiles.length ? D.cleanFiles : existNames.filter(fileClean).map(cleanName);
         if (!files.length) { toast('还没有干净数模：请人工确认识别正确并完成处理与确认。', 'warn'); return; }
         try {
-          await post('/flow/context/handover', { from: 'defect', cleanFiles: files, cleanDir: EXPORT_DIR, skip_stages: ['watertight'], verify_only: true });
+          await post('/flow/context/handover', { from: 'defect', cleanFiles: files, cleanDir: EXPORT_DIR(), skip_stages: ['watertight'], verify_only: true });
           toast(`已携带 <b>${files.length} 个干净数模</b> 流转到网格生成。`, 'ok');
           setTimeout(() => go('mesh', { tab: 'part' }), 320);
         } catch (e) { toast(esc(e.message), 'err'); }

@@ -26,13 +26,15 @@ if not errorlevel 1 goto running
 set "PORT_PID="
 for /f "tokens=5" %%P in ('netstat -ano ^| findstr ":8010" ^| findstr "LISTENING"') do set "PORT_PID=%%P"
 if defined PORT_PID goto busy
-echo [INFO] Starting CFD Platform...
+echo [INFO] Starting CFD Platform... (cold start may take up to ~90s, each dot = 1s)
 start "CFD Platform API" /min "%ROOT%\platform\scripts\run_backend.bat"
-for /L %%i in (1,1,40) do (
+for /L %%i in (1,1,90) do (
   "%PY%" -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8010/api/v1/health',timeout=2)" >nul 2>&1
   if not errorlevel 1 goto ok
+  <nul set /p "=."
   ping -n 2 127.0.0.1 >nul
 )
+echo.
 goto fail
 :ok
 echo [OK] CFD Platform is running: %URL%
@@ -50,7 +52,7 @@ echo [ERROR] Stop that process, then run this file again.
 pause
 exit /b 1
 :fail
-echo [ERROR] Backend failed to start in 40s. Log: %LOG%
+echo [ERROR] Backend failed to start in ~90s. Log: %LOG%
 powershell -NoProfile -Command "if (Test-Path -LiteralPath '%LOG%') { Get-Content -LiteralPath '%LOG%' -Tail 20 }"
 pause
 exit /b 1

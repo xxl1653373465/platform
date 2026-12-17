@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CFD 网格生成智能平台 · 系统架构</title>
+<style>
+:root{
+  --bg:#0a1020;--bg2:#0d1526;--panel:rgba(17,26,46,.82);--panel2:rgba(23,34,58,.6);
+  --line:rgba(148,163,184,.16);--line2:rgba(148,163,184,.32);
+  --tx:#e2e8f0;--tx2:#94a3b8;--tx3:#64748b;
+  --cyan:#38bdf8;--violet:#a78bfa;--green:#34d399;--amber:#fbbf24;--rose:#fb7185;
+  --rag:#34d399;--agent:#a78bfa;--sup:#fbbf24;
+  --glow:0 0 0 1px rgba(56,189,248,.25),0 8px 30px rgba(2,8,23,.55);--grid:rgba(56,189,248,.045);
+}
+[data-theme="light"]{
+  --bg:#f3f6fb;--bg2:#eaeff7;--panel:rgba(255,255,255,.94);--panel2:rgba(241,245,250,.85);
+  --line:rgba(100,116,139,.2);--line2:rgba(100,116,139,.4);
+  --tx:#0f172a;--tx2:#475569;--tx3:#94a3b8;--grid:rgba(37,99,235,.05);
+  --glow:0 0 0 1px rgba(37,99,235,.18),0 8px 24px rgba(15,23,42,.1);
+}
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:"Segoe UI",system-ui,-apple-system,"Microsoft YaHei",sans-serif;background:var(--bg);color:var(--tx);min-height:100vh;overflow-x:hidden;
+  background-image:linear-gradient(var(--grid) 1px,transparent 1px),linear-gradient(90deg,var(--grid) 1px,transparent 1px),radial-gradient(1200px 500px at 50% -10%,rgba(56,189,248,.08),transparent 60%);
+  background-size:36px 36px,36px 36px,100% 100%}
+.mono{font-family:ui-monospace,Consolas,monospace}
+header{position:sticky;top:0;z-index:50;display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:13px 26px;
+  background:color-mix(in srgb,var(--bg) 82%,transparent);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:12px;margin-right:auto}
+.logo{width:38px;height:38px;border-radius:10px;display:grid;place-items:center;flex:none;background:linear-gradient(135deg,#0ea5e9,#6366f1);box-shadow:0 4px 18px rgba(14,165,233,.4)}
+.logo svg{width:22px;height:22px}
+.brand h1{font-size:16.5px;font-weight:700;letter-spacing:.5px}
+.brand p{font-size:11.5px;color:var(--tx2);margin-top:2px}
+.ver{font-size:10.5px;padding:2px 8px;border-radius:20px;border:1px solid var(--line2);color:var(--cyan);margin-left:8px;vertical-align:2px}
+.filters{display:flex;gap:6px;flex-wrap:wrap}
+.fbtn{padding:7px 13px;border-radius:9px;border:1px solid var(--line2);background:transparent;color:var(--tx2);font-size:12.5px;cursor:pointer;transition:.2s;display:flex;align-items:center;gap:7px}
+.fbtn .dot{width:7px;height:7px;border-radius:50%;background:var(--tx3)}
+.fbtn:hover{color:var(--tx);border-color:var(--cyan)}
+.fbtn.on{color:var(--tx);background:var(--panel2);border-color:var(--cyan);box-shadow:0 0 12px rgba(56,189,248,.18)}
+.fbtn[data-f="rag"] .dot{background:var(--rag)}.fbtn[data-f="agent"] .dot{background:var(--agent)}
+.fbtn[data-f="ingest"] .dot{background:var(--sup)}.fbtn[data-f="all"] .dot{background:var(--cyan)}
+.thbtn{width:36px;height:36px;border-radius:9px;border:1px solid var(--line2);background:transparent;color:var(--tx2);cursor:pointer;font-size:15px;transition:.2s}
+.thbtn:hover{color:var(--cyan);border-color:var(--cyan)}
+.stats{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;padding:18px 24px 4px;max-width:1280px;margin:0 auto}
+.stat{padding:8px 16px;border:1px solid var(--line);border-radius:11px;background:var(--panel2);text-align:center;min-width:112px}
+.stat b{display:block;font-size:17px;color:var(--cyan);font-variant-numeric:tabular-nums}
+.stat span{font-size:11px;color:var(--tx2)}
+#stage{position:relative;max-width:1280px;margin:14px auto 0;padding:10px 26px 26px}
+#wires{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:1;overflow:visible}
+#wires path{fill:none;stroke:var(--line2);stroke-width:1.6;transition:opacity .3s,stroke .3s}
+#wires path.dash{stroke-dasharray:5 5}
+#wires path.flow{stroke-dasharray:7 6;animation:dash 1.1s linear infinite}
+#wires path.hl{stroke-width:2.4}
+#wires path.dim{opacity:.08}
+#wires text{font-size:10.5px;fill:var(--tx2);transition:opacity .3s}
+#wires text.dim{opacity:.08}
+@keyframes dash{to{stroke-dashoffset:-13}}
+.layer{position:relative;z-index:2;margin-bottom:36px;opacity:0;transform:translateY(14px);animation:rise .6s forwards}
+@keyframes rise{to{opacity:1;transform:none}}
+.lhead{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.lnum{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;font-size:12px;font-weight:700;flex:none;
+  background:linear-gradient(135deg,rgba(56,189,248,.2),rgba(99,102,241,.2));border:1px solid var(--line2);color:var(--cyan)}
+.lname{font-size:13.5px;font-weight:700;letter-spacing:1px}
+.ldesc{font-size:11.5px;color:var(--tx3)}
+.lhead::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,var(--line2),transparent)}
+.row{display:flex;gap:14px;justify-content:center;flex-wrap:wrap}
+.node{position:relative;flex:1;min-width:198px;max-width:340px;padding:13px 15px 11px;cursor:pointer;
+  background:var(--panel);border:1px solid var(--line);border-radius:13px;transition:transform .22s,box-shadow .22s,border-color .22s,opacity .3s}
+.node::before{content:"";position:absolute;left:0;top:12px;bottom:12px;width:3px;border-radius:3px;background:var(--ac,var(--cyan))}
+.node:hover{transform:translateY(-3px);box-shadow:var(--glow);border-color:var(--ac,var(--cyan))}
+.node.dim{opacity:.15}
+.node.lit{border-color:var(--ac,var(--cyan));box-shadow:0 0 0 1px var(--ac,var(--cyan)),0 6px 22px rgba(2,8,23,.4)}
+.n-top{display:flex;align-items:center;gap:8px}
+.n-title{font-size:13.5px;font-weight:700}
+.n-tag{margin-left:auto;font-size:9.5px;padding:2px 7px;border-radius:20px;border:1px solid var(--line2);color:var(--tx2);white-space:nowrap}
+.n-sub{font-size:11.5px;color:var(--tx2);margin-top:6px;line-height:1.55}
+.n-file{font-size:10px;color:var(--tx3);margin-top:7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.node[data-r="rag"]{--ac:var(--rag)}.node[data-r="agent"]{--ac:var(--agent)}
+.node[data-r="both"]{--ac:var(--cyan)}.node[data-r="sup"]{--ac:var(--sup)}
+.duo{display:flex;gap:16px;align-items:stretch}
+.grp{flex:1;border:1px dashed var(--line2);border-radius:16px;padding:16px 14px;background:var(--panel2)}
+.grp-t{position:absolute;top:-9px;left:16px;font-size:10.5px;padding:1px 10px;border-radius:20px;background:var(--bg2);border:1px solid var(--line2)}
+.grp{position:relative}
+.grp.rag .grp-t{color:var(--rag)}.grp.agent .grp-t{color:var(--agent)}
+.grp .col{display:flex;flex-direction:column;gap:28px}
+.grp .node{max-width:none}
+.grp .pair{display:flex;gap:14px}
+.grp .pair .node{min-width:0}
+.node.wide{max-width:780px;flex:2}
+.node.db{border-style:dashed}
+.aux{max-width:1280px;margin:6px auto 0;padding:0 26px;display:flex;flex-direction:column;gap:10px}
+.aux-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:11px 16px;border:1px solid var(--line);border-radius:13px;background:var(--panel2);transition:.3s}
+.aux-row.dim{opacity:.25}
+.aux-row.lit{border-color:var(--sup);box-shadow:0 0 14px rgba(251,191,36,.12)}
+.aux-t{font-size:12px;font-weight:700;color:var(--sup);margin-right:6px;white-space:nowrap}
+.chip{font-size:11px;padding:4px 11px;border-radius:8px;border:1px solid var(--line2);background:var(--panel);color:var(--tx2);white-space:nowrap}
+.arr{color:var(--tx3);font-size:12px}
+.legend{display:flex;gap:22px;justify-content:center;flex-wrap:wrap;padding:22px;font-size:11.5px;color:var(--tx2)}
+.legend i{display:inline-block;width:26px;height:0;border-top:2px solid var(--line2);vertical-align:middle;margin-right:6px}
+.legend i.d{border-top-style:dashed}
+.legend i.f{border-top:2px dashed var(--cyan)}
+footer{text-align:center;font-size:11px;color:var(--tx3);padding:8px 0 26px}
+#drawer{position:fixed;top:0;right:-430px;width:410px;max-width:92vw;height:100vh;z-index:100;background:var(--bg2);
+  border-left:1px solid var(--line2);box-shadow:-12px 0 40px rgba(2,8,23,.5);transition:right .32s cubic-bezier(.4,0,.2,1);display:flex;flex-direction:column}
+#drawer.open{right:0}
+.d-head{padding:20px 22px 14px;border-bottom:1px solid var(--line);position:relative}
+.d-head h2{font-size:16px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.d-close{position:absolute;top:16px;right:16px;width:30px;height:30px;border-radius:8px;border:1px solid var(--line2);background:transparent;color:var(--tx2);cursor:pointer}
+.d-close:hover{color:var(--rose);border-color:var(--rose)}
+.d-body{padding:18px 22px;overflow-y:auto;flex:1}
+.d-sec{margin-bottom:18px}
+.d-sec h3{font-size:11px;color:var(--tx3);letter-spacing:2px;margin-bottom:8px}
+.d-sec p{font-size:12.5px;line-height:1.75;color:var(--tx2)}
+.d-file,.d-ep{display:block;font-size:11px;padding:6px 10px;border-radius:8px;background:var(--panel);border:1px solid var(--line);margin-bottom:6px;word-break:break-all;font-family:ui-monospace,Consolas,monospace}
+.d-file{color:var(--cyan)}.d-ep{color:var(--green)}
+#mask{position:fixed;inset:0;background:rgba(2,8,23,.45);z-index:90;opacity:0;pointer-events:none;transition:.3s}
+#mask.show{opacity:1;pointer-events:auto}
+@media (max-width:900px){.duo{flex-direction:column}.grp .pair{flex-direction:column}}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg></div>
+    <div>
+      <h1>CFD 网格生成智能平台 · 系统架构<span class="ver mono">v3.54</span></h1>
+      <p>从输入到输出 · 知识库 / Skill / MCP / 多智能体 全链路</p>
+    </div>
+  </div>
+  <div class="filters">
+    <button class="fbtn on" data-f="all"><span class="dot"></span>全景总览</button>
+    <button class="fbtn" data-f="rag"><span class="dot"></span>RAG 问答路线</button>
+    <button class="fbtn" data-f="agent"><span class="dot"></span>Agent 执行路线</button>
+    <button class="fbtn" data-f="ingest"><span class="dot"></span>知识入库与管理面</button>
+  </div>
+  <button class="thbtn" id="theme" title="切换浅色 / 深色主题">◐</button>
+</header>
+
+<div class="stats" id="stats"></div>
+
+<main id="stage">
+  <svg id="wires"></svg>
+  <div id="layers"></div>
+</main>
+
+<div class="aux" id="aux"></div>
+
+<div class="legend">
+  <span><i></i>主调用链</span>
+  <span><i class="d"></i>知识 / 记忆注入 · 辅助链路</span>
+  <span><i class="f"></i>当前路线流动动画</span>
+  <span>点击任意节点查看模块详情 · 右上角切换主题</span>
+</div>
+<footer>backend/app · FastAPI + SQLite + Milvus Lite · frontend 无构建 ES Module · 本页零外部依赖，可离线打开</footer>
+
+<div id="mask"></div>
+<aside id="drawer">
+  <div class="d-head">
+    <h2><span id="d-title"></span><span class="n-tag" id="d-tag"></span></h2>
+    <button class="d-close" id="d-close">✕</button>
+  </div>
+  <div class="d-body" id="d-body"></div>
+</aside>
+
+<script>
+const LAYERS=[
+ {n:"①",name:"输入层",desc:"前端 SPA · 原生 ES Module · :8010 同源托管",ids:["user","route"]},
+ {n:"②",name:"接入层",desc:"FastAPI /api/v1 · X-User-Id 身份 + 权限门控",ids:["ep_rag","ep_agent"]},
+ {n:"③",name:"编排层",desc:"双路线并存 · 按问题自动判定",duo:true},
+ {n:"④",name:"能力层",desc:"知识库 / Skill / 记忆 / MCP 工具 · 三路挂载白名单隔离",ids:["kb","skill","mem","te"]},
+ {n:"⑤",name:"大模型层",desc:"llm_config 配置中心 · Provider + Model 两级",ids:["llm"]},
+ {n:"⑥",name:"MCP 服务链",desc:"fastmcp 客户端 → 自有 MCP 服务 → 真实工业软件",ids:["gw","bridge","mcp","gs"]},
+ {n:"⑦",name:"输出层",desc:"流式渲染 + 执行管道可视化 + 落库沉淀",ids:["stream","render","persist","events"]},
+ {n:"⑧",name:"存储底座",desc:"SQLite 主库 + Milvus 向量库 + 文件系统",ids:["sqlite","milvus","fs"]},
+];
+const N={
+ user:{t:"用户输入",tag:"chat / copilot",r:"both",rt:["rag","agent"],sub:"智能问答 chat.js · 全局副驾驶 copilot.js（Ctrl+K）· 工作台自然语言指令栏",file:"frontend/assets/js/pages/chat.js",
+  d:"三类入口共用同一套后端能力：问答页双路线对话、副驾驶自动感知页面/任务/服务上下文、工作台指挥舱直接下达网格任务指令。",files:["frontend/assets/js/pages/chat.js","frontend/assets/js/copilot.js","frontend/assets/js/pages/workbench.js"],eps:[]},
+ route:{t:"路线判定 pickRoute",tag:"300ms 防抖",r:"both",rt:["rag","agent"],sub:"疑问词 → RAG ｜ 动作词 / 真实工具名 → Agent · 提示条可一键改路线",file:"chat.js::pickRoute",
+  d:"输入时 300ms 防抖给出路线提示条并写明命中依据词。判定优先级：疑问词→rag ＞ 命中真实工具名→agent ＞ 动作词/祈使句→agent ＞ 句末问号→rag ＞ 兜底 rag。可手动下拉钉死路线。",files:["frontend/assets/js/pages/chat.js"],eps:[]},
+ ep_rag:{t:"RAG 问答端点",tag:"NDJSON 流",r:"rag",rt:["rag"],sub:"POST /chat/sessions/{sid}/messages/stream · 单轮知识问答，不跑循环不调工具",file:"backend/app/api/chat.py",
+  d:"处理步骤：_accept_user 落 user 消息 → _resolve_agent 查注册表 → _build_context（RAG+记忆+能力+场景知识）→ chat_memory.build_messages 历史注入 → llm.chat_stream → _persist_reply 落库+沉淀判定+事件广播。流与 HTTP 响应解耦，断连不丢结论。",files:["backend/app/api/chat.py","backend/app/services/chat_runs.py"],eps:["POST /api/v1/chat/sessions","POST /api/v1/chat/sessions/{sid}/messages/stream"]},
+ ep_agent:{t:"Agent 运行端点",tag:"SSE 流",r:"agent",rt:["agent"],sub:"POST /agent/run · 断点续接 GET /agent/stream/{sid} · 取消 /agent/cancel",file:"backend/app/api/agent_mode.py",
+  d:"后台 pump 任务 + 有界 asyncio.Queue 喂消费者，客户端断连只取消消费者、循环仍跑完落库。chat_runs 会话级互斥锁（409 冲突保护），刷新/跨页签经 /agent/stream/{sid} 回放缓冲事件无缝续接。",files:["backend/app/api/agent_mode.py","backend/app/services/chat_runs.py"],eps:["POST /api/v1/agent/run","GET /api/v1/agent/stream/{sid}","POST /api/v1/agent/cancel/{sid}","GET /api/v1/agent/checkpoints/{sid}"]},
+ ctx:{t:"上下文构建 _build_context",tag:"检索门控",r:"rag",rt:["rag"],sub:"gate 三级决策 skip / fts_probe / full → 知识 + 记忆 + 场景 + 能力清单拼 Prompt",file:"api/chat.py::_build_context",
+  d:"检索门控先判断值不值得查库；混合检索结果经 filter_items 过滤低相关片段；叠加 memory_recall 长期记忆、scene.detect_scene 场景知识（facets 四组：方法/经验/参数/闸门）、capability 能力清单，统一拼入系统提示词。",files:["backend/app/api/chat.py","backend/app/services/knowledge/gate.py","backend/app/services/scene.py"],eps:[]},
+ gen:{t:"流式生成 llm.chat_stream",tag:"SSE → NDJSON",r:"rag",rt:["rag"],sub:"chat_memory 历史压缩注入 → LLM 流式回答 → context / delta / done 帧",file:"backend/app/services/llm.py",
+  d:"同步客户端支持 OpenAI 兼容与 Anthropic 双协议；非 SSE 网关自动降级整段返回。回答带来源标注（知识库+记忆），前端 [n] 徽标可点击溯源。",files:["backend/app/services/llm.py","backend/app/services/chat_memory.py"],eps:[]},
+ loop:{t:"主循环 run_agent_loop",tag:"≤120轮 / 1800s",r:"agent",rt:["agent"],sub:"实时能力发现 + 挂载白名单裁剪 → LLM 决策 → 执行 → 反思 → 续跑 · checkpoint 断点",file:"backend/app/services/agent/loop.py",
+  d:"每轮：capability.discover 实时查 tool/skill/mcp_client 表 → agent_registry.filter_caps 按 tools_mode/skills_mode/knowledge_mode 三路裁剪 → llm_stream 流式 function-calling → 内部/外部工具执行 → 反思回填。计划未完成自动续跑（MAX_AUTO_CONTINUE=6），超限做无工具收尾总结。",files:["backend/app/services/agent/loop.py","backend/app/services/agent/loop_builtin.py","backend/app/services/agent/checkpoint.py"],eps:[]},
+ plan:{t:"计划与反思",tag:"planner / reflection",r:"agent",rt:["agent"],sub:"三层计划状态机（计划→阶段→步骤）· 失败归因 / 重试 / ask_user 人机协同",file:"agent/planner.py · reflection.py",
+  d:"LLM 通过内部工具 update_plan / update_node_status 驱动计划，持久化 agent_plan 表。ReflectionLoop 判定 TOOL_ERROR / NEEDS_RETRY / BLOCKED / NEEDS_USER 并 auto_correct；ask_user 暂停等待用户决定（stop_reason=waiting_user）。",files:["backend/app/services/agent/planner.py","backend/app/services/agent/reflection.py"],eps:["GET /api/v1/agent/plan/{sid}"]},
+ disp:{t:"总调度 ag-dispatcher",tag:"多智能体",r:"agent",rt:["agent"],sub:"call_agent 委派子智能体（深度≤3）· 导弹网格 / 知识检索等业务智能体",file:"backend/app/services/agent_registry.py",
+  d:"注册表 agent_def 表管理智能体（业务/功能分类、工具与 Skill 白名单、启停）。总调度持实时智能体目录 catalog_prompt，由 LLM 按 description 决定委派；_run_sub_agent 为子智能体开独立会话 {sid}--{agent_id}，硬预算 12 轮 / 120s，子级不能再委派。",files:["backend/app/services/agent_registry.py","backend/app/api/agent_registry.py"],eps:["GET/POST /api/v1/agents/registry"]},
+ kb:{t:"知识库 RAG",tag:"FTS5 + 向量 RRF",r:"both",rt:["rag","agent","ingest"],sub:"FTS5 全文 + Milvus 向量双通道 → RRF 融合 → 可选 rerank 精排 · Neo4j 图谱可选",file:"backend/app/services/knowledge/",
+  d:"入库：上传→ingest 解析（xlsx/md/txt）→按库级策略分块（语义/段落/固定+重叠）→embed 向量化→Milvus upsert，进度经 ingest.progress 推送。检索：中文 n-gram FTS + 向量双通道，RRF_K=60 融合，策略 hybrid_rrf / vector_only / fts_only / hybrid_rerank。embedding 本地 bge-small-zh-v1.5 ONNX（512维），不可用降级特征哈希，远程走 API（OpenAI/vLLM/TEI/Ollama）。Agent 经 query_knowledge / read_knowledge_entry / read_knowledge_chunk 主动查库。",files:["backend/app/services/knowledge/ingest.py","backend/app/services/knowledge/retrieve.py","backend/app/services/knowledge/embed.py","backend/app/services/knowledge/vector_store.py"],eps:["POST /api/v1/knowledge/libraries","POST /api/v1/knowledge/qa"]},
+ skill:{t:"Skill 体系",tag:"提示词级流程知识",r:"both",rt:["rag","agent","ingest"],sub:"SKILL.md + 多文件包（ZIP 安全解包）→ read_skill 读步骤 → LLM 按步骤调真实工具",file:"backend/app/services/skill_pkg.py",
+  d:"Skill 不是可执行代码，而是流程知识包：skill 表 + DATA_DIR/skills/<id>/ 磁盘包，SKILL.md YAML frontmatter（name/description/trigger/domain/tags）。启动自动关联内置包（cfd-meshing-workflow、missile-cfd-meshing-workflow 等）。capability.discover 按问题匹配列入能力清单，LLM 调 read_skill / read_skill_resource 读正文与资源后逐步执行。支持单/多文件上传与 IDE 式目录树查看。",files:["backend/app/services/skill_pkg.py","backend/app/services/capability.py","frontend/assets/js/pages/tools-skills.js"],eps:["POST /api/v1/skills","POST /api/v1/skills/upload","GET /api/v1/skills/{id}/files"]},
+ mem:{t:"记忆体系",tag:"会话 + 长期",r:"both",rt:["rag","agent"],sub:"会话记忆 chat_memory（规则抽取零 LLM）｜ 长期记忆 memory_recall（参数/经验/台账）",file:"services/chat_memory.py · memory_recall.py",
+  d:"会话记忆：extract_and_store 纯规则抽取 CFD 参数回写 session_memory，build_messages 历史压缩注入。长期记忆：recall 词项打分 + published 优先 + 置信度排序 + 领域过滤，预算 1200 字符。沉淀闭环：capture_judge 判定值不值 → 服务端建待审审批 → 批准后回写长期记忆。",files:["backend/app/services/chat_memory.py","backend/app/services/memory_recall.py","backend/app/services/capture_judge.py"],eps:["GET /api/v1/memory/params","POST /api/v1/approvals"]},
+ te:{t:"MCP 工具执行 tool_exec",tag:"读写分离",r:"agent",rt:["agent"],sub:"execute_batch 只读并行 / 写串行 + 端点写锁 · 依赖拆批 · 沙箱模式",file:"backend/app/services/agent/tool_exec.py",
+  d:"to_openai_schema 转 function schema 供 LLM 调用；split_into_batches 按 Get/Query/List 前缀只读并行、写串行，GenVolumeMesh 硬依赖 GenSurfaceMesh；同端点写锁防并发冲突。执行经 mcp_bridge.acall_tool / acall_http_rpc，结果 role=tool 回填 + 写 agent_tool_call 审计表。沙箱模式返回占位结果，离线可演示全管道。",files:["backend/app/services/agent/tool_exec.py","backend/app/services/capability.py"],eps:["GET /api/v1/agent/capabilities"]},
+ llm:{t:"大模型配置中心 llm_config",tag:"OpenAI 兼容 / Anthropic",r:"both",rt:["rag","agent"],sub:"Provider + Model 两级 · chat / embedding / reranker 三类 · 默认阿里云 MaaS（.env 可覆盖）",file:"backend/app/services/llm_config.py",
+  d:"resolve(model_id, kind) 统一解析配置，auth_headers / build_chat_url / clean_model 单一权威。三个调用层：llm.chat/chat_stream（RAG 与判定器）、agent/llm_stream.stream_chat（Agent 专用，httpx 直连、流式 function-calling 按 index 聚合、reasoning_chunk 思维链、429/5xx 指数退避）、embed_via_api / rerank_via_api。07 页「大模型」页签管理：发现模型、连通测试、默认互斥、Key 脱敏。",files:["backend/app/services/llm_config.py","backend/app/services/llm.py","backend/app/services/agent/llm_stream.py","backend/app/api/llm_admin.py"],eps:["GET /api/v1/llm/providers","GET /api/v1/llm/models","GET /api/v1/llm/status"]},
+ gw:{t:"对外 MCP 网关",tag:"平台即 Server",r:"sup",rt:["agent"],sub:"POST /mcp/{service_id}/mcp · 标准 Streamable HTTP JSON-RPC，外部客户端可连",file:"backend/app/api/mcp_gateway.py",
+  d:"把已发布服务薄封装成标准 MCP 端点：tools/list、tools/call 实时查 SQLite，0 额外进程。外部 MCP 客户端（如 IDE 助手）可直接连接平台调用网格工具。",files:["backend/app/api/mcp_gateway.py"],eps:["POST /api/v1/mcp/{service_id}/mcp"]},
+ bridge:{t:"MCP 客户端桥 mcp_bridge",tag:"fastmcp Client",r:"agent",rt:["agent"],sub:"SSE / StreamableHTTP / stdio · 工具发现 tools/list · 原生 async 调用 + 真实超时",file:"backend/app/services/mcp_bridge.py",
+  d:"客户端登记 mcp_client 表，POST /mcp/clients 注册即发现工具，/mcp/services/{sid}/sync 同步远程工具进 tool 表。acall_tool 原生异步 + token 透传 + 跨会话端点写锁；acall_http_rpc 直调 1313/1314；stdio 默认禁用需 ALLOW_MCP_STDIO=1。支持逐工具启停与停用名单。",files:["backend/app/services/mcp_bridge.py","backend/app/api/tools.py"],eps:["POST /api/v1/mcp/clients","POST /api/v1/mcp/services/{sid}/sync"]},
+ mcp:{t:"gridstar_mcp Server :5656",tag:"平台自有 MCP",r:"agent",rt:["agent"],sub:"FastMCP SSE 服务 · services_mgr 一键拉起 · 同名函数转发 GridStar",file:"backend/gridstar_mcp/server.py",
+  d:"平台自有 MCP 服务：registry.register_tools 把 GridStar 函数注册为同名 MCP 工具，全部经 HTTP POST 转发到 GridStar.exe :1313。GRIDSTAR_TOOL_MODE=generic 时仅暴露通用转发工具 CallGridStarFunction；多后端支持（1314 → MCP 5657）。",files:["backend/gridstar_mcp/server.py","backend/gridstar_mcp/registry.py","backend/app/services/services_mgr.py"],eps:["GET /api/v1/services"]},
+ gs:{t:"GridStar.exe :1313/:1314",tag:"真实工业软件",r:"agent",rt:["agent"],sub:"网格生成 · 几何处理真实工具 · 8 阶段 DAG 网格流水线产物",file:"外部进程（services_mgr 管理）",
+  d:"真实 CFD 网格软件后端。平台另有确定性 mesh_engine 8 阶段 DAG（HITL、水位/质量闸门、失败卡、重试、产物）与智能体循环并存互不影响；geom/solver 固定「未接入」如实标注。",files:["backend/app/services/mesh_engine.py","backend/app/services/services_mgr.py"],eps:["POST /api/v1/tasks"]},
+ stream:{t:"流式事件流",tag:"16 类管道契约",r:"both",rt:["rag","agent"],sub:"text_chunk / reasoning_chunk / tool_call / plan / ask_user… · RAG=NDJSON ｜ Agent=SSE",file:"agent/event_schema.py",
+  d:"event_schema 单一事实源：18 类枚举（16 类前端必处理管道契约 + usage 内部计量 + reasoning_chunk 思维链），parse_event 类型化分派，契约检查双向锁定后端发射与前端处理。",files:["backend/app/services/agent/event_schema.py","tests/event_schema_check.py"],eps:[]},
+ render:{t:"前端渲染",tag:"执行管道可视化",r:"both",rt:["rag","agent"],sub:"逐帧气泡 + 深度思考卡 · flow-pipeline 管道动画 · 证据溯源 [n] · 断点续接",file:"frontend/assets/js/flow-pipeline.js",
+  d:"mountPipeline 独立模块喂事件即长管道：工具卡按执行顺序连线、流动表示运行中、四态节点、失败归因黄条/红条、ask_user 暂停选项卡。刷新后 replay 按落库 meta.pipeline 重建，与实时逐字一致。智能自动跟随滚动 + 回到底部按钮。",files:["frontend/assets/js/flow-pipeline.js","frontend/assets/js/pages/chat.js","frontend/assets/js/ui.js"],eps:[]},
+ persist:{t:"落库与沉淀",tag:"capture → 审批",r:"both",rt:["rag","agent"],sub:"chat_message（meta.pipeline）· capture_judge 沉淀判定 → 待审审批 → 长期记忆",file:"api/agent_mode.py::_persist_agent_reply",
+  d:"结论落库带完整工具流水；阶段性发言打 meta.superseded、内部上下文打 meta.internal，默认口径只展示人看的对话。capture_judge 判定成立即服务端建 pending 审批（切走不丢、不重复），批准后回写长期记忆形成知识闭环。",files:["backend/app/api/agent_mode.py","backend/app/services/capture_judge.py","backend/app/repo/chat_repo.py"],eps:["GET /api/v1/chat/sessions/{sid}/messages","POST /api/v1/approvals"]},
+ events:{t:"全局事件总线 /events",tag:"EventSource",r:"both",rt:["rag","agent"],sub:"SSE 广播：进度 / 徽章 / ingest 进度 / Agent 活动 · Last-Event-ID 补发",file:"backend/app/core/events.py",
+  d:"领域事件总线 publish/subscribe，纯异步 async_wait_for_change 零线程池占用；前端 core.js 单例 EventSource 驱动全站徽章与进度条，断线按 Last-Event-ID 补发不丢事件。",files:["backend/app/core/events.py","backend/app/api/system.py","frontend/assets/js/core.js"],eps:["GET /api/v1/events"]},
+ sqlite:{t:"SQLite platform.db",tag:"61 表 · m001-m011",r:"sup",rt:["rag","agent","ingest"],sub:"会话/计划/审计/工具/Skill/记忆/审批 · repo 数据访问层 + 版本化迁移",file:"backend/app/core/db.py · repo/",
+  d:"全部注册表与运行态持久化：chat_session/chat_message、agent_def/agent_plan/agent_checkpoint/agent_tool_call、tool/skill/mcp_client、knowledge_library/kb_chunk(FTS)、memory_*、approval_item 等。SCHEMA 冻结，新表一律编号迁移；启动滚动归档。",files:["backend/app/core/db.py","backend/app/repo/","backend/app/migrations/"],eps:[]},
+ milvus:{t:"Milvus Lite 向量库",tag:"子进程隔离",r:"sup",rt:["rag","agent","ingest"],sub:"服务④知识库向量检索 · milvus_proxy 子进程托管，gRPC 崩溃只杀 worker 自动重拉",file:"knowledge/vector_store.py · milvus_worker.py",
+  d:"collection gridstar_kb_chunk，多 embedding 模型按维度派生 collection。WorkerClient 行式 JSON 协议隔离：崩溃 5s 退避重拉、超时杀进程降级，后端进程不受影响。BS_VECTOR_INPROC=1 可回退进程内直连。",files:["backend/app/services/knowledge/milvus_proxy.py","backend/app/services/knowledge/milvus_worker.py"],eps:[]},
+ fs:{t:"文件系统 DATA_DIR",tag:"skills / knowledge",r:"sup",rt:["rag","agent","ingest"],sub:"服务④ Skill 多文件包与知识文档 · 日志 / 产物 / 备份",file:"data/skills · data/knowledge",
+  d:"Skill 包保留层级目录（Zip Slip 防护），知识上传文档落盘，测试证据与日志归档。路径穿越守卫 safe_segment / safe_path_under 全链路防护。",files:["backend/app/services/skill_pkg.py","backend/app/core/config.py"],eps:[]},
+};
+const EDGES=[
+ {a:"user",b:"route",rt:["rag","agent"]},
+ {a:"route",b:"ep_rag",rt:["rag"],lb:"纯问答 · NDJSON"},
+ {a:"route",b:"ep_agent",rt:["agent"],lb:"执行任务 · SSE"},
+ {a:"ep_rag",b:"ctx",rt:["rag"]},
+ {a:"ep_agent",b:"loop",rt:["agent"]},
+ {a:"ctx",b:"gen",rt:["rag"]},
+ {a:"loop",b:"plan",rt:["agent"]},
+ {a:"plan",b:"disp",fa:"r",ta:"l",dash:1,rt:["agent"],lb:"call_agent"},
+ {a:"disp",b:"loop",fa:"r",ta:"r",side:"r",lane:2,dash:1,rt:["agent"],lb:"子会话≤3"},
+ {a:"gen",b:"kb",dash:1,rt:["rag"],lb:"知识+记忆注入"},
+ {a:"plan",b:"kb",dash:1,rt:["agent"],lb:"query_knowledge"},
+ {a:"plan",b:"skill",dash:1,rt:["agent"],lb:"read_skill"},
+ {a:"plan",b:"mem",dash:1,rt:["agent"],lb:"recall_memory"},
+ {a:"plan",b:"te",rt:["agent"],lb:"tool_calls"},
+ {a:"gen",b:"llm",fa:"l",ta:"l",side:"l",lane:0,rt:["rag"],lb:"流式 chat"},
+ {a:"loop",b:"llm",fa:"r",ta:"r",side:"r",lane:0,rt:["agent"],lb:"function-calling"},
+ {a:"te",b:"bridge",rt:["agent"]},
+ {a:"gw",b:"bridge",fa:"r",ta:"l",dash:1,rt:["agent"],lb:"外部客户端"},
+ {a:"bridge",b:"mcp",fa:"r",ta:"l",rt:["agent"]},
+ {a:"mcp",b:"gs",fa:"r",ta:"l",rt:["agent"]},
+ {a:"gen",b:"stream",fa:"l",ta:"l",side:"l",lane:1,rt:["rag"],lb:"NDJSON"},
+ {a:"plan",b:"stream",fa:"r",ta:"r",side:"r",lane:1,rt:["agent"],lb:"SSE · 16类事件"},
+ {a:"stream",b:"render",fa:"r",ta:"l",rt:["rag","agent"]},
+ {a:"stream",b:"persist",fa:"b",ta:"b",bg:30,rt:["rag","agent"],lb:"落库"},
+ {a:"persist",b:"events",fa:"r",ta:"l",dash:1,rt:["rag","agent"],lb:"广播"},
+ {a:"persist",b:"mem",fa:"l",ta:"l",side:"l",lane:2,dash:1,rt:["rag","agent"],lb:"审批回写"},
+ {a:"persist",b:"sqlite",dash:1,rt:["rag","agent","ingest"]},
+];
+const STATS=[["22","路由模块"],["61","数据表"],["16","类管道事件"],["120轮/1800s","循环预算"],["≤3","委派深度"],["3","种流式协议"]];
+const AUX=[
+ {t:"知识入库",steps:["知识库页上传文档","ingest 解析","按库策略分块","FTS5 全文索引 + embed 向量化","Milvus upsert","ingest.progress 事件推送"]},
+ {t:"管理面",steps:["tools.js 注册 MCP客户端/工具/Skill/智能体/模型","SQLite 注册表","capability.discover 下一轮实时生效（无缓存）"]},
+];
+const $=s=>document.querySelector(s);
+const stage=$("#stage"),svg=$("#wires"),layersEl=$("#layers");
+let filter="all",hoverId=null;
+/* ── 渲染静态结构 ── */
+$("#stats").innerHTML=STATS.map(s=>`<div class="stat"><b>${s[0]}</b><span>${s[1]}</span></div>`).join("");
+function card(id){const n=N[id];return `<div class="node${id==="llm"?" wide":""}${["sqlite","milvus","fs"].includes(id)?" db":""}" id="n-${id}" data-r="${n.r}" data-id="${id}">
+ <div class="n-top"><span class="n-title">${n.t}</span><span class="n-tag">${n.tag}</span></div>
+ <div class="n-sub">${n.sub}</div><div class="n-file mono">${n.file}</div></div>`;}
+layersEl.innerHTML=LAYERS.map((L,i)=>{
+ let body;
+ if(L.duo){body=`<div class="duo">
+   <div class="grp rag"><span class="grp-t">路线 A · RAG 单轮问答（NDJSON）</span><div class="col">${card("ctx")}${card("gen")}</div></div>
+   <div class="grp agent"><span class="grp-t">路线 B · Agent 多轮工具循环（SSE）</span><div class="col">${card("loop")}<div class="pair">${card("plan")}${card("disp")}</div></div></div></div>`;}
+ else{body=`<div class="row">${L.ids.map(card).join("")}</div>`;}
+ return `<section class="layer" style="animation-delay:${i*.07}s"><div class="lhead"><span class="lnum">${L.n}</span><span class="lname">${L.name}</span><span class="ldesc">${L.desc}</span></div>${body}</section>`;}).join("");
+$("#aux").innerHTML=AUX.map((a,i)=>`<div class="aux-row" id="aux-${i}"><span class="aux-t">${a.t}</span>${a.steps.map((s,j)=>`${j?'<span class="arr">→</span>':""}<span class="chip">${s}</span>`).join("")}</div>`).join("");
+/* ── SVG 连线 ── */
+const NS="http://www.w3.org/2000/svg";
+function cssVar(k){return getComputedStyle(document.documentElement).getPropertyValue(k).trim();}
+function anchor(el,side,sr){const r=el.getBoundingClientRect(),x=r.left-sr.left,y=r.top-sr.top;
+ if(side==="t")return{x:x+r.width/2,y:y-3};if(side==="b")return{x:x+r.width/2,y:y+r.height+3};
+ if(side==="l")return{x:x-3,y:y+r.height/2};return{x:x+r.width+3,y:y+r.height/2};}
+function edgeColor(e){if(filter==="rag")return cssVar("--rag");if(filter==="agent")return cssVar("--agent");
+ if(e.rt.length>1)return cssVar("--cyan");return cssVar(e.rt[0]==="rag"?"--rag":e.rt[0]==="agent"?"--agent":"--sup");}
+function draw(){
+ const sr=stage.getBoundingClientRect();
+ svg.setAttribute("viewBox",`0 0 ${stage.scrollWidth} ${stage.scrollHeight}`);
+ svg.innerHTML="";
+ const defs=document.createElementNS(NS,"defs");
+ [["def",cssVar("--line2")],["rag",cssVar("--rag")],["agent",cssVar("--agent")],["cyan",cssVar("--cyan")],["sup",cssVar("--sup")]].forEach(([k,c])=>{
+  const m=document.createElementNS(NS,"marker");m.setAttribute("id","ar-"+k);m.setAttribute("viewBox","0 0 8 8");
+  m.setAttribute("refX","7");m.setAttribute("refY","4");m.setAttribute("markerWidth","7");m.setAttribute("markerHeight","7");m.setAttribute("orient","auto");
+  const p=document.createElementNS(NS,"path");p.setAttribute("d","M0,0 L8,4 L0,8 Z");p.setAttribute("fill",c);m.appendChild(p);defs.appendChild(m);});
+ svg.appendChild(defs);
+ EDGES.forEach((e,i)=>{
+  const A=$("#n-"+e.a),B=$("#n-"+e.b);if(!A||!B)return;
+  const fa=e.fa||"b",ta=e.ta||"t",p1=anchor(A,fa,sr),p2=anchor(B,ta,sr);
+  let d,lx,ly,la="middle",rot=false;
+  const W=stage.scrollWidth;
+  if(fa==="b"&&ta==="t"){const dy=Math.max(26,(p2.y-p1.y)/2);d=`M${p1.x},${p1.y} C${p1.x},${p1.y+dy} ${p2.x},${p2.y-dy} ${p2.x},${p2.y}`;lx=(p1.x+p2.x)/2;ly=(p1.y+p2.y)/2;}
+  else if(fa==="r"&&ta==="l"){const dx=Math.max(20,(p2.x-p1.x)/2);d=`M${p1.x},${p1.y} C${p1.x+dx},${p1.y} ${p2.x-dx},${p2.y} ${p2.x},${p2.y}`;lx=(p1.x+p2.x)/2;ly=Math.min(p1.y,p2.y)-7;}
+  else if(fa===ta&&(fa==="l"||fa==="r")){
+   const xo=e.side==="l"?6+e.lane*8:W-6-e.lane*8;
+   d=`M${p1.x},${p1.y} C${xo},${p1.y} ${xo},${p2.y} ${p2.x},${p2.y}`;lx=xo;ly=(p1.y+p2.y)/2;rot=true;}
+  else{const yo=Math.max(p1.y,p2.y)+e.bg;d=`M${p1.x},${p1.y} C${p1.x},${yo} ${p2.x},${yo} ${p2.x},${p2.y}`;lx=(p1.x+p2.x)/2;ly=yo+4;}
+  const path=document.createElementNS(NS,"path");path.setAttribute("d",d);path.dataset.i=i;
+  if(e.dash)path.classList.add("dash");svg.appendChild(path);
+  if(e.lb){const t=document.createElementNS(NS,"text");t.setAttribute("x",lx);t.setAttribute("y",ly);t.setAttribute("text-anchor",la);
+   t.setAttribute("paint-order","stroke");t.setAttribute("stroke",cssVar("--bg"));t.setAttribute("stroke-width","3.5");
+   if(rot)t.setAttribute("transform",`rotate(-90 ${lx} ${ly})`);
+   t.textContent=e.lb;t.dataset.i=i;svg.appendChild(t);}
+ });
+ paint();
+}
+/* ── 路线过滤 / 高亮 ── */
+function paint(){
+ document.querySelectorAll(".node").forEach(el=>{
+  const id=el.dataset.id,n=N[id];
+  const member=filter==="all"||n.rt.includes(filter);
+  el.classList.toggle("dim",!member);
+  el.classList.toggle("lit",filter!=="all"&&member);
+ });
+ svg.querySelectorAll("path[data-i]").forEach(p=>{
+  const e=EDGES[+p.dataset.i];
+  const member=filter==="all"||e.rt.includes(filter);
+  const hov=hoverId&&(e.a===hoverId||e.b===hoverId)&&member;
+  const active=(filter!=="all"&&member)||hov;
+  p.classList.toggle("dim",!member);
+  p.classList.toggle("flow",active);
+  p.classList.toggle("hl",active);
+  const key=active?(filter==="rag"?"rag":filter==="agent"?"agent":e.rt.length>1?"cyan":e.rt[0]==="rag"?"rag":e.rt[0]==="agent"?"agent":"sup"):"def";
+  p.style.stroke=active?edgeColor(e):"";
+  p.setAttribute("marker-end",`url(#ar-${key})`);
+ });
+ svg.querySelectorAll("text[data-i]").forEach(t=>{
+  const e=EDGES[+t.dataset.i];t.classList.toggle("dim",!(filter==="all"||e.rt.includes(filter)));});
+ document.querySelectorAll(".aux-row").forEach((r,i)=>{
+  r.classList.toggle("dim",filter==="rag"||filter==="agent");
+  r.classList.toggle("lit",filter==="ingest");});
+}
+document.querySelectorAll(".fbtn").forEach(b=>b.onclick=()=>{
+ document.querySelectorAll(".fbtn").forEach(x=>x.classList.remove("on"));b.classList.add("on");
+ filter=b.dataset.f;paint();});
+/* ── 悬停 / 详情抽屉 ── */
+const drawer=$("#drawer"),mask=$("#mask");
+function openDrawer(id){const n=N[id];
+ $("#d-title").textContent=n.t;$("#d-tag").textContent=n.tag;
+ $("#d-body").innerHTML=`<div class="d-sec"><h3>模块说明</h3><p>${n.d}</p></div>
+  <div class="d-sec"><h3>关键文件</h3>${n.files.map(f=>`<span class="d-file">${f}</span>`).join("")}</div>
+  ${n.eps.length?`<div class="d-sec"><h3>API 端点</h3>${n.eps.map(f=>`<span class="d-ep">${f}</span>`).join("")}</div>`:""}`;
+ drawer.classList.add("open");mask.classList.add("show");}
+function closeDrawer(){drawer.classList.remove("open");mask.classList.remove("show");}
+$("#d-close").onclick=closeDrawer;mask.onclick=closeDrawer;
+document.addEventListener("keydown",e=>{if(e.key==="Escape")closeDrawer();});
+document.querySelectorAll(".node").forEach(el=>{
+ el.addEventListener("click",()=>openDrawer(el.dataset.id));
+ el.addEventListener("mouseenter",()=>{hoverId=el.dataset.id;paint();});
+ el.addEventListener("mouseleave",()=>{hoverId=null;paint();});
+});
+/* ── 主题 ── */
+const themeBtn=$("#theme");
+function setTheme(t){document.documentElement.dataset.theme=t;localStorage.setItem("arch-theme",t);requestAnimationFrame(draw);}
+themeBtn.onclick=()=>setTheme(document.documentElement.dataset.theme==="dark"?"light":"dark");
+setTheme(localStorage.getItem("arch-theme")||"dark");
+/* ── 重绘时机 ── */
+let raf=null;const queueDraw=()=>{if(raf)return;raf=requestAnimationFrame(()=>{raf=null;draw();});};
+new ResizeObserver(queueDraw).observe(stage);
+window.addEventListener("resize",queueDraw);
+window.addEventListener("load",()=>{draw();setTimeout(draw,800);setTimeout(draw,1500);});
+draw();
+</script>
+</body>
+</html>

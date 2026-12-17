@@ -4,7 +4,7 @@
    8 阶段口径 / 网格策略 / 外场形状 / 领域色表 / 数模选项 / 通用小助手。
    零闭包依赖，仅用 core.esc；mount 闭包仍在 mesh.js（强连通，未拆）。
    ============================================================ */
-import { esc } from '../core.js';
+import { esc, defaultPath } from '../core.js';
 
 /* 8 阶段权威口径（与后端 mesh_dag.STAGES 一致，用于时间轴与工具标注） */
 const STAGES = [
@@ -43,7 +43,11 @@ const DOMAIN_COLOR = {
 const dc = id => DOMAIN_COLOR[id] || { c: '#0c8599', bg: '#ecfafc', bd: '#b6e5ee' };
 const domStyle = id => { const x = dc(id); return `--kc:${x.c};--kbg:${x.bg};--kbd:${x.bd}`; };
 
-const DEMO_DIR = String.raw`E:\气动\GS_Full-20261118174101\GridStarAgent\res\demo`;
+/* v3.57 去硬编码：demo 目录改为调用时读后端 /meta 下发的 paths.demo_dir
+   （后端按 GS_ROOT 环境变量解析，内网换路径只改 .env 不动代码）。
+   必须是函数：模块加载早于 bootstrapAuth()，常量会在 paths 就绪前被求值。
+   兜底空串 —— 消费点都是 geo.demo_dir || DEMO_DIR()，后端值优先。 */
+const DEMO_DIR = () => defaultPath('demo_dir', '');
 /* 原型向导第 1 步的三个数模选项（真实磁盘文件，缺失如实标注） */
 const GEO_CHOICES = [
   { key: 'missile-ma6', title: '导弹 Ma6 外形', file: 'missile.iges', desc: '已水密 · 弹头/弹身/尾段/弹翼', pipeline: 'missile' },

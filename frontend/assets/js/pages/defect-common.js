@@ -1,6 +1,10 @@
 /* v3.40 上帝文件拆分：defect.js 模块级常量/助手原样搬出（零闭包依赖）。 */
-export const EXPORT_DIR = String.raw`E:\气动\智能平台\data\geometry\exports`;
-export const ANNO_DIR = String.raw`E:\气动\智能平台\data\annotations\defect`;
+/* v3.57 去硬编码：目录改为**调用时**读后端 /meta 下发的 paths（core.defaultPath）。
+   必须是函数不能是常量 —— 模块加载早于 bootstrapAuth()，常量会在 paths 就绪前
+   被求值而永远拿到兜底值。兜底用相对路径（相对项目根），不再写死开发机盘符。 */
+import { defaultPath } from '../core.js';
+export const EXPORT_DIR = () => defaultPath('exports_dir', 'data\\geometry\\exports');
+export const ANNO_DIR = () => defaultPath('annotations_dir', 'data\\annotations\\defect');
 
 /* 缺陷缩略图（原型 THUMBS 口径） */
 export const THUMBS = {

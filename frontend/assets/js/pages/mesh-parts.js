@@ -614,7 +614,7 @@ export function makeParts({
           const i = Math.max(p.lastIndexOf('\\'), p.lastIndexOf('/'));
           load(i > 2 ? p.slice(0, i) : p);
         };
-        m.el.querySelector('#mdir-demo').onclick = () => load(geo.demo_dir || DEMO_DIR);
+        m.el.querySelector('#mdir-demo').onclick = () => load(geo.demo_dir || DEMO_DIR());
         m.el.querySelector('#mdir-ok').onclick = async () => {
           const path = input.value.trim();
           if (!path) { toast('请选择一个数模目录。', 'warn'); return; }
@@ -624,7 +624,7 @@ export function makeParts({
             m.close(); toast('数模目录已切换并重新扫描：' + esc(path), 'ok'); renderPart();
           } catch (e) { toast(esc(e.message), 'err'); }
         };
-        load(D.part.dir || geo.demo_dir || DEMO_DIR);
+        load(D.part.dir || geo.demo_dir || DEMO_DIR());
       }
 
   return {
