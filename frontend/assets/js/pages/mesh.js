@@ -36,7 +36,7 @@ export default async function (q) {
   const [tasksD, partD, geo, flow, bases, jobs, dirs, trends, ann] = await Promise.all([
     get('/tasks?size=50').catch(() => ({ items: [], total: 0 })),
     get('/mesh/parts/batch').catch(() => null),
-    get('/geometry/files').catch(() => ({ items: [], demo_dir: DEMO_DIR })),
+    get('/geometry/files').catch(() => ({ items: [], demo_dir: DEMO_DIR() })),
     get('/flow/context').catch(() => ({})),
     get('/models/base').catch(() => ({ items: [] })),
     get('/inference/jobs').catch(() => ({ items: [] })),
@@ -56,7 +56,7 @@ export default async function (q) {
   const corr = await get('/mesh/parts/corrections').catch(() => ({ items: [], pending_by_model: {}, total: 0, pending: 0 }));
 
   /* ---------- 页面态：权威字段来自后端，纯 UI 态本地 ---------- */
-  const P = partD || { dir: DEMO_DIR, selected: [], checked: [], files: [], models: [], round: 0,
+  const P = partD || { dir: DEMO_DIR(), selected: [], checked: [], files: [], models: [], round: 0,
     batch: { status: 'idle', done: 0, total: 0, accuracy: 0, batch_id: '' }, log: [],
     stats: { files: 0, visible_parts: 0, identified_files: 0, pending_files: 0, bad_files: 0, wrong_parts: 0, checked_files: 0, pending_samples: 0 },
     part_labels: [], confirmed: false };
@@ -116,7 +116,6 @@ export default async function (q) {
       <p class="page-sub">分部件确认 → 建网格任务 → 8 阶段执行 → 质量闸门 → 人工采纳</p>
     </div>
     <div class="head-tags">
-      ${chip('8 阶段', 'blue')}${chip('人工确认', 'amber')}
       <button class="btn primary lg" type="button" id="ms-new" data-gate="approve">＋ 新建网格任务</button>
     </div>
   </div>
@@ -931,7 +930,7 @@ export default async function (q) {
                 <input type="hidden" data-wfield="geo_choice" id="wz-geo-val" value="${esc(cur)}">
                 <div class="banner blue mt10">${icon('layers', 14)}<div>也可手动填写绝对路径使用其他 STEP / IGES；导入后同样执行单位校验与水密检查。</div></div>
                 <label class="field mt8"><span>自定义数模路径（留空则用上方选择）</span>
-                  <input class="input" data-wfield="custom_path" id="wz-custom" value="${esc(data.custom_path || '')}" placeholder="${esc(DEMO_DIR)}\\missile.iges"></label>
+                  <input class="input" data-wfield="custom_path" id="wz-custom" value="${esc(data.custom_path || '')}" placeholder="${esc(DEMO_DIR())}\\missile.iges"></label>
                 <label class="field mt8"><span>任务标题</span>
                   <input class="input" data-wfield="title" id="wz-title" value="${esc(data.title || '导弹 Ma6 网格生成 · 加密一档')}"></label>`;
             }
@@ -964,7 +963,7 @@ export default async function (q) {
             const g = GEO_CHOICES.find(x => x.key === (data.geo_choice || 'missile-ma6')) || GEO_CHOICES[0];
             const st = STRATEGY.find(s => s.key === (data.strategy || 'fine1')) || STRATEGY[1];
             const far = FARFIELD.find(f => f.key === (data.farfield_shape || 'bow')) || FARFIELD[0];
-            const path = (data.custom_path || '').trim() || `${DEMO_DIR}\\${g.file}`;
+            const path = (data.custom_path || '').trim() || `${DEMO_DIR()}\\${g.file}`;
             return `<div class="summary-box"><div class="st">提交摘要</div><ul>
               <li>数模：<b>${esc(g.title)}</b> · <span class="mono">${esc(path)}</span></li>
               <li>参数：<b>${esc(data.unit || 'mm')} · ${esc(data.import_angle ?? 10)}° · ${esc(data.target_size ?? 0.05)} / ${esc(data.min_size ?? 0.005)} · ${esc(data.space_layers ?? 60)} 层 · ${esc(data.growth_rate ?? 1.2)}</b></li>
@@ -1001,7 +1000,7 @@ export default async function (q) {
               const g = GEO_CHOICES.find(x => x.key === (data.geo_choice || 'missile-ma6')) || GEO_CHOICES[0];
               const body = {
                 title: data.title || `网格任务 · ${g.title}`,
-                model_path: (data.custom_path || '').trim() || `${DEMO_DIR}\\${g.file}`,
+                model_path: (data.custom_path || '').trim() || `${DEMO_DIR()}\\${g.file}`,
                 pipeline: g.pipeline, geo_choice: g.key,
                 unit: data.unit || 'mm', import_angle: +data.import_angle, target_size: +data.target_size,
                 min_size: +data.min_size, space_layers: +data.space_layers, growth_rate: +data.growth_rate,

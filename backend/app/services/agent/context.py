@@ -118,25 +118,28 @@ class SmartContext:
 
     @staticmethod
     def build_system_prompt(capability_prompt: str = "", skill_catalog: str = "",
-                            knowledge_catalog: str = "") -> str:
+                            knowledge_catalog: str = "", is_dispatcher: bool = False) -> str:
         """平台版系统提示词。
 
         与 DeepAgent 原版的差异：工具来自实时发现而非分组申请，
         并强调「知识库依据优先」——这是平台的核心资产。
         """
+        plan_rule = (
+            "2. **直接委派推进**：作为总调度无需自建细粒度计划节点，也不要调用 update_node_status 去改子智能体的节点；"
+            "直接按「核查状态 → 委派专业智能体 → 核验结果 → 汇总」推进。\n"
+            if is_dispatcher else
+            "2. **精简规划**：复杂多步任务先用 update_plan 建一次计划，状态真正变化时再用 nodes 数组批量 update_node_status；"
+            "简单单步任务无需建计划。不要重复提交计划，也不要把计划节点报错写给用户看。\n"
+        )
         prompt = (
             "# 角色\n"
             "你是 CFD 网格生成智能平台的编排智能体。你通过**真实调用工具**操作工程，"
-            "而不是只给建议。回答用中文。\n\n"
+            "而不是只给建议。回答用中文，风格干练专业。\n\n"
 
             "## 工作方式\n"
             "1. **先看清再动手**：必要时用只读工具（Get/Query/List/Check）确认当前状态，"
             "不要凭猜测传参数。\n"
-            "2. **先规划**：多步任务先用 update_plan 建立计划（计划→阶段→步骤），"
-            "**整个任务只建一次**；之后每完成一步用 update_node_status 更新状态，"
-            "**多个节点用 nodes 数组一次批量提交**，不要一个节点发一次调用。"
-            "只提交状态真的变了的节点，不要每轮把已标过的节点重标一遍。"
-            "不要重复调用 update_plan 重提计划——系统会保留已有进度并忽略重复提交。\n"
+            + plan_rule +
             "3. **只用清单内的工具**：下方能力清单是**实时查询**结果。"
             "「全量清单」里的工具都真实存在；其中未加载 schema 的，"
             "用 load_tools 按名加载后即可调用，**不要声称缺少工具**。"
@@ -156,16 +159,18 @@ class SmartContext:
             "- 不要原样重复同一次失败调用。连续失败达上限就停下，"
             "用中文说明：发生了什么、可能原因、建议怎么解决。\n\n"
 
-            "## 回复格式\n"
-            "- Markdown：加粗关键信息，表格列参数与结果，有序列表写步骤，路径用反引号。\n"
-            "- 先结论后细节；长任务每完成一个阶段同步一句进度。\n"
-            "- 最后给「结果摘要」：改了什么、关键指标、下一步建议。\n"
-            "- 不要复述工具返回的原始 JSON 全文。\n\n"
-
-            "## 计划状态\n"
-            "pending → in_progress → done / failed / skipped；"
-            "子步骤全部完成会自动推进父阶段。\n"
+            "## 回复格式（务必简洁）\n"
+            "- **调用工具的中间轮次**：前端执行管道已实时展示每步工具调用与状态，**直接发起工具调用，不要写长篇过程播报、客套话或自言自语**；若确需说明，最多 1 句（≤20 字）。\n"
+            "- **严禁向用户絮叨内部过程**：不要解释 load_tools、节点 ID 格式、重复委派等系统内部动作，也不要复述原始 JSON。\n"
+            "- **最终总结**：先给结论，再用简明表格/要点列出关键参数与结果指标、异常项与下一步建议；杜绝按轮次写流水账复盘。\n"
+            "- Markdown：加粗关键数值，路径与工具名用反引号。\n"
         )
+        if not is_dispatcher:
+            prompt += (
+                "\n## 计划状态\n"
+                "pending → in_progress → done / failed / skipped；"
+                "子步骤全部完成会自动推进父阶段。\n"
+            )
         if capability_prompt:
             prompt += f"\n## 当前可用能力（实时）\n{capability_prompt}\n"
         if skill_catalog:

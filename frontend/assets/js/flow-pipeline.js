@@ -125,6 +125,9 @@ const legendHTML = () => `
 
 let _uid = 0;
 const nextId = () => 'pipe' + (++_uid);
+// 全屏画布层级栈：支持「主画布全屏中再放大子智能体画布」，z-index 逐层递增，Esc 只退最顶层
+const _fsStack = [];
+let _fsSavedBodyOverflow = '';
 
 /**
  * 在宿主元素里挂一条执行管道。
@@ -142,36 +145,51 @@ export function mountPipeline(host, opts = {}) {
       <span class="pipe-title">${esc(opts.title || '执行管道')}</span>
       <span class="pipe-meta"></span>
       <span class="pipe-badges"></span>
-      <span class="pipe-zoom" title="拖拽平移 · 滚轮缩放">
-        <button type="button" data-z="out" title="缩小">−</button>
-        <button type="button" data-z="fit" title="缩放至看到全景">适应全景</button>
-        <button type="button" data-z="in" title="放大">＋</button>
+      <span class="pipe-actions">
+        <span class="pipe-zoom" title="拖拽平移 · 滚轮缩放">
+          <button type="button" data-z="out" title="缩小">−</button>
+          <button type="button" data-z="fit" title="缩放至看到全景">适应全景</button>
+          <button type="button" data-z="in" title="放大">＋</button>
+        </span>
+        <button type="button" class="pipe-expand" title="全屏放大画布查看（支持实时更新，Esc 退出）">⛶ 放大画布</button>
+        <button type="button" class="pipe-toggle" title="收起/展开管道">收起</button>
       </span>
-      <button type="button" class="pipe-toggle" title="收起/展开管道">收起</button>
     </div>
+    <div class="pipe-hud" hidden></div>
     <div class="pipe-banner" hidden></div>
     <div class="pipe-plan" hidden></div>
-    <div class="pipe-stage agent-stage" title="拖拽平移 · 滚轮缩放 · 点节点看详情">
-      <div class="gridbg"></div>
-      <svg class="links" preserveAspectRatio="none">
-        <defs>
-          <marker id="arw-${pid}" viewBox="0 0 10 10" refX="9" refY="5"
-                  markerWidth="5" markerHeight="5" orient="auto-start-reverse">
-            <path d="M0,0 L10,5 L0,10 z" fill="#c3d2e2"></path>
-          </marker>
-        </defs>
-        <g class="paths"></g>
-      </svg>
-      <div class="pipe-track"></div>
+    <div class="pipe-stage-shell">
+      <div class="pipe-stage agent-stage" title="拖拽平移 · 滚轮缩放 · 点节点看详情">
+        <div class="gridbg"></div>
+        <button type="button" class="pipe-stage-fs" title="全屏放大画布查看（支持实时更新，Esc 退出）">⛶ 放大画布</button>
+        <svg class="links" preserveAspectRatio="none">
+          <defs>
+            <marker id="arw-${pid}" viewBox="0 0 10 10" refX="9" refY="5"
+                    markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+              <path d="M0,0 L10,5 L0,10 z" fill="#9fb6cf"></path>
+            </marker>
+            <marker id="arw-flow-${pid}" viewBox="0 0 10 10" refX="9" refY="5"
+                    markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+              <path d="M0,0 L10,5 L0,10 z" fill="#38bdf8"></path>
+            </marker>
+          </defs>
+          <g class="paths"></g>
+        </svg>
+        <div class="pipe-track"></div>
+      </div>
+      <aside class="pipe-inspector" hidden></aside>
     </div>
     <div class="pipe-subs"></div>
-    <details class="pipe-log" open><summary>执行过程说明</summary><div class="pl-body"></div></details>
+    <details class="pipe-log"><summary>执行过程说明</summary><div class="pl-body"></div></details>
     <div class="pipe-summary" hidden></div>
     <div class="legend-line">${legendHTML()}</div>`;
   host.appendChild(wrap);
 
   const track = wrap.querySelector('.pipe-track');
   const stage = wrap.querySelector('.pipe-stage');
+  const stageShell = wrap.querySelector('.pipe-stage-shell');
+  const hudEl = wrap.querySelector('.pipe-hud');
+  const inspectorEl = wrap.querySelector('.pipe-inspector');
   const svg = wrap.querySelector('svg.links');
   const paths = wrap.querySelector('.paths');
   const metaEl = wrap.querySelector('.pipe-meta');
@@ -179,6 +197,8 @@ export function mountPipeline(host, opts = {}) {
   const bannerEl = wrap.querySelector('.pipe-banner');
   const planEl = wrap.querySelector('.pipe-plan');
   const sumEl = wrap.querySelector('.pipe-summary');
+  const expandBtn = wrap.querySelector('.pipe-expand');
+  const stageFsBtn = wrap.querySelector('.pipe-stage-fs');
   const toggleBtn = wrap.querySelector('.pipe-toggle');
   const logEl = wrap.querySelector('.pipe-log');
   const logBody = wrap.querySelector('.pl-body');
@@ -224,6 +244,105 @@ export function mountPipeline(host, opts = {}) {
   let pan = { x: 16, y: 14 }, zoom = 1, userView = false;
   let dragging = false, dragStart = null, justPanned = false;
   let askModal = null;
+  // ── 画布全屏放大（原位 portal 到 body 遮罩层，运行中实时刷新不断流，支持主/子画布嵌套放大）──
+  let isFs = false, fsBackdrop = null, fsAnchor = null, selectedNodeId = '';
+  const onFsKey = (e) => {
+    if (e.key === 'Escape' && isFs) {
+      // 仅最顶层全屏画布响应 Esc，避免嵌套打开子智能体全屏时一次把主画布也关掉
+      if (!_fsStack.length || _fsStack[_fsStack.length - 1].pid !== pid) return;
+      // 若顶部还有节点详情弹窗（.pf-overlay）打开，先让用户关详情弹窗，不误关画布
+      if (document.querySelector('#modals .pf-overlay')) return;
+      if (inspectorEl && !inspectorEl.hidden) { closeInspector(); return; }
+      exitFullscreen();
+    }
+  };
+  function closeInspector() {
+    selectedNodeId = '';
+    if (inspectorEl) { inspectorEl.hidden = true; inspectorEl.innerHTML = ''; }
+    track.querySelectorAll('.pipe-node.selected').forEach(el => el.classList.remove('selected'));
+    if (isFs) refitAll();
+  }
+  function updateHud() {
+    if (!hudEl) return;
+    hudEl.hidden = !isFs;
+    if (!isFs) return;
+    const allNodes = [...byId.values()];
+    const activeNode = allNodes.find(n => n.state === 'active');
+    const knCnt = allNodes.filter(n => n.kind === 'knowledge' || n.kind === 'skill').length;
+    const totalDone = stats.ok + stats.fail;
+    const passRate = totalDone ? Math.round((stats.ok / totalDone) * 100) + '%' : '—';
+    const stateTone = activeNode ? 'live' : (stats.fail ? 'warn' : (finished ? 'ok' : 'idle'));
+    const stateTxt = activeNode ? `执行中 · ${friendlyName(activeNode.name)}` : (finished ? '执行完成' : '就绪');
+    hudEl.innerHTML = `
+      <div class="ph-item ph-state ${stateTone}"><span class="ph-dot"></span><span>${esc(stateTxt)}</span></div>
+      <div class="ph-sep"></div>
+      <div class="ph-item"><span class="ph-k">工具</span><b>${stats.tools}</b><span class="ph-sub">通过 ${passRate}</span></div>
+      <div class="ph-item"><span class="ph-k">知识/Skill</span><b>${knCnt}</b></div>
+      <div class="ph-item"><span class="ph-k">子智能体</span><b>${subs.size}</b></div>
+      <div class="ph-item"><span class="ph-k">推理轮次</span><b>${stats.turns || 0}</b></div>
+      <div class="ph-item"><span class="ph-k">总耗时</span><b>${stats.elapsed ? ms(stats.elapsed) : '实时'}</b></div>
+      <span class="ph-tip">滚轮缩放 · 拖拽平移 · 点节点在右侧透视详情 · Esc 退出</span>`;
+  }
+  function refitAll() {
+    requestAnimationFrame(() => {
+      if (destroyed) return;
+      userView = false;
+      fit();
+      subs.forEach(rec => { try { rec.pipe.fit(); } catch { /* 忽略 */ } });
+    });
+  }
+  function enterFullscreen() {
+    if (isFs || destroyed || !wrap.parentNode) return;
+    if (wrap.classList.contains('collapsed')) expand();
+    fsAnchor = document.createComment('pipe-fs-anchor-' + pid);
+    wrap.parentNode.insertBefore(fsAnchor, wrap);
+    if (_fsStack.length === 0) _fsSavedBodyOverflow = document.body.style.overflow;
+    _fsStack.push({ pid });
+    fsBackdrop = document.createElement('div');
+    fsBackdrop.className = 'pipe-fs-backdrop';
+    fsBackdrop.style.zIndex = String(900 + (_fsStack.length - 1) * 10);
+    fsBackdrop.addEventListener('click', (e) => {
+      if (e.target === fsBackdrop) exitFullscreen();
+    });
+    fsBackdrop.appendChild(wrap);
+    document.body.appendChild(fsBackdrop);
+    wrap.classList.add('fullscreen');
+    isFs = true;
+    document.body.style.overflow = 'hidden';
+    if (expandBtn) { expandBtn.textContent = '✕ 退出放大'; expandBtn.title = '退出全屏画布（Esc）'; }
+    if (stageFsBtn) stageFsBtn.hidden = true;
+    if (logEl) logEl.open = !subs.size;
+    window.addEventListener('keydown', onFsKey);
+    updateHud();
+    refitAll();
+  }
+  function exitFullscreen(silent = false) {
+    if (!isFs) return;
+    isFs = false;
+    closeInspector();
+    if (hudEl) hudEl.hidden = true;
+    window.removeEventListener('keydown', onFsKey);
+    wrap.classList.remove('fullscreen');
+    if (fsAnchor && fsAnchor.parentNode) {
+      fsAnchor.parentNode.insertBefore(wrap, fsAnchor);
+      fsAnchor.remove();
+    }
+    fsAnchor = null;
+    if (fsBackdrop) { fsBackdrop.remove(); fsBackdrop = null; }
+    const idx = _fsStack.findIndex(x => x.pid === pid);
+    if (idx >= 0) _fsStack.splice(idx, 1);
+    if (_fsStack.length === 0) document.body.style.overflow = _fsSavedBodyOverflow;
+    if (expandBtn) { expandBtn.textContent = '⛶ 放大画布'; expandBtn.title = '全屏放大画布查看（支持实时更新，Esc 退出）'; }
+    if (stageFsBtn) stageFsBtn.hidden = false;
+    if (logEl) logEl.open = false;
+    if (!silent) refitAll();
+  }
+  if (expandBtn) expandBtn.onclick = () => (isFs ? exitFullscreen() : enterFullscreen());
+  if (stageFsBtn) {
+    stageFsBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    stageFsBtn.addEventListener('click', (e) => { e.stopPropagation(); isFs ? exitFullscreen() : enterFullscreen(); });
+  }
+
   function applyTransform() {
     track.style.transform = `translate(${pan.x}px,${pan.y}px) scale(${zoom})`;
   }
@@ -231,9 +350,10 @@ export function mountPipeline(host, opts = {}) {
     const tw = track.scrollWidth, th = track.scrollHeight;
     const vw = stage.clientWidth, vh = stage.clientHeight;
     if (!tw || !th || !vw || !vh) return;
-    // 一轮里工具很多时管道会很长：缩到 0.45 就停，改为右对齐停在最新一端，
-    // 否则几十个节点挤成蚂蚁字，等于没画。想看早期节点拖拽/滚轮即可。
-    zoom = Math.max(0.45, Math.min((vw - 20) / tw, (vh - 20) / th, 1));
+    // 全屏放大时允许适度放大到 1.3x 提升大屏可读性，内嵌小卡片保持上限 1.0
+    const maxZ = isFs ? 1.3 : 1;
+    const minZ = isFs ? 0.35 : 0.45;
+    zoom = Math.max(minZ, Math.min((vw - 24) / tw, (vh - 24) / th, maxZ));
     const cw = tw * zoom, ch = th * zoom;
     pan.x = cw <= vw - 16 ? Math.max(8, (vw - cw) / 2) : vw - cw - 8;
     pan.y = ch <= vh - 16 ? Math.max(8, (vh - ch) / 2) : vh - ch - 8;
@@ -357,18 +477,22 @@ export function mountPipeline(host, opts = {}) {
         <span class="pipe-sub-t">${esc(name || '子智能体')}</span>
         <span class="pipe-sub-b">${esc(String(task || '').replace(/\s+/g, ' ').slice(0, 90))}</span>
         <span class="pipe-sub-st">执行中</span>
+        <button type="button" class="pipe-expand pipe-sub-fs" title="全屏放大该子智能体画布（运行中实时更新，Esc 退出）">⛶ 放大画布</button>
       </div><div class="pipe-sub-body"></div>`;
     subsEl.appendChild(lane);
     const pipe = mountPipeline(lane.querySelector('.pipe-sub-body'), {
-      title: '内部执行', keepOpen: true, collapsed: false,
+      title: `${name || '子智能体'} · 内部执行`, keepOpen: true, collapsed: false,
       onAsk: opts.onAsk,   // 子级要人工确认 → 同样弹卡片，选择结果回传给页面
     });
+    const subFsBtn = lane.querySelector('.pipe-sub-fs');
+    if (subFsBtn) subFsBtn.onclick = () => pipe.enterFullscreen();
     rec = {
       name: name || '子智能体', key: agentKey, lane, pipe, calls: 0,
       statusEl: lane.querySelector('.pipe-sub-st'),
       taskEl: lane.querySelector('.pipe-sub-b'),
     };
     subs.set(agentKey, rec);
+    wrap.classList.add('has-subs');
     return rec;
   }
 
@@ -446,7 +570,7 @@ export function mountPipeline(host, opts = {}) {
       : (n.state === 'active' && n.startedAt
         ? `<span class="an-ms live-ms" data-live-ms="1">${((Date.now() - n.startedAt) / 1000).toFixed(1)}s</span>`
         : '');
-    return `<div class="agent-node pipe-node ${st}${dashed}${kc}" data-node="${esc(n.id)}"
+    return `<div class="agent-node pipe-node ${st}${dashed}${kc}${selectedNodeId === n.id ? ' selected' : ''}" data-node="${esc(n.id)}"
                  title="${esc(titleText + (mappedTech ? ' (' + mappedTech + ')' : '') + (argHint ? ' · ' + argHint : ''))}">
       <div class="an-top">
         <span class="an-ic">${esc(initials(n.name))}</span>
@@ -499,8 +623,12 @@ export function mountPipeline(host, opts = {}) {
           const b = box(c);
           const x1 = a.r, y1 = a.cy, x2 = b.l, y2 = b.cy;
           const dx = Math.max(18, (x2 - x1) * 0.5);
-          d += `<path class="${cls}" marker-end="url(#arw-${pid})"
-                 d="M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}"></path>`;
+          const pathD = `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}`;
+          const arw = flowing ? `url(#arw-flow-${pid})` : `url(#arw-${pid})`;
+          d += `<path class="${cls}" marker-end="${arw}" d="${pathD}"></path>`;
+          if (flowing) {
+            d += `<circle class="flow-orb" r="3.2"><animateMotion dur="1.15s" repeatCount="indefinite" path="${pathD}" /></circle>`;
+          }
         });
       });
     }
@@ -515,6 +643,7 @@ export function mountPipeline(host, opts = {}) {
     if (stats.ok || stats.fail) bits.push(`成功 ${stats.ok} / 失败 ${stats.fail}`);
     if (stats.elapsed) bits.push(ms(stats.elapsed));
     metaEl.textContent = bits.join(' · ');
+    updateHud();
   }
 
   function banner(text, tone) {
@@ -587,7 +716,43 @@ export function mountPipeline(host, opts = {}) {
     return [done, total];
   }
 
-  // ── 节点详情弹窗 ───────────────────────────────────────────────────
+  function buildNodeDetailHTML(n) {
+    const argsTxt = n.args != null ? JSON.stringify(n.args, null, 2) : '（无入参记录）';
+    const resTxt = n.result != null && n.result !== '' ? String(n.result) : '（无返回内容）';
+    return `<div class="pf-mini">${esc(KIND_LABEL[n.kind] || '')} ·
+        ${esc(n.statusText || STATE_TEXT[n.state])}
+        ${n.turn ? ' · 第 ' + n.turn + ' 轮' : ''}</div>
+      <div class="pi-metrics">
+        <div class="pi-m"><span>耗时</span><b>${n.duration != null ? ms(n.duration) : '—'}</b></div>
+        <div class="pi-m"><span>判定</span><b>${esc(n.verdict || STATE_TEXT[n.state] || '—')}</b></div>
+      </div>
+      <div class="pipe-detail-k">入参 args</div>
+      <pre class="pipe-detail">${esc(argsTxt)}</pre>
+      <div class="pipe-detail-k">返回 result</div>
+      <pre class="pipe-detail">${esc(resTxt)}</pre>
+      ${n.note ? `<div class="pipe-detail-k">归因 / 备注</div><div class="pipe-detail-v">${esc(n.note)}</div>` : ''}
+      ${n.kind === 'agent' && n.subCount ? `<div class="pipe-detail-k">子智能体内部过程</div>
+        <div class="pipe-detail-v">本次调用共 ${n.subCount} 步，详见下方「${esc(n.name)}」的独立子画布。</div>` : ''}
+      ${n.answer ? `<div class="pipe-detail-k">子智能体答复</div><pre class="pipe-detail">${esc(n.answer)}</pre>` : ''}`;
+  }
+
+  function openInspector(n) {
+    if (!inspectorEl) return;
+    selectedNodeId = n.id;
+    track.querySelectorAll('.pipe-node').forEach(el => el.classList.toggle('selected', el.dataset.node === n.id));
+    const wasHidden = inspectorEl.hidden;
+    inspectorEl.hidden = false;
+    inspectorEl.innerHTML = `<div class="pi-head">
+        <div style="min-width:0"><div class="pi-title">${esc(friendlyName(n.name))}</div>
+          <div class="pf-mini pf-mono" style="opacity:.75">${esc(shortName(n.name))}</div></div>
+        <button type="button" class="btn tiny ghost" data-pi-close title="关闭检查器">✕</button>
+      </div>
+      <div class="pi-body">${buildNodeDetailHTML(n)}</div>`;
+    inspectorEl.querySelector('[data-pi-close]').onclick = closeInspector;
+    if (wasHidden) requestAnimationFrame(() => drawLinks());
+  }
+
+  // ── 节点详情（全屏态滑出右侧玻璃抽屉；小画布态弹居中详情窗） ───────────────
   track.addEventListener('click', (e) => {
     if (justPanned) { justPanned = false; return; }   // 刚拖拽过，不当作点节点
     const el = e.target.closest('.pipe-node');
@@ -596,25 +761,8 @@ export function mountPipeline(host, opts = {}) {
     if (!n) return;
     // 待人工确认的节点：点它重新弹出确认卡片（弹窗被关掉后也能找回）
     if (n.kind === 'ask' && n.state === 'plan' && typeof n._openAsk === 'function') { n._openAsk(); return; }
-    const argsTxt = n.args != null ? JSON.stringify(n.args, null, 2) : '（无入参记录）';
-    const resTxt = n.result != null && n.result !== '' ? String(n.result) : '（无返回内容）';
-    modal(`<h3>${esc(shortName(n.name))}</h3>
-      <div class="pf-mini">${esc(KIND_LABEL[n.kind] || '')} ·
-        ${esc(n.statusText || STATE_TEXT[n.state])}
-        ${n.turn ? ' · 第 ' + n.turn + ' 轮' : ''}</div>
-      <div class="pipe-detail-k">耗时</div>
-      <div class="pipe-detail-v">${n.duration != null ? ms(n.duration) : '—'}</div>
-      <div class="pipe-detail-k">判定</div>
-      <div class="pipe-detail-v">${esc(n.verdict || '—')}</div>
-      <div class="pipe-detail-k">入参 args</div>
-      <pre class="pipe-detail">${esc(argsTxt)}</pre>
-      <div class="pipe-detail-k">返回 result</div>
-      <pre class="pipe-detail">${esc(resTxt)}</pre>
-      ${n.note ? `<div class="pipe-detail-k">归因 / 备注</div><div class="pipe-detail-v">${esc(n.note)}</div>` : ''}
-      ${n.kind === 'agent' && n.subCount ? `<div class="pipe-detail-k">子智能体内部过程</div>
-        <div class="pipe-detail-v">本次调用共 ${n.subCount} 步，详见下方「${esc(n.name)}」的独立子画布。</div>` : ''}
-      ${n.answer ? `<div class="pipe-detail-k">子智能体答复</div><pre class="pipe-detail">${esc(n.answer)}</pre>` : ''}`,
-      { wide: true });
+    if (isFs && inspectorEl) { openInspector(n); return; }
+    modal(`<h3>${esc(friendlyName(n.name))}</h3>${buildNodeDetailHTML(n)}`, { wide: true });
   });
 
   // ── 折叠 / 展开 ────────────────────────────────────────────────────
@@ -641,7 +789,9 @@ export function mountPipeline(host, opts = {}) {
   }
   function collapse() {
     wrap.classList.add('collapsed');
-    stage.hidden = true; planEl.hidden = true;
+    if (stageShell) stageShell.hidden = true;
+    else stage.hidden = true;
+    planEl.hidden = true;
     subsEl.hidden = true;
     if (logEl) logEl.hidden = true;
     wrap.querySelector('.legend-line').hidden = true;
@@ -651,7 +801,8 @@ export function mountPipeline(host, opts = {}) {
   }
   function expand() {
     wrap.classList.remove('collapsed');
-    stage.hidden = false;
+    if (stageShell) stageShell.hidden = false;
+    else stage.hidden = false;
     subsEl.hidden = false;
     if (logEl) logEl.hidden = false;
     wrap.querySelector('.legend-line').hidden = false;
@@ -1086,10 +1237,11 @@ export function mountPipeline(host, opts = {}) {
       try { rec.pipe.endRun(); } catch { /* 子画布已销毁 */ }
     });
     render();
-    collapse();
+    if (!isFs && opts.keepOpen !== true) collapse();
   }
 
   function destroy() {
+    exitFullscreen(true);
     destroyed = true;
     stopTick();
     if (askModal) { try { askModal.close(); } catch { } askModal = null; }
@@ -1117,6 +1269,7 @@ export function mountPipeline(host, opts = {}) {
 
   return {
     feed, replay, separator, endRun, collapse, expand, destroy, el: wrap,
+    enterFullscreen, exitFullscreen,
     beginBatch, endBatch,
     get stats() { return { ...stats, finished }; },
     redraw: drawLinks, fit,

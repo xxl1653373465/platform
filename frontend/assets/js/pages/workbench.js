@@ -14,8 +14,22 @@ function svcCard(s){
 }
 
 export default async function(q){
-  const [sv,tasks,flow,apK,apM]=await Promise.all([get('/services'),loadTasks(),get('/flow/context'),loadApprovals('knowledge'),loadApprovals('memory')]);
+  const safeGet=(p)=>get(p).catch(()=>({items:[]}));
+  const [sv,tasks,flow,apK,apM,mcpSvcs,mcpClis,agReg,skRes,kbLibs,memExp,memPar]=await Promise.all([
+    get('/services'),loadTasks(),get('/flow/context'),loadApprovals('knowledge'),loadApprovals('memory'),
+    safeGet('/mcp/services'),safeGet('/mcp/clients'),safeGet('/agents/registry'),safeGet('/skills'),
+    safeGet('/knowledge/libraries'),safeGet('/memory/experiences'),safeGet('/memory/params'),
+  ]);
   state.services=sv.items;
+  const httpSvcs=(mcpSvcs.items||[]).filter(s=>(s.protocol||'mcp')==='http-rpc'&&s.status==='published');
+  const httpOnline=httpSvcs.filter(s=>s.reachable).length;
+  const remoteToolsTotal=(mcpClis.items||[]).reduce((n,c)=>n+(Number(c.tools_count)||0),0);
+  const enabledAgents=(agReg.items||[]).filter(a=>a.enabled!==0).length;
+  const skillCount=(skRes.items||[]).length;
+  const kbLibCount=(kbLibs.items||[]).length;
+  const kbEntryCount=(kbLibs.items||[]).reduce((n,l)=>n+(Number(l.entries||l.entry_count)||0),0);
+  const expCount=(memExp.items||[]).length;
+  const paramCount=(memPar.items||[]).length;
   const running=tasks.find(t=>t.status==='running')||tasks.find(t=>t.status==='queued')||tasks[0];
   const pending=[...apK,...apM].filter(a=>a.status==='pending');
   const today=tasks.filter(t=>new Date(t.created_at||0).toDateString()===new Date().toDateString());
@@ -34,9 +48,7 @@ export default async function(q){
   if(gridstarSvc && gridstarSvc.status!=='connected') alertBits.push('GridStar 网格引擎尚未启动（可一键启动或走沙箱演示）');
   if(running && running.status==='failed') alertBits.push(`最近任务 ${running.task_id} 存在失败阶段，可呼出 AI 副驾驶快速诊断`);
   if(pending.length) alertBits.push(`有 ${pending.length} 条对话沉淀待人工拍板`);
-  const html=`<div class="page-head"><div><div class="page-kicker"><i></i>01 · 智能指挥舱</div><h1 class="page-title">工作台</h1>
-    <p class="page-sub">自然语言直达执行、服务态势监控与人工决策入口。</p></div>
-    <div class="head-tags">${chip('AI 编排就绪','info')}${chip('SSE 在线','ok')}<span class="chip amber">待审 ${pending.length}</span><a class="btn small primary" href="#/mesh?tab=status">＋ 新建任务</a></div></div>
+  const html=`<div class="page-head"><div><div class="page-kicker"><i></i>01 · 智能指挥舱</div><h1 class="page-title">工作台</h1></div></div>
   <section class="wb-cmd-hero">
     <div class="wb-cmd-top">
       <div class="wb-cmd-kicker">✦ AI COMMAND CENTER · 气动网格智能编排</div>
@@ -53,7 +65,88 @@ export default async function(q){
       <button type="button" class="wb-qk" data-wb-q="汇总知识库里弹身/弹翼各向异性网格的关键参数基线与质量闸门">📘 查核心参数基线</button>
     </div>
   </section>
-  <div class="pf-between" style="margin-bottom:8px"><div class="pf-inline"><span class="src teal"><span class="dot live"></span>三软件服务</span><span class="pf-mini">未连接服务的工具与按钮统一灰显</span></div></div>
+  <section class="wb-topo-card" aria-label="平台全链路实时协同拓扑">
+    <div class="wb-topo-head">
+      <div class="pf-inline" style="gap:8px">
+        <span class="wb-topo-pulse"></span>
+        <b>全链路智能仿真协同态势</b>
+      </div>
+      <div class="pf-row" style="gap:6px">
+        <a class="btn tiny" href="#/mesh?tab=status">＋ 新建任务</a>
+        <a class="btn tiny" href="#/tools">工具与 MCP →</a>
+        <a class="btn tiny primary" href="#/chat">进入智能对话 →</a>
+      </div>
+    </div>
+    <div class="wb-topo-stage">
+      <svg class="wb-topo-svg" viewBox="0 0 1000 280" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="wbFlowL" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#38bdf8" stop-opacity=".28"/><stop offset="100%" stop-color="#2b7be4" stop-opacity=".85"/>
+          </linearGradient>
+          <linearGradient id="wbFlowR" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#2b7be4" stop-opacity=".85"/><stop offset="100%" stop-color="#10b981" stop-opacity=".75"/>
+          </linearGradient>
+        </defs>
+        <path id="wbl1" class="wb-wire" stroke="url(#wbFlowL)" d="M278,42 C345,42 365,126 420,136"/>
+        <path id="wbl2" class="wb-wire" stroke="url(#wbFlowL)" d="M278,108 C345,108 365,136 420,140"/>
+        <path id="wbl3" class="wb-wire" stroke="url(#wbFlowL)" d="M278,174 C345,174 365,146 420,144"/>
+        <path id="wbl4" class="wb-wire dash" stroke="url(#wbFlowL)" d="M278,238 C345,238 365,158 420,150"/>
+        <path id="wbr1" class="wb-wire" stroke="url(#wbFlowR)" d="M580,136 C635,126 655,58 722,58"/>
+        <path id="wbr2" class="wb-wire" stroke="url(#wbFlowR)" d="M580,140 C635,140 655,140 722,140"/>
+        <path id="wbr3" class="wb-wire" stroke="url(#wbFlowR)" d="M580,146 C635,156 655,222 722,222"/>
+        <circle class="wb-orb c1" r="3.4"><animateMotion dur="2.6s" repeatCount="indefinite"><mpath href="#wbl1"/></animateMotion></circle>
+        <circle class="wb-orb c2" r="3.2"><animateMotion dur="3.1s" begin="0.7s" repeatCount="indefinite"><mpath href="#wbl2"/></animateMotion></circle>
+        <circle class="wb-orb c3" r="3.0"><animateMotion dur="3.4s" begin="1.3s" repeatCount="indefinite"><mpath href="#wbl3"/></animateMotion></circle>
+        <circle class="wb-orb c4" r="3.4"><animateMotion dur="2.8s" begin="0.4s" repeatCount="indefinite"><mpath href="#wbr1"/></animateMotion></circle>
+        <circle class="wb-orb c5" r="3.2"><animateMotion dur="3.0s" begin="1.1s" repeatCount="indefinite"><mpath href="#wbr2"/></animateMotion></circle>
+        <circle class="wb-orb c6" r="3.4"><animateMotion dur="2.9s" begin="1.8s" repeatCount="indefinite"><mpath href="#wbr3"/></animateMotion></circle>
+      </svg>
+      <div class="wb-topo-col left">
+        <a class="wb-tnode ${gridstarSvc?.status==='connected'?'on':''}" href="#/tools">
+          <div class="wtn-top"><span class="wtn-dot ${gridstarSvc?.status==='connected'?'ok':'warn'}"></span><b>GridStar 网格引擎</b><span class="wtn-tag pf-mono">:1313/5656</span></div>
+          <div class="wtn-sub">${gridstarSvc?.status==='connected'?'在线运行':'未启动'} · ${remoteToolsTotal} 个 MCP 工具就绪</div>
+        </a>
+        <a class="wb-tnode ${httpOnline?'on':''}" href="#/tools">
+          <div class="wtn-top"><span class="wtn-dot ${httpOnline?'ok':'info'}"></span><b>脏几何 / 托管端口</b><span class="wtn-tag pf-mono">:1314+</span></div>
+          <div class="wtn-sub">${httpSvcs.length} 个动态封装服务 · ${httpOnline} 在线 · 自动暴露 MCP</div>
+        </a>
+        <a class="wb-tnode on" href="#/mesh?tab=part">
+          <div class="wtn-top"><span class="wtn-dot info"></span><b>内网部件小模型</b><span class="wtn-tag">自适应训练</span></div>
+          <div class="wtn-sub">支持自动上传标注数据集，部件识别持续增强</div>
+        </a>
+        <a class="wb-tnode ext" href="#/tools">
+          <div class="wtn-top"><span class="wtn-dot"></span><b>求解器 &amp; 扩展 MCP</b><span class="wtn-tag">即插即用</span></div>
+          <div class="wtn-sub">注册 MCP 与 Skill 即可零代码并入协同链路</div>
+        </a>
+      </div>
+      <div class="wb-topo-core">
+        <div class="wb-core-ring"></div>
+        <div class="wb-core-inner">
+          <div class="wb-core-k">MULTI-AGENT HUB</div>
+          <div class="wb-core-t">智能编排中枢</div>
+          <div class="wb-core-nums">
+            <span><b>${enabledAgents}</b> 智能体</span>
+            <span><b>${skillCount}</b> Skill</span>
+          </div>
+          <div class="wb-core-sub">感知 · 规划 · 反思 · 权限隔离</div>
+        </div>
+      </div>
+      <div class="wb-topo-col right">
+        <a class="wb-tnode on" href="#/knowledge?tab=graph">
+          <div class="wtn-top"><span class="wtn-dot ok"></span><b>知识库 &amp; 知识图谱</b><span class="wtn-tag">${kbLibCount} 库</span></div>
+          <div class="wtn-sub">沉淀 ${kbEntryCount} 条领域规范与图谱关联推理</div>
+        </a>
+        <a class="wb-tnode on" href="#/memory">
+          <div class="wtn-top"><span class="wtn-dot info"></span><b>经验与参数记忆</b><span class="wtn-tag">${expCount+paramCount} 条</span></div>
+          <div class="wtn-sub">${expCount} 条实战经验 · ${paramCount} 条参数基线实时召回</div>
+        </a>
+        <a class="wb-tnode ${pending.length?'warn-on':'on'}" href="#/memory?tab=pending">
+          <div class="wtn-top"><span class="wtn-dot ${pending.length?'warn':'ok'}"></span><b>权限治理 &amp; 经验沉淀</b><span class="wtn-tag">越用越强</span></div>
+          <div class="wtn-sub">待人工审批 ${pending.length} 条 · RBAC 分级授权审计</div>
+        </a>
+      </div>
+    </div>
+  </section>
   <div class="svc-big">${sv.items.map(svcCard).join('')}</div>
   <div class="stat-grid" style="margin-top:12px">${stats.map(s=>`<div class="stat-tile ${s[3]}"><div class="st-top"><div class="st-k">${esc(s[0])}</div><span class="st-trend">${s[3]==='amber'?'需处理':''}</span></div><div class="st-v">${s[1]}</div><div class="st-s"><span>${esc(s[2])}</span></div></div>`).join('')}</div>
   <div class="pf-split" style="margin-top:14px">
@@ -63,9 +156,9 @@ export default async function(q){
         <div class="pf-progress"><i style="width:${Number(running.progress||0)}%"></i></div>
         <div class="pf-dag" style="margin-top:12px">${(stages.length?stages:[{stage_key:'import',name:'CAD 导入',status:'pending'}]).map(s=>`<div class="pf-node ${s.status}"><span class="nn">${esc(s.name||s.stage_key)}</span><span class="na">${esc(s.status)}</span></div>`).join('')}</div>`
         :`<div class="pf-empty">还没有任务。可由 02A 处理数模，或直接<a href="#/mesh?tab=status">新建网格任务</a>。</div>`}
-        <div style="margin-top:12px"><div class="pf-between"><b style="font-size:12.5px">任务级对话摘要</b><span class="pf-mini">来自任务 Agent 日志</span></div>
-          <div class="pf-feed" style="margin-top:6px">${(agentLog||[]).slice(-6).reverse().map(e=>`<div class="pf-evt"><span class="sq">${esc(e.agent||'')}</span><span>${esc(e.message||e.type||'')}</span></div>`).join('')||'<div class="pf-mini">暂无对话/交接记录</div>'}</div></div>
-        <div style="margin-top:12px"><b style="font-size:12.5px">时间轴</b><div class="pf-feed" style="margin-top:6px">${(stages||[]).map(s=>`<div class="pf-evt"><span class="ty">${esc(s.name)}</span><span>${esc(s.status)} · ${s.duration_ms||0}ms</span></div>`).join('')||'<div class="pf-mini">暂无阶段</div>'}</div></div>
+        <div style="margin-top:12px"><div class="pf-between"><b style="font-size:12.5px">执行摘要</b></div>
+          <div class="pf-feed" style="margin-top:6px">${(agentLog||[]).slice(-6).reverse().map(e=>`<div class="pf-evt"><span class="sq">${esc(e.agent||'')}</span><span>${esc(e.message||e.type||'')}</span></div>`).join('')||'<div class="pf-mini">暂无记录</div>'}</div></div>
+        <div style="margin-top:12px"><b style="font-size:12.5px">阶段耗时</b><div class="pf-feed" style="margin-top:6px">${(stages||[]).map(s=>`<div class="pf-evt"><span class="ty">${esc(s.name)}</span><span>${esc(s.status)} · ${s.duration_ms||0}ms</span></div>`).join('')||'<div class="pf-mini">暂无阶段</div>'}</div></div>
       </section>
       <section class="pf-sec"><div class="pf-between"><h3>最近任务</h3><a class="src" href="#/mesh?tab=status">全部任务 →</a></div>
         <div data-plist="wb-tasks" data-psize="8"><table class="pf-tbl"><thead><tr><th>任务</th><th>优先级</th><th>状态</th><th>进度</th><th>更新</th></tr></thead><tbody>
@@ -73,16 +166,15 @@ export default async function(q){
         </tbody></table></div></section>
     </div>
     <aside class="pf-grid">
-      <section class="pf-sec"><div class="pf-between"><h3>现在做到哪一步</h3><span class="pf-mini">${esc(running?.agent||'—')}</span></div>
+      <section class="pf-sec"><div class="pf-between"><h3>阶段进度</h3><span class="pf-mini">${esc(running?.agent||'—')}</span></div>
         <div style="display:flex;flex-direction:column;gap:7px;margin-top:8px">${['CAD 导入','水密与自由边','自动分部件','表面网格','各向异性','体网格/外场','空间网格','质量与 CGNS 导出'].map((n,i)=>{const s=stages[i];return `<div class="pf-inline"><span class="pf-pill ${s?.status==='success'?'ok':s?.status==='running'?'info':s?.status==='failed'?'bad':''}" style="min-width:22px;justify-content:center">${i+1}</span><span style="font-size:12.5px;flex:1">${n}</span>${statusChip(s?.status||'pending')}</div>`}).join('')}</div></section>
-      <section class="pf-sec"><div class="pf-between"><h3>需要你拍板</h3><span class="pf-pill warn">${pending.length}</span></div>
-        ${pending.slice(0,4).map(a=>`<div class="pf-approval" style="margin-top:8px;padding:9px"><div class="t">${esc(a.title)}</div><div class="pf-mini">${a.module==='knowledge'?'知识库':'记忆'} · ${esc(a.rule||'')}</div><div class="pf-actions"><a class="btn tiny" href="#/${a.module==='knowledge'?'knowledge':'memory'}?tab=pending">查看</a>${can('approve')?`<button class="btn tiny primary" data-wb-approve="${a.uid}">批准并继续</button><button class="btn tiny" data-wb-reject="${a.uid}">驳回</button>`:''}</div></div>`).join('')||'<div class="pf-empty" style="margin-top:8px">没有待审项</div>'}
+      <section class="pf-sec"><div class="pf-between"><h3>待拍板</h3><span class="pf-pill warn">${pending.length}</span></div>
+        ${pending.slice(0,4).map(a=>`<div class="pf-approval" style="margin-top:8px;padding:9px"><div class="t">${esc(a.title)}</div><div class="pf-mini">${a.module==='knowledge'?'知识库':'记忆'} · ${esc(a.rule||'')}</div><div class="pf-actions"><a class="btn tiny" href="#/${a.module==='knowledge'?'knowledge':'memory'}?tab=pending">查看</a>${can('approve')?`<button class="btn tiny primary" data-wb-approve="${a.uid}">批准</button><button class="btn tiny" data-wb-reject="${a.uid}">驳回</button>`:''}</div></div>`).join('')||'<div class="pf-empty" style="margin-top:8px">没有待审项</div>'}
       </section>
       <section class="pf-sec"><h3>快捷入口</h3><div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">
-        <a class="btn tiny" href="#/mesh?tab=progress">查看运行中任务</a><a class="btn tiny" href="#/chat?tab=topology">看 Agent 怎么交接</a><a class="btn tiny" href="#/mesh?tab=part">分部件识别 / 训练</a><a class="btn tiny" href="#/knowledge?tab=pending">知识库对话沉淀</a></div></section>
+        <a class="btn tiny" href="#/mesh?tab=progress">运行中任务</a><a class="btn tiny" href="#/chat?tab=topology">Agent 协作拓扑</a><a class="btn tiny" href="#/mesh?tab=part">分部件识别 / 训练</a><a class="btn tiny" href="#/knowledge?tab=pending">待审知识沉淀</a></div></section>
     </aside>
-  </div>
-  <div class="footer-note"><span>CFD 网格平台 · 工作台</span><span>服务状态、任务与待审数量均来自 API</span></div>`;
+  </div>`;
   return {html, mount(root){
     const cmdInput=root.querySelector('#wb-cmd-input');
     const dispatchCmd=(text)=>{

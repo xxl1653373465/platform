@@ -1266,12 +1266,157 @@ def capabilities(q: str = "", domain: str = "", top_tools: int = 12, agent_id: s
 
 @router.post("/skills/ai-write")
 def skill_ai(body: dict, request: Request):
+    """智能 AI 帮写 Skill：实时发现平台可用工具（MCP + HTTP 直调）、知识库目录与记忆通道，
+    根据用户自然语言需求生成完整可执行的 Skill SOP（明确何时调什么工具、何时查库/查经验、何时验收/兜底）。"""
     cu = current_user(request)
     require(cu, "config")
+    from ..services import capability, memory_recall
+    from ..services.knowledge import catalog as kb_catalog
+
+    name = str(body.get("name") or "").strip()
+    domain = str(body.get("domain") or "mesh").strip() or "mesh"
+    goal = str(body.get("goal") or body.get("description") or "").strip()
+    existing = str(body.get("content") or "").strip()
+    query_text = " ".join(x for x in (name, goal, domain) if x).strip()
+
+    # 1. 实时发现平台真实可用工具（远程 MCP + HTTP 直调 + 平台工具），绝不让模型凭空编造工具名
+    caps = capability.discover(query_text=query_text, top_tools=60, top_skills=5, include_remote=True)
+    remote_tools = caps.get("remote_tools") or []
+    plat_tools = caps.get("tools") or []
+    seen_tool_ids: set[str] = set()
+    tool_lines: list[str] = []
+    valid_tool_names: set[str] = {
+        "search_knowledge", "read_knowledge_entry", "read_knowledge_chunk",
+        "recall_memory", "ask_user", "load_tools", "read_skill", "read_skill_resource",
+    }
+    for t in remote_tools:
+        tid = (t.get("tool_id") or "").strip()
+        if not tid or tid in seen_tool_ids:
+            continue
+        seen_tool_ids.add(tid)
+        valid_tool_names.add(tid)
+        props = list(((t.get("schema") or {}).get("properties") or {}).keys())[:6]
+        src = t.get("client_name") or "MCP"
+        desc = (t.get("description") or t.get("label") or "").replace("\n", " ")[:90]
+        p_str = f" | 参数:{','.join(props)}" if props else ""
+        tool_lines.append(f"- `{tid}` [{src}]: {desc}{p_str}")
+    for t in plat_tools:
+        tid = (t.get("tool_id") or "").strip()
+        fn = (t.get("gs_function") or "").strip()
+        key = fn or tid
+        if not key or key in seen_tool_ids:
+            continue
+        seen_tool_ids.add(key)
+        valid_tool_names.add(key)
+        valid_tool_names.add(tid)
+        props = list(((t.get("schema") or {}).get("properties") or {}).keys())[:6]
+        desc = (t.get("description") or t.get("label") or "").replace("\n", " ")[:90]
+        p_str = f" | 参数:{','.join(props)}" if props else ""
+        tool_lines.append(f"- `{key}` [平台]: {desc}{p_str}")
+    # 追加剩余全量工具名，确保模型知晓全貌而不胡编
+    all_remote_names = [n for n in (caps.get("remote_all_names") or []) if n not in seen_tool_ids]
+    for n in all_remote_names:
+        valid_tool_names.add(n)
+
+    # 2. 实时读取平台知识库目录
+    libs = []
     try:
-        r = llm.chat([{"role": "user", "content": f"为 CFD 网格 Skill 写一段触发条件与描述，只输出 JSON {{trigger,description}}。名称：{body.get('name')}，分域：{body.get('domain')}"}],
-                     temperature=0.3, max_tokens=400, json_mode=True)
-        return {"draft": json.loads(r["content"]), "model": r.get("model")}
+        libs = kb_catalog.library_catalog()
+    except Exception:
+        libs = []
+    kb_lines = [
+        f"- `{lb['library_id']}` 《{lb['name']}》（域:{lb.get('domain') or '通用'}，{lb.get('entries', 0)} 条目）"
+        for lb in libs[:20]
+    ]
+
+    # 3. 检索相关历史经验/参数记忆概览（如有），供 AI 注明何时查经验
+    mem_hint = ""
+    if query_text:
+        try:
+            mres = memory_recall.recall(query_text, domain=domain if domain in ("geometry", "mesh", "solver") else "", limit=4)
+            m_items = (mres.get("params") or []) + (mres.get("experiences") or [])
+            if m_items:
+                mem_hint = "\n".join(
+                    f"- [{it.get('kind', 'memory')}] {it.get('title') or it.get('key', '')}: {str(it.get('statement') or it.get('value') or '')[:80]}"
+                    for it in m_items[:5]
+                )
+        except Exception:
+            mem_hint = ""
+
+    tools_block = "\n".join(tool_lines[:45]) or "（当前未发现外部/直调业务工具，可仅使用内置知识与记忆检索工具）"
+    extra_names_block = (", ".join(all_remote_names[:80])) if all_remote_names else ""
+    kb_block = "\n".join(kb_lines) or "（暂无知识库）"
+
+    prompt = (
+        "你是 CFD 流体仿真智能平台的资深 Skill 架构师。请根据用户的需求，结合平台**当前真实存在的工具、知识库和记忆能力**，"
+        "编写一份专业、可直接被智能体执行的 Skill 工艺规范。\n\n"
+        "【硬性要求】\n"
+        "1. **严禁编造不存在的工具名**：正文与步骤中引用的业务工具必须严格来自下方「平台真实可用工具」或「内置检索/交互工具」；若某环节平台暂无对应工具，请明确标注“（待接入工具 / 需人工操作）”。\n"
+        "2. **明确写出知识库与经验记忆调用时机**：清楚写明哪一步应调用 `search_knowledge`（可点名对应知识库 ID/名称）查阅参数基线/规范，哪一步应调用 `recall_memory`（param/experience/ledger）查询历史成功参数或避坑经验，哪一步应调用 `ask_user` 请工程师确认。\n"
+        "3. **流程结构清晰可执行**：正文 `content` 使用规范 Markdown，包含：\n"
+        "   - `## 适用场景与目标`\n"
+        "   - `## 前置核查（知识库与经验检索）`\n"
+        "   - `## 标准执行流程`（按阶段写明：调用工具名、关键入参来源、验收判据/硬闸门）\n"
+        "   - `## 异常处理与经验沉淀提示`\n"
+        "4. 只输出合法 JSON 对象，字段如下：\n"
+        "   {\"name\":\"简短规范的 Skill 名称（若用户已填则沿用）\","
+        "\"domain\":\"geometry|mesh|solver|post\","
+        "\"trigger\":\"6~10个逗号分隔的精准触发词\","
+        "\"description\":\"1~2句话概述适用场景与产出\","
+        "\"steps\":[\"阶段1：...\",\"阶段2：...\"],"
+        "\"recommended_tools\":[\"实际引用到的平台工具名\"],"
+        "\"recommended_libs\":[\"涉及的知识库名称或ID\"],"
+        "\"content\":\"完整 Markdown 正文\"}\n\n"
+        f"【用户输入】\n- Skill 名称：{name or '（请根据需求建议）'}\n"
+        f"- 业务域：{domain}\n"
+        f"- 需求描述：{goal or '（请结合名称和域生成该领域标准流程）'}\n"
+        + (f"- 已有正文（请在此基础上完善优化）：\n{existing[:1500]}\n" if existing else "")
+        + "\n【内置检索与交互工具（始终可用）】\n"
+        "- `search_knowledge`: 检索平台知识库（参数基线、处理规范、案例库，支持指定 library_id）\n"
+        "- `read_knowledge_entry` / `read_knowledge_chunk`: 读取知识库条目或分段原文\n"
+        "- `recall_memory`: 检索长期记忆（kind=param 参数记忆 / experience 踩坑经验 / ledger 同类任务台账）\n"
+        "- `load_tools`: 按名加载尚未加载 schema 的平台工具\n"
+        "- `ask_user`: 信息不足或遇到高风险决策时向工程师提供选项确认\n\n"
+        f"【平台真实可用业务工具（已按相关性排序，共 {len(seen_tool_ids) + len(all_remote_names)} 个）】\n"
+        f"{tools_block}\n"
+        + (f"\n其余可用工具名：{extra_names_block}\n" if extra_names_block else "")
+        + f"\n【平台现有知识库目录】\n{kb_block}\n"
+        + (f"\n【相关历史记忆/经验参考】\n{mem_hint}\n" if mem_hint else "")
+    )
+    try:
+        r = llm.chat(
+            [
+                {"role": "system", "content": "你是严谨的 CFD 平台 Skill 编排专家。只输出合法 JSON，绝不编造不存在的工具名。"},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.25,
+            max_tokens=2600,
+            timeout=90.0,
+            json_mode=True,
+            enable_thinking=False,
+        )
+        draft = json.loads(r["content"])
+        if not isinstance(draft, dict):
+            raise ValueError("模型未返回 JSON 对象")
+        raw_rec_val = draft.get("recommended_tools")
+        raw_rec: list = raw_rec_val if isinstance(raw_rec_val, list) else []
+        matched_tools = [str(x).strip() for x in raw_rec if str(x).strip() in valid_tool_names]
+        # 同时从正文中扫描真实命中到的反引号工具名补齐，保证展示清单准确
+        content_txt = str(draft.get("content") or "")
+        for m_tok in re.findall(r"`([A-Za-z][A-Za-z0-9_.-]{2,60})`", content_txt):
+            if m_tok in valid_tool_names and m_tok not in matched_tools:
+                matched_tools.append(m_tok)
+        draft["recommended_tools"] = matched_tools
+        if not isinstance(draft.get("steps"), list):
+            draft["steps"] = []
+        return {
+            "draft": draft,
+            "matched_tools": matched_tools,
+            "available_tools_count": len(seen_tool_ids) + len(all_remote_names),
+            "available_libs_count": len(libs),
+            "model": r.get("model"),
+            "latency_ms": r.get("latency_ms"),
+        }
     except Exception as exc:
         raise err("LLM_UNAVAILABLE", f"AI 帮写失败：{exc}") from exc
 

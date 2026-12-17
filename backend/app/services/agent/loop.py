@@ -95,7 +95,8 @@ def _handle_internal(tc: dict, session: AgentSession,
 async def _run_sub_agent(target: dict, task: str, parent_sid: str,
                          executor: ToolExecutor, depth: int,
                          call_id: str = "", on_event=None,
-                         budget_seconds: float | None = None):
+                         budget_seconds: float | None = None,
+                         enable_thinking: bool = False):
     """执行一次 call_agent：子智能体独立会话跑完整循环，返回结论文本。
 
     - 子会话按 call_id 后缀隔离（parent--agent--cid），同父会话二次委派同一子智能体不会串台加载旧历史/旧计划；
@@ -121,13 +122,14 @@ async def _run_sub_agent(target: dict, task: str, parent_sid: str,
                                 session_id=sub_sid, sandbox=executor.sandbox)
     sub_budget = min(SUB_AGENT_MAX_SECONDS, max(10.0, float(budget_seconds))) if budget_seconds is not None else SUB_AGENT_MAX_SECONDS
     texts: list[str] = []
+    last_texts: list[str] = []
     error_msg = ""
     turns = 0
     sub_elapsed = 0
     sub_usage = {"input": 0, "output": 0, "total": 0}
 
     async def _drive() -> None:
-        nonlocal error_msg, turns, sub_elapsed, sub_usage
+        nonlocal error_msg, turns, sub_elapsed, sub_usage, last_texts
         async for ev in run_agent_loop(
             task, sub_session, sub_executor, sub_refl,
             agent=target,          # 子智能体人设 + 挂载裁剪 + 绑定模型（loop 内解析）
@@ -135,10 +137,15 @@ async def _run_sub_agent(target: dict, task: str, parent_sid: str,
             call_depth=depth + 1,
             max_turns=SUB_AGENT_MAX_TURNS, max_seconds=sub_budget,
             parent_sid=parent_sid,
+            enable_thinking=enable_thinking,
         ):
             et = ev.get("type")
             if et == "text_chunk":
                 texts.append(ev.get("delta", ""))
+            elif et == "turn_reset":
+                if texts:
+                    last_texts = list(texts)
+                    texts.clear()
             elif et == "error":
                 error_msg = ev.get("message", "")
             elif et == "done":
@@ -160,7 +167,7 @@ async def _run_sub_agent(target: dict, task: str, parent_sid: str,
         error_msg = error_msg or f"子智能体执行超时（>{int(sub_budget)}s）"
     finally:
         await asyncio.to_thread(sub_session.persist)
-    answer = "".join(texts).strip()
+    answer = "".join(texts).strip() or "".join(last_texts).strip()
     return {"agent_id": target["agent_id"], "name": target["name"],
             "answer": answer or error_msg or "（子智能体未返回文本结论）",
             "ok": not error_msg, "turns": turns, "session_id": sub_sid,
@@ -220,6 +227,7 @@ async def run_agent_loop(
     allow_dispatch: bool | None = None,
     call_depth: int = 0,
     parent_sid: str = "",
+    enable_thinking: bool = False,
 ) -> AsyncIterator[dict]:
     """智能体主循环。以 SSE 事件流形式 yield 结果。
 
@@ -252,6 +260,7 @@ async def run_agent_loop(
             if not model:
                 model = cfg["model"]
             stream_kwargs["extra_headers"] = cfg.get("headers") or {}
+            stream_kwargs["enable_thinking"] = bool(enable_thinking)
         except Exception as exc:
             logger.warning("模型配置解析失败，回退显式参数：%s", exc)
 
@@ -379,7 +388,8 @@ async def run_agent_loop(
                 kb_cat = await asyncio.to_thread(kb_catalog.render_catalog, allowed_libs=klibs)
         except Exception:
             kb_cat = ""
-        system_prompt = ctx.build_system_prompt(cap_prompt, knowledge_catalog=kb_cat)
+        system_prompt = ctx.build_system_prompt(
+            cap_prompt, knowledge_catalog=kb_cat, is_dispatcher=is_dispatcher)
         if agent:
             system_prompt += agent_registry.persona_prompt(agent)
         if is_dispatcher:
@@ -536,6 +546,8 @@ async def run_agent_loop(
                        "message": f"任务尚未完成（{done}/{total}），自动继续"
                                   f"（{auto_continue_count}/{MAX_AUTO_CONTINUE}）",
                        "plan": planner.plan.to_dict()}
+                if text_acc.strip():
+                    yield {"type": "turn_reset", "turn": turn, "note": text_acc.strip()[:200]}
                 continue
             if text_acc:
                 history.append({"role": "assistant", "content": text_acc})
@@ -559,6 +571,11 @@ async def run_agent_loop(
             session.persist()
             yield _done(planner, turn, t_start, total_in, total_out, "waiting_user")
             return
+
+        # 中间轮次（有工具待执行）的过渡独白与最终结论分离：
+        # session.history 仍原样保留完整上下文供模型判断，仅通知展示层清空临时正文，避免 10+ 轮独白拼成流水账。
+        if text_acc.strip():
+            yield {"type": "turn_reset", "turn": turn, "note": text_acc.strip()[:200]}
 
         # ---- 内部工具 ----
         internal_outputs: list[str] = []
@@ -640,7 +657,8 @@ async def run_agent_loop(
                         r = await _run_sub_agent(target, task, session.id,  # noqa: B023
                                                  executor, call_depth,
                                                  call_id=cid, on_event=_fwd,  # noqa: B023
-                                                 budget_seconds=_budget)
+                                                 budget_seconds=_budget,
+                                                 enable_thinking=enable_thinking)
                     except Exception as exc:
                         logger.exception("子智能体执行异常")
                         r = {"agent_id": aid, "name": target["name"],  # noqa: B023

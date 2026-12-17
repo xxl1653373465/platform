@@ -3,6 +3,7 @@ import json, re
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 from ..core.security import current_user
+from ..core.config import GRIDSTAR_AGENT_ROOT
 from ..core.db import query, one, execute, now, uid, transaction
 from ..core.errors import err
 from ..core import events
@@ -165,7 +166,9 @@ def _maybe_create_task(content: str, cu: dict) -> dict | None:
     if re.search(r"不要|别|取消|先不", content):
         return None
     m = re.search(r"Ma\s*([0-9.]+)", content)
-    path = r"E:\气动\GS_Full-20261118174101\GridStarAgent\res\demo\missile.iges"
+    # v3.57 去硬编码：demo 数模路径按 GS_ROOT 环境变量解析（config.GRIDSTAR_AGENT_ROOT），
+    # 内网换 GridStar 位置只需设 GS_ROOT，不再写死开发机盘符。
+    path = str(GRIDSTAR_AGENT_ROOT / "res" / "demo" / "missile.iges")
     params = {"title": f"导弹 Ma{m.group(1) if m else '6'} 网格生成 · 对话创建",
               "model_path": path, "pipeline": "missile", "target_size": 0.05, "sandbox": True}
     if "加密" in content:
@@ -369,7 +372,8 @@ def _build_meta(c: dict, r: dict) -> dict:
 
 
 def _persist_reply(sid: str, s: dict, content: str, agent: str, seq1: int,
-                   reply: str, meta: dict, cu: dict, llm_error: str | None) -> dict:
+                   reply: str, meta: dict, cu: dict, llm_error: str | None,
+                   async_capture: bool = False) -> dict:
     """回答落库 + 建任务 + 智能沉淀判定 + 事件广播（流式与非流式共用收尾）。"""
     task = _maybe_create_task(content, cu)
     chips = []
@@ -397,12 +401,24 @@ def _persist_reply(sid: str, s: dict, content: str, agent: str, seq1: int,
         pass
     judged = None
     if not llm_error:
-        try:
-            # 把回答一并交给判定器：是否值得沉淀应看「问答对」的增量信息，
-            # 而不是只看用户提问（提问多是疑问句，本身没有可沉淀结论）。
-            judged = capture_judge.judge(sid, content, agent, reply=reply, submitter=cu["name"])
-        except Exception as exc:
-            judged = {"skip": True, "reason": f"判定失败：{exc}"}
+        if async_capture:
+            # 流式问答收尾：沉淀判定放后台线程异步跑，不阻塞 done 帧下发（消除吐完字后再转圈 5~15s 的卡顿）；
+            # 判定成立时 capture_judge 服务端直接落待审并经 SSE 广播 capture.judged 弹卡。
+            import threading
+
+            def _bg_judge(_sid=sid, _c=content, _ag=agent, _rep=reply, _sub=cu["name"]):
+                try:
+                    capture_judge.judge(_sid, _c, _ag, reply=_rep, submitter=_sub)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_bg_judge, daemon=True).start()
+            judged = {"async": True}
+        else:
+            try:
+                judged = capture_judge.judge(sid, content, agent, reply=reply, submitter=cu["name"])
+            except Exception as exc:
+                judged = {"skip": True, "reason": f"判定失败：{exc}"}
     events.publish("chat.message", {"session_id": sid, "role": "assistant", "content": reply[:200],
                                     "task_id": (task or {}).get("task_id")}, producer="ChatService")
     return {"message": {"message_id": mid, "role": "assistant", "agent": agent, "content": reply,
@@ -439,7 +455,8 @@ def send(sid: str, body: dict, request: Request):
     messages = chat_memory.build_messages(sid, _system_prompt(ag), c["prompt"], model_id=model_id)
     try:
         r = llm.chat(messages, model_id=model_id,
-                     temperature=0.25, max_tokens=900, timeout=90)
+                     temperature=0.25, max_tokens=900, timeout=90,
+                     enable_thinking=bool(body.get("enable_thinking")))
         reply, meta, llm_error = r["content"], _build_meta(c, r), None
     except Exception as exc:
         reply = "LLM 调用失败：" + str(exc) + "\n\n（本次未生成回答，请检查 LLM 配置或网络。）"
@@ -511,12 +528,16 @@ async def send_stream(sid: str, body: dict, request: Request):
                           "session_memories": [{"title": m["title"], "kind": m["kind"]} for m in sess_mems]},
                          ensure_ascii=False) + "\n"
         final, err_msg = None, None
+        enable_thinking = bool(body.get("enable_thinking"))
         try:
             for ev in llm.chat_stream(messages, model_id=model_id, temperature=0.25,
-                                      max_tokens=900, timeout=90):
+                                      max_tokens=1500 if enable_thinking else 900, timeout=90,
+                                      enable_thinking=enable_thinking):
                 if cancel_ev.is_set():
                     return
-                if ev["kind"] == "delta":
+                if ev["kind"] == "reasoning":
+                    yield json.dumps({"step": "reasoning", "text": ev["text"]}, ensure_ascii=False) + "\n"
+                elif ev["kind"] == "delta":
                     yield json.dumps({"step": "delta", "text": ev["text"]}, ensure_ascii=False) + "\n"
                 else:
                     final = ev
@@ -527,11 +548,11 @@ async def send_stream(sid: str, body: dict, request: Request):
         if err_msg or final is None:
             reply = "LLM 调用失败：" + (err_msg or "无返回") + "\n\n（本次未生成回答，请检查 LLM 配置或网络。）"
             meta = {"error": err_msg or "no result", "sources": []}
-            out = _persist_reply(sid, s, content, agent_label, seq0 + 2, reply, meta, cu, err_msg or "no result")
+            out = _persist_reply(sid, s, content, agent_label, seq0 + 2, reply, meta, cu, err_msg or "no result", async_capture=True)
             yield json.dumps({"step": "error", "error": err_msg or "无返回", **out}, ensure_ascii=False) + "\n"
             return
         meta = _build_meta(c, final)
-        out = _persist_reply(sid, s, content, agent_label, seq0 + 2, final["content"], meta, cu, None)
+        out = _persist_reply(sid, s, content, agent_label, seq0 + 2, final["content"], meta, cu, None, async_capture=True)
         yield json.dumps({"step": "done", **out}, ensure_ascii=False) + "\n"
 
     # 用 loop.call_soon_threadsafe + 有界 asyncio.Queue 替代 to_thread(q.get)，

@@ -350,7 +350,8 @@ async def run(body: dict, request: Request):
                  "route": "agent", "user_seq": user_seq,
                  "agent_id": (agent or {}).get("agent_id", ""),
                  "agent_name": (agent or {}).get("name", "")})
-        acc = ""            # 本轮对外正文（text_chunk 累积）
+        acc = ""            # 本轮对外正文（仅保留最终结论轮，中间轮过渡独白由 turn_reset 分离）
+        last_acc = ""       # 兜底：若中途异常/暂停无最终正文，可回退最近一轮过渡说明
         ask_payload = None  # ask_user 时把它当结论落库，刷新后仍能看到待决问题
         kn_groups = None    # 知识命中分组：审计表里没有，单独记下供刷新重建管道
         done_ev = None      # B6：done 帧暂存，等 loop 真正跑完再落结论并下发
@@ -382,10 +383,15 @@ async def run(body: dict, request: Request):
                 agent=agent,
                 max_turns=cfg["max_turns"], max_seconds=cfg["max_seconds"],
                 max_depth=cfg["max_plan_depth"], top_tools=cfg["top_tools"],
+                enable_thinking=bool(body.get("enable_thinking")),
             ):
                 et = ev.get("type")
                 if et == "text_chunk":
                     acc += ev.get("delta", "")
+                elif et == "turn_reset":
+                    if acc.strip():
+                        last_acc = acc.strip()
+                    acc = ""
                 elif et == "ask_user":
                     ask_payload = ev
                     # ask_user 是内部工具，不写审计表；登记成一条调用，
@@ -502,6 +508,8 @@ async def run(body: dict, request: Request):
                 opts = ask_payload.get("options") or []
                 reply = ask_payload.get("question", "") + \
                     ("\n\n可选项：" + " / ".join(opts) if opts else "")
+            if not reply and last_acc and not cancelled:
+                reply = last_acc
             if not reply and has_pipeline:
                 reply = "（本轮已停止，以上为已执行的管道调用过程。）" if cancelled else "（本轮已完成工具调用，过程见上方执行管道。）"
 

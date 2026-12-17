@@ -53,29 +53,25 @@ export default async function(q){
   const pgP=paginate(paramsShown,'mem-params',6), pgE=paginate(expsShown,'mem-exps',6),
         pgL=paginate(ledger.items,'mem-ledger',6), pgA=paginate(pending.items,'mem-pending',6);
   // 待审参数在「参数记忆」里标黄显示，批准后才转 published；驳回则连同分类一起丢弃
-  const html=`<div class="page-head"><div><div class="page-kicker"><i></i>06 · 知识与服务</div><h1 class="page-title">记忆</h1>
-    <p class="page-sub">参数记忆、经验记忆、任务台账与待审记忆。scope 四层过滤；经验可升级为知识，批准后才从记忆移除。分类与知识库/MCP/Skill/智能体<b>共用同一套体系</b>。</p></div>
-    <div class="head-tags">${chip('待审 '+(stats.memory?.pending||0),'warn')}${chip('模块内审批','ok')}</div></div>
-  ${denied?'<div class="pf-empty" style="margin-bottom:12px">当前角色无记忆查看权限（memory_read）。页面按权限显示空态，不泄露条目。</div>':''}
-  <div class="stat-grid" style="margin-bottom:12px">${[['参数记忆',params.items.length,'可复用参数'],['经验记忆',exps.items.length,'项目结论'],['任务台账',ledger.items.length,'任务沉淀'],['待审记忆',stats.memory?.pending||0,'卡片内审批']].map(x=>`<div class="stat-tile"><div class="st-k">${x[0]}</div><div class="st-v">${x[1]}</div><div class="st-s">${esc(x[2])}</div></div>`).join('')}</div>
-  <div class="pf-row" style="margin-bottom:8px"><span class="pf-mini">scope</span>${['','全平台','团队','项目','个人'].map(s=>`<button type="button" class="btn tiny ${scope===s?'primary':''}" data-scope="${s}">${s||'全部'}</button>`).join('')}
-    <select class="pf-select" id="mem-tax" style="max-width:190px" title="按统一分类筛选（与知识库等模块共用）"><option value="">全部分类</option>${taxTags.map(t=>`<option value="${esc(t.tag_id)}" ${t.tag_id===taxSel?'selected':''}>${esc(t.name)}</option>`).join('')}</select>
-    <span style="flex:1"></span><input class="pf-input" id="mem-search" placeholder="搜索参数/经验/台账" style="max-width:220px"><select class="pf-select" id="mem-status" style="max-width:130px"><option value="">全部状态</option><option>published</option><option>pending</option></select></div>
+  const html=`<div class="page-head"><div><div class="page-kicker"><i></i>06 · 知识与服务</div><h1 class="page-title">记忆</h1></div></div>
+  ${denied?'<div class="pf-empty" style="margin-bottom:12px">当前角色无记忆查看权限。</div>':''}
+  <div class="stat-grid" style="margin-bottom:12px">${[['参数记忆',params.items.length,'可复用参数','blue'],['经验记忆',exps.items.length,'项目结论','teal'],['任务台账',ledger.items.length,'任务沉淀','green'],['待审记忆',stats.memory?.pending||0,'待人工确认',(stats.memory?.pending||0)?'amber':'']].map(x=>`<div class="stat-tile ${x[3]}"><div class="st-k">${x[0]}</div><div class="st-v">${x[1]}</div><div class="st-s">${esc(x[2])}</div></div>`).join('')}</div>
+  <div class="pf-row" style="margin-bottom:8px"><span class="pf-mini">范围</span>${['','全平台','团队','项目','个人'].map(s=>`<button type="button" class="btn tiny ${scope===s?'primary':''}" data-scope="${s}">${s||'全部'}</button>`).join('')}
+    <select class="pf-select" id="mem-tax" style="max-width:190px" title="按统一分类筛选"><option value="">全部分类</option>${taxTags.map(t=>`<option value="${esc(t.tag_id)}" ${t.tag_id===taxSel?'selected':''}>${esc(t.name)}</option>`).join('')}</select>
+    <span style="flex:1"></span><input class="pf-input" id="mem-search" placeholder="搜索参数 / 经验 / 台账" style="max-width:220px"><select class="pf-select" id="mem-status" style="max-width:130px"><option value="">全部状态</option><option>published</option><option>pending</option></select></div>
   ${tabs(active)}
   <div class="pf-pane ${active==='params'?'active':''}" data-pane="params">
-    ${groupHead('参数记忆','可复用的数值口径：目标尺寸、公差、比例、阈值等。新建后进入待审，批准才发布。',can('memory_write')?'<button class="btn small primary" id="add-param">＋ 新建参数记忆</button>':'')}
+    ${groupHead('参数记忆','可复用的网格与仿真数值基线（尺寸、公差、层数、阈值等）。',can('memory_write')?'<button class="btn small primary" id="add-param">＋ 新建参数</button>':'')}
     <div id="mem-params-box"><div class="pf-card-grid">${pgP.pageItems.map(paramCard).join('')||'<div class="pf-empty">暂无参数记忆</div>'}</div>${pagerHTML(pgP,'mem-params')}</div></div>
   <div class="pf-pane ${active==='experiences'?'active':''}" data-pane="experiences">
-    ${groupHead('经验记忆','绑定用户/项目/会话的结论与教训。可升级为知识（批准后移除源经验）。',can('memory_write')?'<button class="btn small primary" id="add-exp">＋ 新建经验</button>':'')}
+    ${groupHead('经验记忆','项目与对话沉淀的实战结论，可一键升级为领域知识。',can('memory_write')?'<button class="btn small primary" id="add-exp">＋ 新建经验</button>':'')}
     <div id="mem-exps-box"><div class="pf-card-grid">${pgE.pageItems.map(expCard).join('')||'<div class="pf-empty">暂无经验记忆</div>'}</div>${pagerHTML(pgE,'mem-exps')}</div></div>
   <div class="pf-pane ${active==='ledger'?'active':''}" data-pane="ledger">
-    ${groupHead('任务台账','任务结束自动沉淀：结果 / 经验结论 / 可复用参数 / 产物版本。')}
+    ${groupHead('任务台账','任务完成后自动沉淀的执行结论、复用参数与产物版本。')}
     <div id="mem-ledger-box"><div class="pf-card-grid">${pgL.pageItems.map(ledgerCard).join('')||'<div class="pf-empty">暂无台账</div>'}</div>${pagerHTML(pgL,'mem-ledger')}</div></div>
   <div class="pf-pane ${active==='pending'?'active':''}" data-pane="pending">
-    <!-- v3.21 判定与互转规则不再压在页底（原来要滑过全部卡片才看到，很突兀）：
-         改为分组标题右侧的一个按钮，点开弹窗看规则，与知识库页同一处理方式。 -->
-    ${groupHead('待审记忆','卡片内直接批准 / 编辑 / 驳回 / 改投知识库，无集中审批池。','<button class="btn small" id="mem-rule-open">判定与互转规则</button>')}
-    ${can('memory_approve')?`<div id="mem-pending-box"><div class="pf-card-grid">${pgA.pageItems.map(a=>approvalCard(a)).join('')||'<div class="pf-empty">暂无待审记忆</div>'}</div>${pagerHTML(pgA,'mem-pending')}</div>`:'<div class="pf-empty">当前角色无记忆审批权限（仅平台管理员 / 领域专家可见待审页签）。</div>'}</div>`;
+    ${groupHead('待审记忆','在卡片内直接批准、编辑、驳回或转入知识库。','<button class="btn small" id="mem-rule-open">判定规则</button>')}
+    ${can('memory_approve')?`<div id="mem-pending-box"><div class="pf-card-grid">${pgA.pageItems.map(a=>approvalCard(a)).join('')||'<div class="pf-empty">暂无待审记忆</div>'}</div>${pagerHTML(pgA,'mem-pending')}</div>`:'<div class="pf-empty">当前角色无记忆审批权限。</div>'}</div>`;
   return {html, mount(root){
     root.querySelector('#add-param')?.addEventListener('click',()=>paramDialog());
     root.querySelector('#add-exp')?.addEventListener('click',()=>expDialog());

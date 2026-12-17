@@ -13,14 +13,14 @@ export function pageState(key, init){
 }
 export function resetPageState(key){ delete _pageState[key]; }
 export const pages = [
-  {id:'workbench', no:'01', name:'工作台', group:'run', desc:'任务总览 · GridStar 状态 · 待办'},
-  {id:'defect', no:'02A', name:'脏几何处理', group:'run', desc:'缺陷识别 · 处理方案 · 纠错闭环'},
-  {id:'mesh', no:'02', name:'网格生成', group:'run', desc:'8 阶段 · 分部件 · CGNS'},
-  {id:'chat', no:'03', name:'智能问答', group:'run', desc:'LLM + RAG · 7 Agent 编排'},
-  {id:'knowledge', no:'05', name:'知识库', group:'know', desc:'分类 · 向量化 · 图谱 · 待审'},
-  {id:'memory', no:'06', name:'记忆', group:'know', desc:'参数 · 经验 · 台账 · 待审'},
-  {id:'tools', no:'07', name:'工具与服务', group:'know', desc:'MCP 客户端 · 工具 · Skill'},
-  {id:'governance', no:'09', name:'用户管理', group:'know', desc:'用户权限 · 系统监控'},
+  {id:'workbench', no:'01', name:'工作台', group:'run', desc:'智能指挥 · 协同态势 · 任务总览'},
+  {id:'defect', no:'02A', name:'脏几何处理', group:'run', desc:'缺陷识别 · 自动修复 · 人工确认'},
+  {id:'mesh', no:'02', name:'网格生成', group:'run', desc:'分部件识别 · 8 阶段生成 · CGNS'},
+  {id:'chat', no:'03', name:'智能问答', group:'run', desc:'多智能体编排 · 知识问答'},
+  {id:'knowledge', no:'05', name:'知识库', group:'know', desc:'文档向量 · 知识图谱 · 待审'},
+  {id:'memory', no:'06', name:'记忆', group:'know', desc:'参数基线 · 经验沉淀 · 台账'},
+  {id:'tools', no:'07', name:'工具与服务', group:'know', desc:'MCP · Skill · 模型 · 智能体'},
+  {id:'governance', no:'09', name:'用户管理', group:'know', desc:'权限矩阵 · 运行监控'},
 ];
 export const groups = [{id:'run',label:'运行'},{id:'know',label:'知识与服务'}];
 
@@ -174,13 +174,13 @@ export function shell(){
   const connected = state.services.filter(s=>s.status==='connected').length;
   const user = state.me||{name:'—',role_label:'—',role:'viewer',location:''};
   document.getElementById('sidebar').innerHTML = `
-    <a class="brand" href="#/index"><div class="brand-mark">CFD</div><div><div class="brand-name">CFD 网格平台</div><div class="brand-sub">网格生成 · v1.0</div></div></a>
+    <a class="brand" href="#/index"><div class="brand-mark">CFD</div><div><div class="brand-name">CFD 网格平台</div><div class="brand-sub">流体仿真智能体平台</div></div></a>
     <nav class="nav">${groups.map(g=>{
       const ps=pages.filter(x=>x.group===g.id);
       return `<div class="nav-label">${g.label}<span class="nl-n">${ps.length}</span></div>`+ps.map(x=>
         `<a class="nav-item ${x.id===rid?'active':''}" data-nav="${x.id}" href="#/${x.id}"><span class="nav-num">${x.no}</span><span class="nav-txt">${esc(x.name)}<em>${esc(x.desc.split(' · ')[0])}</em></span></a>`).join('');
     }).join('')}</nav>
-    <div class="side-foot"><div><b>8 个功能页</b> · 1 个索引</div><div>审批在各模块卡片内完成</div><div>数据源：platform.db / Milvus / Neo4j</div></div>`;
+    <div class="side-foot"><div class="sf-brand"><span class="dot live"></span><b>Aero Intelligence</b></div><div class="sf-ver">流体仿真协同引擎</div></div>`;
   /* v3.19 精简页头：页面大标题直接放顶栏（原「CFD 网格平台 / 运行 / 工作台」
      面包屑 + 页内 31px 大标题 + kicker + 长说明共占 ~150px，现只留一行）。
      页内 page-head 由 compactPageHead() 统一剥离标题块，只保留操作 chips/按钮。 */
@@ -191,7 +191,7 @@ export function shell(){
       <a class="top-pill ${connected?'ok':'warn'}" href="#/tools"><span class="dot ${connected?'ok':'warn'}"></span><span>服务 ${connected}/${state.services.filter(s=>s.integrated).length}</span></a>
       <a class="top-pill approval" href="#/knowledge?tab=pending" title="模块内待审">${icon('alert',13)}<span>待审 <b id="top-pending">${state.pending||0}</b></span></a>
       <button type="button" class="top-pill theme-btn" id="toggle-theme" title="切换浅色 / 深色工程蓝图主题">${document.documentElement.dataset.theme==='dark'?'☀':'☾'}</button>
-      <div class="user-switch"><span class="us-av">${esc((user.name||'U').slice(0,1))}</span><span class="us-meta"><b>${esc(user.name)}</b><span>${esc(user.role_label)} · ${esc(user.location||'')}</span></span>
+      <div class="user-switch"><span class="us-av">${esc((user.name||'U').slice(0,1))}</span><span class="us-meta"><b>${esc(user.name)}</b><span>${esc(user.role_label)}${user.location?' · '+esc(user.location):''}</span></span>
         ${user.switch_allowed?`<select id="user-switch" aria-label="切换当前用户">${state.users.map(u=>`<option value="${esc(u.user_id)}" ${u.user_id===user.user_id?'selected':''}>${esc(u.name)} · ${esc(roleLabel(u.role))}</option>`).join('')}</select>`:'<span class="pf-mini" style="margin-left:6px">身份切换需管理员</span>'}</div>
       <a class="btn tiny nav-home" href="#/index">导航</a>
     </div>`;

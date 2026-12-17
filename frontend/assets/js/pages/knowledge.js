@@ -71,27 +71,21 @@ export default async function(q){
   /* v3.19 分页：库卡片 9 个/页、待审卡片 6 个/页；条目/图谱实体表在各自容器内分页 */
   const libPg=paginate(libsShown,'kb-libs',9);
   const pendPg=paginate(pending.items,'kb-pending',6);
-  const html=`<div class="page-head"><div><div class="page-kicker"><i></i>05 · 知识与服务</div><h1 class="page-title">知识库</h1>
-    <p class="page-sub">自定义库、上传即向量化（bge-small-zh-v1.5 + Milvus Lite）、FTS5+向量 RRF(k=60) 混合检索；审批在卡片内直接完成，无集中审批池。分类与记忆/MCP/Skill/智能体<b>共用同一套体系</b>。</p></div>
-    <div class="head-tags">${chip('待审 '+(stats.knowledge?.pending||0),'warn')}${chip('RRF 混合检索','ok')}</div></div>
-  <div class="stat-grid" style="margin-bottom:12px">${[['知识库',libs.items.length,'自定义库'],['条目',libs.items.reduce((n,l)=>n+(l.docs||0),0),'文档条目'],['向量',libs.items.reduce((n,l)=>n+(l.vectors||0),0),'Milvus Lite'],['待审',stats.knowledge?.pending||0,'模块内卡片']].map(x=>`<div class="stat-tile"><div class="st-k">${x[0]}</div><div class="st-v">${x[1]}</div><div class="st-s">${esc(x[2])}</div></div>`).join('')}</div>
+  const html=`<div class="page-head"><div><div class="page-kicker"><i></i>05 · 知识与服务</div><h1 class="page-title">知识库</h1></div></div>
+  <div class="stat-grid" style="margin-bottom:12px">${[['知识库',libs.items.length,'自定义库','blue'],['条目',libs.items.reduce((n,l)=>n+(l.docs||0),0),'文档条目','teal'],['向量',libs.items.reduce((n,l)=>n+(l.vectors||0),0),'向量索引','green'],['待审',stats.knowledge?.pending||0,'待人工确认',(stats.knowledge?.pending||0)?'amber':'']].map(x=>`<div class="stat-tile ${x[3]}"><div class="st-k">${x[0]}</div><div class="st-v">${x[1]}</div><div class="st-s">${esc(x[2])}</div></div>`).join('')}</div>
   ${tabs(active)}
   <div class="pf-pane ${active==='categories'?'active':''}" data-pane="categories">
     <div class="pf-sec" style="margin-bottom:10px"><b>多维分类体系</b>
-      <div class="pf-sub">分类不是单一的数模树，而是多个正交维度：<b>应用领域</b>（导弹/飞机/空天/火箭/航天/船舶）、
-        <b>学科方向</b>（气动/结构/流体/热/网格/几何）、<b>知识性质</b>（成功经验/失败教训/参考规范/处理方法/参数基线/闸门判据）、
-        <b>作用对象</b>（阶段/部件/缺陷）、<b>数模型号</b>。一个条目可同时属于多个维度，
-        「航天库」「结构库」「失败教训库」都是同一批知识的不同视图，文件只存一份。可自建任意新维度。</div></div>
+      <div class="pf-sub">按应用领域、学科方向、知识性质、作用对象、数模型号多维归类，一份文件可跨多视图检索。</div></div>
     <div id="facet-host"></div>
-    <div class="pf-sec" style="margin-top:12px"><b>可见范围（与分类正交）</b>
-      <div class="pf-kv" style="margin-top:8px;grid-template-columns:1fr"><div><b>scope</b>：全平台 / 团队 / 项目 / 个人 —— 决定谁能看到，不受分类影响</div><div><b>外部协作方</b>：仅项目 scope 匹配项目</div><div><b>旧分类树</b>：${cats.items.length} 条历史分类保留兼容，新体系以上方维度为准</div></div></div></div>
+    <div class="pf-sec" style="margin-top:12px"><b>可见范围（Scope）</b>
+      <div class="pf-sub" style="margin-top:4px">全平台 / 团队 / 项目 / 个人四级权限控制；外部协作方仅可见匹配项目。</div></div></div>
   <div class="pf-pane ${active==='schema'?'active':''}" data-pane="schema">
-    <!-- v3.21 项目管理：Schema 定义类型，这里同时提供「按类型新建具体实体/关系」 -->
-    ${groupHead('项目管理 · Schema 与实例','上半：实体/关系<b>类型</b>定义（唯一数据源，保存即版本+1）；下半：按类型<b>新建具体实体与关系</b>。',
-      `<span class="pf-pill info" id="schema-ver">v—</span><button class="btn small" id="schema-reload" data-gate="knowledge_approve">从配置文件重载</button>${can('knowledge_write')?'<button class="btn small primary" id="gm-new-node">＋ 新建实体</button><button class="btn small primary" id="gm-new-edge">＋ 新建关系</button>':''}`)}
+    ${groupHead('Schema 与实体管理','维护图谱实体/关系类型定义及具体实例。',
+      `<span class="pf-pill info" id="schema-ver">v—</span><button class="btn small" id="schema-reload" data-gate="knowledge_approve">重载配置</button>${can('knowledge_write')?'<button class="btn small primary" id="gm-new-node">＋ 新建实体</button><button class="btn small primary" id="gm-new-edge">＋ 新建关系</button>':''}`)}
     <section class="pf-sec">
-      <div class="pf-between"><div><h3 style="margin:0">Schema 配置（唯一数据源）</h3><div class="pf-mini" style="margin-top:3px" id="schema-sub">类型定义保存即版本 +1，旧数据保留原 schema_version</div></div>
-        <div class="pf-row"><button class="btn tiny" id="schema-add-entity" data-gate="knowledge_approve">＋ 实体类型</button><button class="btn tiny" id="schema-add-relation" data-gate="knowledge_approve">＋ 关系类型</button><button class="btn tiny" id="schema-refresh">刷新</button><button class="btn tiny ghost" id="schema-json-open">JSON 源码</button></div></div>
+      <div class="pf-between"><div><h3 style="margin:0">Schema 定义</h3><div class="pf-mini" style="margin-top:3px" id="schema-sub">实体与关系类型定义</div></div>
+        <div class="pf-row"><button class="btn tiny" id="schema-add-entity" data-gate="knowledge_approve">＋ 实体类型</button><button class="btn tiny" id="schema-add-relation" data-gate="knowledge_approve">＋ 关系类型</button><button class="btn tiny" id="schema-refresh">刷新</button><button class="btn tiny ghost" id="schema-json-open">JSON</button></div></div>
       <div class="kb-gsh" style="margin-top:10px">实体类型 <span class="pf-pill" id="schema-ent-count">—</span></div>
       <div class="kb-schema-table" id="schema-entities">加载中…</div>
       <div class="kb-gsh" style="margin-top:12px">关系类型 <span class="pf-pill" id="schema-rel-count">—</span></div>
@@ -100,21 +94,19 @@ export default async function(q){
       <div id="schema-box" hidden></div><div id="schema-types" hidden></div>
     </section>
     <section class="pf-sec" style="margin-top:10px"><div class="pf-between"><h3>已建实体与关系</h3><span class="pf-mini" id="gm-count">加载中…</span></div>
-      <div class="pf-mini" style="margin-top:4px">手工新建的实体与规则抽取的实体<b>同表同口径</b>：同名同类自动合并，图谱查询 / 溯源 / 缺口统计都能查到。</div>
       <div id="gm-list" style="margin-top:8px">加载中…</div></section></div>
   <div class="pf-pane ${active==='libraries'?'active':''}" data-pane="libraries">
-    <div class="pf-between" style="margin-bottom:8px;flex-wrap:nowrap"><div style="flex:1;min-width:0;overflow:hidden"><h3 style="margin:0">知识库</h3><div class="pf-mini" style="margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">点击卡片打开详情（条目 / 上传 / 问答测试）；文件只存一份，多库多分类是不同视图。</div></div>
-    <div class="pf-row" style="flex-wrap:nowrap;flex-shrink:0">${fSelect('kb-f-domain','domain','全部业务领域')}${fSelect('kb-f-model','model','全部数模型号')}${fSelect('kb-f-object','object','全部作用对象')}<select class="pf-select" id="kb-tax" style="max-width:150px" title="按全平台共用分类筛选知识库（不限维度）"><option value="">全部分类</option>${taxTags.map(t=>`<option value="${esc(t.tag_id)}" ${t.tag_id===taxSel?'selected':''}>${esc(t.name)}</option>`).join('')}</select>${can('knowledge_write')?'<button class="btn small primary" id="new-lib" style="white-space:nowrap">＋ 新建知识库</button>':''}</div></div>
-    <div class="pf-mini" style="margin-bottom:6px">共 ${libsShown.length} / ${libs.items.length} 个库${taxLibIds?'（已按分类过滤）':''}</div>
+    <div class="pf-between" style="margin-bottom:8px;flex-wrap:wrap;gap:8px"><div style="flex:1 1 200px;min-width:0"><h3 style="margin:0">知识库</h3><div class="pf-mini" style="margin-top:3px">点击卡片查看条目、上传文档或测试问答</div></div>
+    <div class="pf-row" style="flex-wrap:wrap;gap:6px">${fSelect('kb-f-domain','domain','全部领域')}${fSelect('kb-f-model','model','全部型号')}${fSelect('kb-f-object','object','全部对象')}<select class="pf-select" id="kb-tax" style="max-width:136px" title="按全平台共用分类筛选知识库"><option value="">全部分类</option>${taxTags.map(t=>`<option value="${esc(t.tag_id)}" ${t.tag_id===taxSel?'selected':''}>${esc(t.name)}</option>`).join('')}</select>${can('knowledge_write')?'<button class="btn small primary" id="new-lib" style="white-space:nowrap">＋ 新建知识库</button>':''}</div></div>
+    <div class="pf-mini" style="margin-bottom:6px">共 ${libsShown.length} / ${libs.items.length} 个库${taxLibIds?'（已筛选）':''}</div>
     <div id="kb-lib-grid"><div class="pf-card-grid" style="margin-bottom:4px">${libPg.pageItems.map(libCard).join('')||'<div class="pf-empty">该分类下暂无知识库</div>'}</div>${pagerHTML(libPg,'kb-libs')}</div>
     <section class="pf-sec" style="margin-top:10px"><div class="pf-between"><h3>检索与向量状态</h3><button class="btn tiny" id="vec-refresh">刷新状态</button></div><div id="vec-status" class="pf-sub" style="margin-top:6px">加载中…</div></section></div>
   <div class="pf-pane ${active==='pending'?'active':''}" data-pane="pending">
-    <!-- v3.21 判定与互转规则从页底移到分组标题右侧按钮（弹窗查看），不再突兀 -->
-    ${groupHead('待审知识卡片','卡片内直接批准 / 编辑 / 驳回 / 改投记忆，无集中审批池。','<button class="btn small" id="kb-rule-open">判定与互转规则</button>')}
-    ${can('knowledge_approve')?`<div id="kb-pending-box"><div class="pf-card-grid">${pendPg.pageItems.map(a=>approvalCard(a)).join('')||'<div class="pf-empty">暂无待审知识</div>'}</div>${pagerHTML(pendPg,'kb-pending')}</div>`:'<div class="pf-empty">当前角色无知识库审批权限（仅平台管理员 / 领域专家可见待审页签）。</div>'}</div>
+    ${groupHead('待审知识卡片','在卡片内直接批准、编辑、驳回或转入记忆。','<button class="btn small" id="kb-rule-open">判定规则</button>')}
+    ${can('knowledge_approve')?`<div id="kb-pending-box"><div class="pf-card-grid">${pendPg.pageItems.map(a=>approvalCard(a)).join('')||'<div class="pf-empty">暂无待审知识</div>'}</div>${pagerHTML(pendPg,'kb-pending')}</div>`:'<div class="pf-empty">当前角色无知识库审批权限。</div>'}</div>
   <div class="pf-pane ${active==='graph'?'active':''}" data-pane="graph">
-    ${groupHead('知识图谱','实体—关系—溯源。进入即自动加载；查询或点节点会高亮该实体及其全部关系。可上传资料自动解析，也可手工新建。',
-      `${can('knowledge_write')?'<button class="btn small primary" id="graph-upload-open">＋ 上传资料解析</button><button class="btn small" id="graph-new-node">＋ 新建实体</button><button class="btn small" id="graph-new-edge">＋ 新建关系</button>':''}<button class="btn small" id="graph-extract">从知识库条目抽取</button>`)}
+    ${groupHead('知识图谱','实体关系网络与知识溯源，支持资料解析与手工维护。',
+      `${can('knowledge_write')?'<button class="btn small primary" id="graph-upload-open">＋ 上传资料解析</button><button class="btn small" id="graph-new-node">＋ 新建实体</button><button class="btn small" id="graph-new-edge">＋ 新建关系</button>':''}<button class="btn small" id="graph-extract">从知识库抽取</button>`)}
     <div class="kb-graph-layout">
       <section class="pf-sec" style="padding:0;overflow:hidden">
         <div class="pf-between" style="padding:11px 13px 8px"><div><h3 style="margin:0">图谱画布</h3><div class="pf-mini" id="graph-status" style="margin-top:3px">加载中</div></div>
@@ -129,18 +121,12 @@ export default async function(q){
         <section class="pf-sec"><div class="pf-between"><h3 style="margin:0">节点详情</h3><span class="pf-mini" id="gd-type">未选中</span></div>
           <div id="graph-detail" style="margin-top:8px"></div></section>
         <section class="pf-sec"><h3 style="margin:0">缺口提示</h3><div id="graph-gaps" class="pf-sub" style="margin-top:6px">加载中…</div></section>
-        <section class="pf-sec"><div class="pf-between"><h3 style="margin:0">图谱与知识库分工</h3><span class="pf-pill ok">GraphRAG</span></div>
-          <div class="pf-kv" style="margin-top:8px;grid-template-columns:76px 1fr">
-            <b>知识库</b><span>全文 + 向量语义召回，回答「像不像 / 原文是什么」</span>
-            <b>知识图谱</b><span>实体—关系—溯源，回答「和谁有关 / 为什么 / 从哪来」</span>
-            <b>混合检索</b><span>图谱定位实体关系 → 知识库取正文 → 合并上下文交给智能体</span>
-            <b>同步</b><span>入库 / 审批通过后自动抽取三元组</span></div></section>
       </aside>
     </div>
-    <section class="pf-sec" style="margin-top:10px"><div class="pf-between"><h3 style="margin:0">图谱实体清单</h3><span class="pf-mini">点行可定位并高亮</span></div>
+    <section class="pf-sec" style="margin-top:10px"><div class="pf-between"><h3 style="margin:0">图谱实体清单</h3><span class="pf-mini">点击行高亮定位</span></div>
       <div id="graph-entities" style="margin-top:8px"></div><div id="graph-result" style="margin-top:8px"></div></section>
     <section class="pf-sec" style="margin-top:10px">
-      <div class="pf-between"><div><h3 style="margin:0">混合检索演示（GraphRAG）</h3><div class="pf-mini" style="margin-top:3px">同一问题同时给出「图谱命中关系」与「知识库命中全文」，再合并为上下文</div></div><span class="pf-pill ok">演示</span></div>
+      <div class="pf-between"><div><h3 style="margin:0">GraphRAG 混合检索</h3></div><span class="pf-pill ok">图谱 + 向量</span></div>
       <div class="pf-row" style="margin-top:8px"><input class="pf-input" id="gr-q" placeholder="例如：自由边为什么必须清零" style="flex:1;min-width:220px">
         <button class="btn small primary" id="gr-run">混合检索</button>
         <button class="btn tiny ghost" data-grq="自由边为什么必须清零">自由边清零</button>

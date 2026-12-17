@@ -9,14 +9,8 @@ export function pageHTML(ctx) {
   const html = `
   <div class="page-head">
     <div>
-      <div class="page-kicker"><i></i>02A · 几何前处理 · 网格生成上游</div>
+      <div class="page-kicker"><i></i>02A · 几何前处理</div>
       <h1 class="page-title">缺陷识别与处理</h1>
-      <!-- v3.22 用户口径：对外只有一个「缺陷检测」，不提两路、不提几何/AI 分路。
-           分路是后台默认规则，用户不需要选，也不需要在页面上看到。 -->
-      <p class="page-sub">导入数模 → 缺陷检测 → 选方法处理 → 人工确认 → 干净数模进网格</p>
-    </div>
-    <div class="head-tags">
-      <span class="chip blue">11 类缺陷</span><span class="chip amber">增量识别</span>
     </div>
   </div>
   <div class="df-loopbar" id="df-loopbar"></div>

@@ -109,6 +109,47 @@ function actionChipsHTML(m){
   return `<div class="chat-act-bar">${acts.slice(0,3).map(a=>`<button type="button" class="chat-act-chip" data-chat-act="${a.k}"${a.prompt?` data-prompt="${esc(a.prompt)}"`:''}>${esc(a.label)}</button>`).join('')}</div>`;
 }
 
+/* AI 三路感知微徽标：单行嵌入气泡抬头右侧（0 额外占高，不挡正文），悬停看完整明细 */
+function senseStripHTML(s){
+  if(!s) return '';
+  const skills=s.skills||[];
+  const kb=Number(s.kb||0);
+  const mem=Number(s.mem||0);
+  const tools=Number(s.tools||0);
+  if(!skills.length && !kb && !mem && !tools) return '';
+  const pills=[];
+  if(skills.length) pills.push(`<span class="ai-sense-pill sk" title="已加载 Skill：${esc(skills.join('、'))}"><i>📘</i>${skills.length}</span>`);
+  if(kb) pills.push(`<span class="ai-sense-pill kb" data-sense-ev="1" title="命中知识库/图谱 ${kb} 条（点击查看依据）"><i>📚</i>${kb}</span>`);
+  if(mem) pills.push(`<span class="ai-sense-pill mem" data-sense-ev="1" title="召回经验与参数记忆 ${mem} 条（点击查看依据）"><i>🧠</i>${mem}</span>`);
+  if(tools) pills.push(`<span class="ai-sense-pill tl" title="本轮${s.toolsLabel||'调用'}工具 ${tools} 个"><i>⚙</i>${tools}</span>`);
+  return `<span class="ai-sense-inline">${pills.join('')}</span>`;
+}
+
+function renderSidebarSense(el, s){
+  if(!el) return;
+  if(!s || (!(s.skills||[]).length && !s.kb && !s.mem && !s.tools)){
+    el.innerHTML='<span class="pf-mini">待触发（提问后自动点亮）</span>';
+    return;
+  }
+  const rows=[];
+  if((s.skills||[]).length) rows.push(`<div class="ctx-sense-row"><span class="ai-sense-pill sk"><i>📘</i>Skill</span><span class="pf-mini" title="${esc(s.skills.join('、'))}">${esc(s.skills.slice(0,2).join('、'))}${s.skills.length>2?' +'+(s.skills.length-2):''}</span></div>`);
+  if(s.kb) rows.push(`<div class="ctx-sense-row"><span class="ai-sense-pill kb"><i>📚</i>知识库</span><span class="pf-mini">命中 ${s.kb} 条</span></div>`);
+  if(s.mem) rows.push(`<div class="ctx-sense-row"><span class="ai-sense-pill mem"><i>🧠</i>记忆</span><span class="pf-mini">召回 ${s.mem} 条</span></div>`);
+  if(s.tools) rows.push(`<div class="ctx-sense-row"><span class="ai-sense-pill tl"><i>⚙</i>工具</span><span class="pf-mini">${esc(s.toolsLabel||'调用')} ${s.tools} 个</span></div>`);
+  el.innerHTML=rows.join('');
+}
+
+function metaToSense(meta){
+  if(!meta) return null;
+  const pl=meta.pipeline||{};
+  const sks=[...(pl.skills||[]).map(x=>typeof x==='string'?x:(x.name||'')), ...(meta.capabilities?.skills||[])].filter(Boolean);
+  const uniqSk=[...new Set(sks)];
+  const kbCnt=(meta.sources||[]).length || Object.values(pl.knowledge||{}).reduce((n,v)=>n+(Array.isArray(v)?v.length:(Number(v)||0)),0);
+  const memCnt=(meta.memory_sources||[]).length;
+  const toolCnt=(pl.calls||[]).length;
+  return {skills:uniqSk, kb:kbCnt, mem:memCnt, tools:toolCnt, toolsLabel:meta.route==='agent'?'调用工具':'可用工具'};
+}
+
 function msgHTML(m){
   const meta=m.meta||{};
   // 来源标注：只列回答里真实引用过的 [n]/(Mn)，低相关检索命中不标为「依据」，避免误导。
@@ -127,7 +168,8 @@ function msgHTML(m){
   const bodyHtml=m.role==='user'
     ? `<div class="body plain">${esc(m.content)}</div>`
     : `<div class="body md">${linkifyCitations(mdToHtml(m.content), srcs, mems)}</div>`;
-  return `<div class="pf-msg ${m.role==='user'?'user':'assistant'}"${m.message_id?` data-mid="${esc(m.message_id)}"`:''}><div class="who">${m.role==='user'?'你':esc(m.agent||'OrchestratorAgent')}${modelTag}${routeTag}${sandboxTag}</div>${bodyHtml}${kbSrc}${memSrc}${meta.chips?.length?`<div class="pf-src">${meta.chips.map(c=>chip(c.label,c.status==='queued'?'info':'')).join('')}</div>`:''}${actionChipsHTML(m)}</div>`;
+  const senseHtml=m.role==='user'?'':senseStripHTML(metaToSense(meta));
+  return `<div class="pf-msg ${m.role==='user'?'user':'assistant'}"${m.message_id?` data-mid="${esc(m.message_id)}"`:''}><div class="who"><span class="who-l">${m.role==='user'?'你':esc(m.agent||'OrchestratorAgent')}${modelTag}${routeTag}${sandboxTag}</span>${senseHtml}</div>${bodyHtml}${kbSrc}${memSrc}${meta.chips?.length?`<div class="pf-src">${meta.chips.map(c=>chip(c.label,c.status==='queued'?'info':'')).join('')}</div>`:''}${actionChipsHTML(m)}</div>`;
 }
 
 /* v3.21 思考态：三点跳动 + 旋转圈 + 阶段文字。
@@ -210,12 +252,13 @@ function createView(run, box, scroll, onDone){
     if(v.body) return;
     v.think.className='pf-msg assistant streaming';
     const tags=run.route==='agent'?`<span class="pf-pill info" style="margin-left:6px;font-size:9.5px">智能体</span>${run.sandbox?'<span class="pf-pill warn" style="margin-left:4px;font-size:9.5px">沙箱</span>':''}`:'';
-    v.think.innerHTML=`<div class="who">${esc(run.agentName)}${tags}</div>
+    v.think.innerHTML=`<div class="who"><span class="who-l">${esc(run.agentName)}${tags}</span><span class="ai-sense-slot"></span></div>
       <details class="pf-reason" hidden open>
         <summary><span class="rs-dot"></span><span class="rs-title">深度思考中…</span></summary>
         <div class="rs-body"></div>
       </details>
       <div class="body md"></div>`;
+    v.senseSlot=v.think.querySelector('.ai-sense-slot');
     v.reasonWrap=v.think.querySelector('.pf-reason');
     v.reasonBody=v.think.querySelector('.rs-body');
     v.reasonTitle=v.think.querySelector('.rs-title');
@@ -251,8 +294,16 @@ function createView(run, box, scroll, onDone){
         if(batch) v.pipe.endBatch();
       }
     }
+    if(r.sense){
+      if(v.senseSlot) v.senseSlot.innerHTML=senseStripHTML(r.sense);
+      const sbSense=document.getElementById('ctx-sense-list');
+      if(sbSense && state.chatSid===r.sid) renderSidebarSense(sbSense, r.sense);
+    }
     if(r.reasoning){ changed=true; v.syncReason(r); }
     if(r.acc){ changed=true; v.ensureBubble(); v.body.innerHTML=mdToHtml(r.acc); }
+    else if(v.body){
+      v.body.innerHTML=r.stage?`<div class="pf-mini" style="color:#6c7a89">${esc(r.stage)}</div>`:'';
+    }
     else if(r.stage && !r.reasoning){ const s=v.think.querySelector('.stage'); if(s) s.textContent=r.stage; }
     v.scroll(false, changed);
     if(r.status==='done') v.finalize(r);
@@ -318,8 +369,7 @@ export default async function(q){
   const cur=tasks.items[0];
   let detail=null; if(cur){ try{ detail=await get('/tasks/'+cur.task_id); }catch{} }
   const active=q.tab||'chat';
-  const html=`<div class="page-head compact"><div><div class="page-kicker"><i></i>03 · 运行</div><h1 class="page-title">智能问答</h1></div>
-    <div class="head-tags">${chip('LLM 已接入','ok')}${chip('RAG 就绪','info')}</div></div>
+  const html=`<div class="page-head compact"><div><div class="page-kicker"><i></i>03 · 运行</div><h1 class="page-title">智能问答</h1></div></div>
   ${tabs(active)}
   <div class="pf-pane ${active==='chat'?'active':''}" data-pane="chat">
     <!-- v3.26 三栏布局：左侧会话列表 / 中间对话 / 右侧上下文面板（主流 Chat UI） -->
@@ -362,6 +412,8 @@ export default async function(q){
                  内网离线 / GridStar 未启动时也能跑通整条链路。 -->
             <label class="cfg-sandbox" title="勾选后不真实调用 GridStar，只演示执行管道（内网离线或 GridStar 未启动时用）">
               <input type="checkbox" id="sandbox-toggle"><span>沙箱</span></label>
+            <label class="cfg-sandbox" title="默认关闭以获得 1~2 秒极速响应；开启后模型先深度思考再作答（适合复杂气动推理）">
+              <input type="checkbox" id="thinking-toggle"><span>深度思考</span></label>
           </div>
         </div>
         ${cur?`<div class="chat-task-strip"><span class="pf-mini">当前任务</span>${statusChip(cur.status)}<span class="pf-mini">${esc(cur.title)}</span><div class="pf-progress" style="flex:1;max-width:120px"><i style="width:${cur.progress||0}%"></i></div><a class="btn tiny" href="#/mesh?task=${cur.task_id}">打开</a></div>`:''}
@@ -374,6 +426,10 @@ export default async function(q){
         <section class="ctx-sec">
           <h4>会话记忆</h4>
           <div class="ctx-mem-list" id="ctx-mem-list"><span class="pf-mini">加载中…</span></div>
+        </section>
+        <section class="ctx-sec">
+          <h4>本轮能力激活</h4>
+          <div class="ctx-sense-list" id="ctx-sense-list"><span class="pf-mini">待触发</span></div>
         </section>
         <section class="ctx-sec">
           <div class="pf-between"><h4>检索证据</h4><button class="btn tiny" id="ev-open">详情</button></div>
@@ -711,12 +767,31 @@ export default async function(q){
             if(run.reasoningStart && !run.reasoningMs) run.reasoningMs=Date.now()-run.reasoningStart;
             run.acc+=ev.delta||''; _notify(run); continue;
           }
+          if(ev.type==='turn_reset'){
+            // 中间轮过渡独白转入执行状态提示，不再拼接到最终结论气泡里（模型上下文与工具数据不受影响）
+            run.stage=(ev.note||'').trim().slice(0,80)||'正在执行工具…';
+            run.acc='';
+            _notify(run); continue;
+          }
           if(ev.type==='reasoning_chunk'){
             if(!run.reasoningStart) run.reasoningStart=Date.now();
             run.reasoning+=ev.delta||ev.text||'';
             _notify(run); continue;
           }
-          if(ev.type==='done'){
+          if(ev.type==='capabilities'){
+            run.sense=run.sense||{skills:[],kb:0,mem:0,tools:0,toolsLabel:'调用工具'};
+            if((ev.skills||[]).length) run.sense.skills=[...new Set([...run.sense.skills,...ev.skills])];
+          }else if(ev.type==='knowledge'){
+            run.sense=run.sense||{skills:[],kb:0,mem:0,tools:0,toolsLabel:'调用工具'};
+            const n=Object.values(ev.groups||{}).reduce((a,b)=>a+(Number(b)||0),0);
+            if(n) run.sense.kb=Math.max(run.sense.kb, n);
+          }else if(ev.type==='skill' && ev.name){
+            run.sense=run.sense||{skills:[],kb:0,mem:0,tools:0,toolsLabel:'调用工具'};
+            if(!run.sense.skills.includes(ev.name)) run.sense.skills.push(ev.name);
+          }else if(ev.type==='tool_call'){
+            run.sense=run.sense||{skills:[],kb:0,mem:0,tools:0,toolsLabel:'调用工具'};
+            run.sense.tools++;
+          }else if(ev.type==='done'){
             if(ev.stop_reason==='already_done'){ alreadyDone=true; continue; }
             run.final=ev;
           }
@@ -766,7 +841,13 @@ export default async function(q){
       endRun(run, alreadyDone && !run.acc && !run.events.length);
     };
 
-    const sendAgent=async(content,{session,agent_id,agentName,model_id,sandbox})=>{
+    // 记忆「深度思考」开关（默认关闭，获得极速响应）
+    const thinkChk=root.querySelector('#thinking-toggle');
+    if(thinkChk){
+      try{ thinkChk.checked=localStorage.getItem('cfd_enable_thinking')==='1'; }catch{}
+      thinkChk.addEventListener('change',()=>{ try{ localStorage.setItem('cfd_enable_thinking', thinkChk.checked?'1':'0'); }catch{} });
+    }
+    const sendAgent=async(content,{session,agent_id,agentName,model_id,sandbox,enable_thinking})=>{
       const run=startRun(session,'agent',agentName,sandbox);
       run.question=content;
       const v=createView(run,box,scroll,(r)=>{ setSendIdle(); finishRun(r); });
@@ -776,7 +857,7 @@ export default async function(q){
           headers:{'Content-Type':'application/json','Accept':'text/event-stream'},
           credentials:'same-origin',
           signal:run.ctrl.signal,
-          body:JSON.stringify({session_id:session,message:content,agent_id,model_id,sandbox})});
+          body:JSON.stringify({session_id:session,message:content,agent_id,model_id,sandbox,enable_thinking:!!enable_thinking})});
         if(!r.ok||!r.body) throw new Error('智能体通道不可用（HTTP '+r.status+'）');
         await consumeAgentSSE(run, r);
       }catch(e){ if(!run.aborted && e?.name!=='AbortError') run.errText=e.message; }
@@ -802,6 +883,7 @@ export default async function(q){
       const routeMode=root.querySelector('#route-select')?.value||'auto';
       const decision=pickRoute(content,toolNames,routeMode);
       const sandbox=!!root.querySelector('#sandbox-toggle')?.checked;
+      const enable_thinking=!!root.querySelector('#thinking-toggle')?.checked;
       setSendBusy();
       let session=sid;
       try{
@@ -817,7 +899,7 @@ export default async function(q){
         hideRouteHint();
         // v3.27 P1：智能体路线走独立分支，下面的 RAG 逻辑完全不受影响
         if(decision.route==='agent'){
-          await sendAgent(content,{session,agent_id,agentName,model_id,sandbox});
+          await sendAgent(content,{session,agent_id,agentName,model_id,sandbox,enable_thinking});
           return;
         }
         // v3.49 问题1：RAG 流式也登记到 _runs，切走再切回可重挂（createView 统一渲染）
@@ -832,12 +914,12 @@ export default async function(q){
         try{ r=await fetch(API+'/chat/sessions/'+encodeURIComponent(session)+'/messages/stream',
             {method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',
              signal:run.ctrl.signal,
-             body:JSON.stringify({content,agent,agent_id,model_id})}); }
+             body:JSON.stringify({content,agent,agent_id,model_id,enable_thinking})}); }
         catch(netErr){ if(run.aborted || netErr?.name==='AbortError') throw netErr; r=null; }
         if(!r||!r.ok||!r.body){
           // 兜底：退回非流式（老端点一行没改，随时可用）
           run.stage='流式不可用，改用整段返回…'; _notify(run);
-          const d=await post('/chat/sessions/'+encodeURIComponent(session)+'/messages',{content,agent,agent_id,model_id});
+          const d=await post('/chat/sessions/'+encodeURIComponent(session)+'/messages',{content,agent,agent_id,model_id,enable_thinking});
           run.final=d; run.acc=d.message?.content||'';
         }else{
           const reader=r.body.getReader(), dec=new TextDecoder(); let buf='';
@@ -861,6 +943,13 @@ export default async function(q){
                 if(d.memory_count) bits.push('全局记忆 '+d.memory_count+' 条');
                 if(d.tool_total) bits.push('可用工具 '+d.tool_total+' 个');
                 if((d.skills||[]).length) bits.push('Skill：'+d.skills.join('/'));
+                run.sense={
+                  skills:d.skills||[],
+                  kb:(d.sources||[]).length,
+                  mem:(d.memory_count||0)+((d.session_memories||[]).length),
+                  tools:d.tool_total||0,
+                  toolsLabel:'可用工具',
+                };
                 run.stage=bits.length?('已取到 '+bits.join(' · ')+'，正在组织回答…'):'未命中知识库，正在直接作答…';
                 // v3.26：更新上下文状态徽标
                 const badge=root.querySelector('#ctx-badge');
@@ -870,10 +959,17 @@ export default async function(q){
                   badge.classList.toggle('compressed',compressed);
                 }
                 _notify(run);
+              }else if(d.step==='reasoning'){
+                got=true;
+                if(!run.reasoningStart) run.reasoningStart=Date.now();
+                run.reasoning+=d.text||'';
+                _notify(run);
               }else if(d.step==='delta'){
                 /* v3.22 #64：流式期间也按 Markdown 渲染（createView.sync 里 mdToHtml(acc)），
                    边生成边看到正规排版；mdToHtml 对未闭合语法本身容错。 */
-                got=true; run.acc+=d.text; _notify(run);
+                got=true;
+                if(run.reasoningStart && !run.reasoningMs) run.reasoningMs=Date.now()-run.reasoningStart;
+                run.acc+=d.text; _notify(run);
               }else if(d.step==='done'||d.step==='error'){
                 run.final=d; if(d.step==='error') run.errText=d.error||'生成失败';
               }
@@ -932,6 +1028,9 @@ export default async function(q){
         attachBackendRun(sid, curSess);
       }
     }
+    // 初始化右侧栏「本轮能力激活」为最近一条助手回复的能力明细
+    const lastAssist=[...msgs].reverse().find(m=>m.role!=='user'&&m.meta);
+    renderSidebarSense(root.querySelector('#ctx-sense-list'), lastAssist?metaToSense(lastAssist.meta):null);
     root.querySelector('#chat-send').onclick=send;
     // Enter 直接发送；Shift+Enter 换行；输入法组合中的 Enter（选字）不触发。
     root.querySelector('#chat-input').onkeydown=e=>{
@@ -967,6 +1066,8 @@ export default async function(q){
       }
     };
     box.addEventListener('click', (e)=>{
+      const senseEv=e.target.closest('[data-sense-ev]');
+      if(senseEv){ root.querySelector('#ev-open')?.click(); return; }
       const kbBtn=e.target.closest('[data-cite-kb]');
       const memBtn=e.target.closest('[data-cite-mem]');
       const actBtn=e.target.closest('[data-chat-act]');

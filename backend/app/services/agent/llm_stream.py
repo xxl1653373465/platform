@@ -38,6 +38,7 @@ async def stream_chat(
     temperature: float = 0.0,
     timeout: float = 120.0,
     known_providers: tuple = (),
+    enable_thinking: bool = False,
 ) -> AsyncIterator[dict]:
     """SSE 流式调用 OpenAI 兼容的 Chat Completions 接口。
 
@@ -75,6 +76,7 @@ async def stream_chat(
         "max_tokens": max_tokens,
         "temperature": temperature,
         "stream": True,
+        "enable_thinking": bool(enable_thinking),
     }
     if system_prompt:
         body["messages"].append({"role": "system", "content": system_prompt})
@@ -117,6 +119,11 @@ async def stream_chat(
                     if response.status_code >= 400:
                         error_body = (await response.aread()).decode("utf-8", "replace")[:800]
                         logger.error("LLM HTTP %s: %s", response.status_code, error_body)
+                        low_err = error_body.lower()
+                        if (response.status_code == 400 and "enable_thinking" in body
+                                and ("enable_thinking" in low_err or "extra_forbidden" in low_err or "unknown" in low_err or "unrecognized" in low_err)):
+                            body.pop("enable_thinking", None)
+                            continue
                         if retry_count < max_retries and response.status_code in {429, 500, 502, 503, 504}:
                             retry_count += 1
                             await asyncio.sleep(min(2 ** retry_count, 30))

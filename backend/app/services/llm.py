@@ -6,14 +6,22 @@ from ..core.http_pool import sync_client
 from . import llm_config
 
 
+def _rejects_thinking_param(status_code: int, detail: str) -> bool:
+    if status_code != 400:
+        return False
+    low = (detail or "").lower()
+    return "enable_thinking" in low or "extra_forbidden" in low or "unrecognized" in low or "unknown" in low
+
+
 def chat(messages: list[dict], *, model: str | None = None, model_id: str | None = None,
          temperature: float = 0.3, max_tokens: int = 1200, timeout: float = 90.0,
-         json_mode: bool = False) -> dict:
+         json_mode: bool = False, enable_thinking: bool | None = False) -> dict:
     """统一对话入口。
 
     model_id：平台配置中心的模型 id（推荐，对话选模型走这里）；
     model：兼容旧调用方，直接给服务商侧模型名（用默认 provider 发）。
     两者都不传 → 配置中心默认 chat 模型 → .env 兜底。
+    enable_thinking：默认 False（避免 Qwen/DeepSeek 等思考型模型在辅助调用与常规问答时产生 10-25s 隐藏思考延迟）。
     """
     cfg = llm_config.resolve(model_id, kind="chat")
     if not cfg["api_key"] and cfg["api"] == "openai-chat" and "Authorization" not in cfg["headers"]:
@@ -25,11 +33,16 @@ def chat(messages: list[dict], *, model: str | None = None, model_id: str | None
     if cfg["api"] == "anthropic-messages":
         return _anthropic(cfg, messages, api_model, temperature, max_tokens, timeout, started)
     url = llm_config.build_chat_url(cfg["base_url"])
-    body = {"model": api_model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+    body: dict = {"model": api_model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
     if json_mode:
         body["response_format"] = {"type": "json_object"}
+    if enable_thinking is not None:
+        body["enable_thinking"] = bool(enable_thinking)
     try:
         r = sync_client().post(url, headers=llm_config.auth_headers(cfg), json=body, timeout=timeout)
+        if _rejects_thinking_param(r.status_code, r.text) and "enable_thinking" in body:
+            body.pop("enable_thinking", None)
+            r = sync_client().post(url, headers=llm_config.auth_headers(cfg), json=body, timeout=timeout)
     except Exception as exc:
         raise err("LLM_UNAVAILABLE", f"LLM 请求异常：{type(exc).__name__}: {exc}") from exc
     if r.status_code >= 400:
@@ -45,11 +58,13 @@ def chat(messages: list[dict], *, model: str | None = None, model_id: str | None
 
 
 def chat_stream(messages: list[dict], *, model_id: str | None = None,
-                temperature: float = 0.3, max_tokens: int = 1200, timeout: float = 90.0):
-    """流式对话：逐块 yield 增量文本，最后 yield 一条汇总。
+                temperature: float = 0.3, max_tokens: int = 1200, timeout: float = 90.0,
+                enable_thinking: bool | None = False):
+    """流式对话：逐块 yield 思考/正文增量文本，最后 yield 一条汇总。
 
-    yield 的两种事件（调用方按 kind 分流）：
-      {"kind":"delta","text":"..."}                      —— 增量片段
+    yield 的三种事件（调用方按 kind 分流）：
+      {"kind":"reasoning","text":"..."}                  —— 深度思考增量（开启思考时）
+      {"kind":"delta","text":"..."}                      —— 正文增量片段
       {"kind":"done","content":全文,"model":...,"usage":...,"latency_ms":...}
 
     解耦说明：配置解析/鉴权与 chat() 共用 llm_config.resolve + auth_headers，
@@ -79,53 +94,69 @@ def chat_stream(messages: list[dict], *, model_id: str | None = None,
         url = llm_config.build_chat_url(cfg["base_url"])
         body = {"model": api_model, "messages": messages, "temperature": temperature,
                 "max_tokens": max_tokens, "stream": True}
+        if enable_thinking is not None:
+            body["enable_thinking"] = bool(enable_thinking)
     buf: list[str] = []
     usage: dict = {}
     model_name = api_model
     try:
-        with sync_client().stream("POST", url, headers=llm_config.auth_headers(cfg), json=body, timeout=timeout) as r:
+        for _attempt in range(2):
+            retry_without_thinking = False
+            with sync_client().stream("POST", url, headers=llm_config.auth_headers(cfg), json=body, timeout=timeout) as r:
                 if r.status_code >= 400:
                     detail = r.read().decode("utf-8", errors="ignore")[:500]
-                    raise err("LLM_UNAVAILABLE", f"LLM HTTP {r.status_code}: {detail}")
-                ctype = (r.headers.get("content-type") or "").lower()
-                if "event-stream" not in ctype:
-                    # 网关忽略 stream 参数：整段返回，退化成一次性输出
-                    data = json.loads(r.read().decode("utf-8", errors="ignore"))
-                    if anthropic:
-                        text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+                    if _attempt == 0 and "enable_thinking" in body and _rejects_thinking_param(r.status_code, detail):
+                        body.pop("enable_thinking", None)
+                        retry_without_thinking = True
                     else:
-                        text = data["choices"][0]["message"]["content"]
-                    if text:
-                        buf.append(text)
-                        yield {"kind": "delta", "text": text}
-                    usage = data.get("usage", {}) or {}
-                    model_name = data.get("model", api_model)
-                else:
-                    for line in r.iter_lines():
-                        if not line or not line.startswith("data:"):
-                            continue
-                        payload = line[5:].strip()
-                        if payload == "[DONE]":
-                            break
-                        try:
-                            d = json.loads(payload)
-                        except Exception:
-                            continue
-                        piece = ""
+                        raise err("LLM_UNAVAILABLE", f"LLM HTTP {r.status_code}: {detail}")
+                if not retry_without_thinking:
+                    ctype = (r.headers.get("content-type") or "").lower()
+                    if "event-stream" not in ctype:
+                        # 网关忽略 stream 参数：整段返回，退化成一次性输出
+                        data = json.loads(r.read().decode("utf-8", errors="ignore"))
                         if anthropic:
-                            if d.get("type") == "content_block_delta":
-                                piece = (d.get("delta") or {}).get("text", "")
-                            if d.get("type") == "message_delta":
-                                usage = d.get("usage", usage) or usage
+                            text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
                         else:
-                            for ch in d.get("choices") or []:
-                                piece += (ch.get("delta") or {}).get("content") or ""
-                            if d.get("usage"):
-                                usage = d["usage"]
-                            model_name = d.get("model", model_name)
-                        if piece:
-                            buf.append(piece)
-                            yield {"kind": "delta", "text": piece}
+                            text = data["choices"][0]["message"]["content"]
+                        if text:
+                            buf.append(text)
+                            yield {"kind": "delta", "text": text}
+                        usage = data.get("usage", {}) or {}
+                        model_name = data.get("model", api_model)
+                    else:
+                        for line in r.iter_lines():
+                            if not line or not line.startswith("data:"):
+                                continue
+                            payload = line[5:].strip()
+                            if payload == "[DONE]":
+                                break
+                            try:
+                                d = json.loads(payload)
+                            except Exception:
+                                continue
+                            piece = ""
+                            r_piece = ""
+                            if anthropic:
+                                if d.get("type") == "content_block_delta":
+                                    piece = (d.get("delta") or {}).get("text", "")
+                                if d.get("type") == "message_delta":
+                                    usage = d.get("usage", usage) or usage
+                            else:
+                                for ch in d.get("choices") or []:
+                                    dl = ch.get("delta") or {}
+                                    r_piece += (dl.get("reasoning_content") or dl.get("thinking") or dl.get("reasoning_text") or "")
+                                    piece += dl.get("content") or ""
+                                if d.get("usage"):
+                                    usage = d["usage"]
+                                model_name = d.get("model", model_name)
+                            if r_piece:
+                                yield {"kind": "reasoning", "text": r_piece}
+                            if piece:
+                                buf.append(piece)
+                                yield {"kind": "delta", "text": piece}
+            if not retry_without_thinking:
+                break
     except Exception as exc:
         if isinstance(exc, Exception) and getattr(exc, "code", "") == "LLM_UNAVAILABLE":
             raise
