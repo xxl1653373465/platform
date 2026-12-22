@@ -1,6 +1,6 @@
 /* 工具与服务页·Skill 域：直接上传文件/文件夹/ZIP 新建、磁盘导入、双栏目录树浏览器、编辑/启停/删除。
    makeSkills(ctx) 接线本域 handler；newDialog 等跨域共享助手由编排器 tools.js 定义并经 ctx 传入。 */
-import { API, get, post, patch, del, esc, chip, toast, modal, confirmBox, defaultPath, can, rerender } from '../core.js';
+import { API, api, get, post, patch, del, esc, chip, toast, modal, confirmBox, defaultPath, can, rerender } from '../core.js';
 import { mdToHtml } from '../ui.js';
 import { mountPicker } from '../taxonomy.js';
 
@@ -465,17 +465,342 @@ async function openSkillExplorer(skillId, skillAll) {
   openFile(activePath);
 }
 
+/**
+ * 可复用的 Skill 可视化编排工作台（新建 & 编辑弹窗共用）：
+ * - 三态视图切换：👁 渲染预览 / ◫ 左右分屏 / ✎ 源码编辑
+ * - 命中工具与知识库能力条
+ * - 对话式 AI 持续修订坞：提修改意见 → 定向修订 → 版本时间线 → 一键撤销回退
+ */
+function skillStudioHTML({ contentId, stepsId, contentVal = '', stepsVal = '' }) {
+  return `
+    <div class="sk-capbar" data-st-capbar hidden></div>
+    <div class="sk-studio" data-st-root>
+      <div class="sk-st-bar">
+        <div class="sk-st-modes" role="tablist">
+          <button type="button" class="sk-st-m" data-st-view="preview">👁 渲染预览</button>
+          <button type="button" class="sk-st-m" data-st-view="split">◫ 左右分屏</button>
+          <button type="button" class="sk-st-m" data-st-view="edit">✎ 源码编辑</button>
+        </div>
+        <span class="sk-st-stat pf-mini" data-st-stat>0 字</span>
+        <div class="pf-row" style="gap:5px">
+          <button type="button" class="btn tiny" data-st-steps-btn>📋 步骤摘要 (<b data-st-steps-n>0</b>)</button>
+          <button type="button" class="btn tiny" data-st-copy>复制</button>
+        </div>
+      </div>
+      <div class="sk-st-stage" data-st-stage>
+        <div class="sk-st-ed">
+          <textarea class="pf-textarea pf-mono sk-st-ta" id="${contentId}" rows="12" placeholder="## 适用场景与目标&#10;...&#10;## 标准执行流程&#10;1. 先调 recall_memory / search_knowledge ...&#10;2. 再调平台真实工具 ...">${esc(contentVal)}</textarea>
+        </div>
+        <div class="sk-st-prev">
+          <div class="sk-md-doc md" data-st-md></div>
+        </div>
+      </div>
+      <div class="sk-st-steps-drawer" data-st-steps-drawer hidden>
+        <div class="pf-between" style="margin-bottom:4px">
+          <b style="font-size:11.5px">执行步骤摘要（每行一步，供智能体快速浏览与展示）</b>
+          <button type="button" class="btn tiny ghost" data-st-steps-close>收起</button>
+        </div>
+        <textarea class="pf-textarea" id="${stepsId}" rows="4" placeholder="阶段1：...&#10;阶段2：...">${esc(stepsVal)}</textarea>
+      </div>
+      <div class="sk-st-busy" data-st-busy hidden>
+        <div class="sk-st-spinner"></div>
+        <span data-st-busy-txt>AI 正在扫描平台工具并编写流程…</span>
+      </div>
+    </div>
+    <div class="sk-refine-dock" data-st-refine hidden>
+      <div class="sk-rf-head">
+        <div class="pf-inline" style="gap:6px">
+          <span class="sk-rf-ic">✨</span>
+          <b>AI 对话式修订</b>
+          <span class="pf-mini">哪里写错了、工具选得不对或漏了步骤，直接告诉 AI 定向修正</span>
+        </div>
+        <div class="pf-row" style="gap:5px;flex-wrap:wrap">
+          <div class="sk-rf-vers" data-st-vers></div>
+          <button type="button" class="btn tiny" data-st-undo hidden title="回退到上一个版本">↶ 撤销上一版</button>
+        </div>
+      </div>
+      <div class="sk-rf-note" data-st-note hidden></div>
+      <div class="sk-rf-chips">
+        <button type="button" class="sk-rf-chip" data-rf-q="请细化每个阶段的工具调用参数、必填项取值来源以及具体调用顺序">＋ 细化工具入参用法</button>
+        <button type="button" class="sk-rf-chip" data-rf-q="请在关键高风险节点补充异常回退策略和 ask_user 人工确认条件">＋ 补充异常兜底与人工确认</button>
+        <button type="button" class="sk-rf-chip" data-rf-q="请保留核心工具名和参数说明，将正文精简压缩得更紧凑精炼、便于快速阅读">✂ 精简篇幅更紧凑</button>
+        <button type="button" class="sk-rf-chip" data-rf-q="请强化前置检索环节，明确在哪一步调 search_knowledge 查哪个知识库、哪一步调 recall_memory 查参数与经验">📚 强化查库与查经验时机</button>
+      </div>
+      <div class="sk-rf-row">
+        <textarea class="pf-textarea sk-rf-input" data-st-rf-in rows="2" placeholder="直接说哪里需要修改，例如：第 3 步不要调用 ClassifyMissile，改用 UGDelRedundantDom 删除重面，并在水密后增加自由边=0验收…（Ctrl+Enter 提交）"></textarea>
+        <button type="button" class="btn primary sk-rf-go" data-st-rf-go>✨ 按意见修正</button>
+      </div>
+    </div>`;
+}
+
+function mountSkillStudio(rootEl, {
+  nameEl, domainEl, triggerEl, descEl, contentEl, stepsEl, goalEl,
+  defaultView = 'edit',
+  alwaysShowRefine = false,
+  onAfterApply = null,
+}) {
+  const studio = rootEl.querySelector('[data-st-root]');
+  const capBar = rootEl.querySelector('[data-st-capbar]');
+  const stage = rootEl.querySelector('[data-st-stage]');
+  const mdBox = rootEl.querySelector('[data-st-md]');
+  const statEl = rootEl.querySelector('[data-st-stat]');
+  const stepsBtn = rootEl.querySelector('[data-st-steps-btn]');
+  const stepsNum = rootEl.querySelector('[data-st-steps-n]');
+  const stepsDrawer = rootEl.querySelector('[data-st-steps-drawer]');
+  const stepsClose = rootEl.querySelector('[data-st-steps-close]');
+  const copyBtn = rootEl.querySelector('[data-st-copy]');
+  const busyEl = rootEl.querySelector('[data-st-busy]');
+  const busyTxt = rootEl.querySelector('[data-st-busy-txt]');
+  const refineDock = rootEl.querySelector('[data-st-refine]');
+  const versEl = rootEl.querySelector('[data-st-vers]');
+  const undoBtn = rootEl.querySelector('[data-st-undo]');
+  const noteEl = rootEl.querySelector('[data-st-note]');
+  const rfInput = rootEl.querySelector('[data-st-rf-in]');
+  const rfGo = rootEl.querySelector('[data-st-rf-go]');
+
+  let curView = defaultView;
+  let versions = []; // [{label, feedback, note, snap, meta}]
+  let activeVerIdx = -1;
+  let lastMeta = null;
+
+  const takeSnap = () => ({
+    name: nameEl?.value || '',
+    domain: domainEl?.value || 'mesh',
+    trigger: triggerEl?.value || '',
+    description: descEl?.value || '',
+    content: contentEl?.value || '',
+    steps: stepsEl?.value || '',
+  });
+
+  const applySnap = (snap, meta) => {
+    if (!snap) return;
+    if (nameEl && snap.name != null) nameEl.value = snap.name;
+    if (domainEl && snap.domain) domainEl.value = snap.domain;
+    if (triggerEl && snap.trigger != null) triggerEl.value = snap.trigger;
+    if (descEl && snap.description != null) descEl.value = snap.description;
+    if (contentEl && snap.content != null) contentEl.value = snap.content;
+    if (stepsEl && snap.steps != null) stepsEl.value = snap.steps;
+    if (meta) renderCapBar(meta);
+    syncPreview();
+  };
+
+  const renderCapBar = (meta) => {
+    lastMeta = meta;
+    if (!capBar) return;
+    if (!meta) { capBar.hidden = true; return; }
+    const toolsHit = meta.matched_tools || [];
+    const libsHit = meta.recommended_libs || [];
+    capBar.hidden = false;
+    capBar.innerHTML = `
+      <div class="sk-cap-top">
+        <span class="sk-cap-title">✦ 已扫描平台 <b>${meta.available_tools_count || 0}</b> 个真实工具 · <b>${meta.available_libs_count || 0}</b> 个知识库</span>
+        <span class="pf-mini">${meta.model ? esc(meta.model) + ' · ' : ''}${meta.latency_ms ? (meta.latency_ms / 1000).toFixed(1) + 's' : ''}</span>
+      </div>
+      <div class="sk-cap-pills">
+        ${toolsHit.map(t => `<span class="sk-cap-pill tool">⚙ ${esc(t)}</span>`).join('') || '<span class="sk-cap-pill">通用引导</span>'}
+        ${libsHit.map(l => `<span class="sk-cap-pill lib">📚 ${esc(l)}</span>`).join('')}
+      </div>`;
+  };
+
+  const renderVersions = () => {
+    if (!versEl) return;
+    if (!versions.length) {
+      versEl.innerHTML = '';
+      if (undoBtn) undoBtn.hidden = true;
+      return;
+    }
+    versEl.innerHTML = versions.map((v, i) =>
+      `<button type="button" class="sk-ver-pill ${i === activeVerIdx ? 'active' : ''}" data-ver-idx="${i}" title="${esc(v.feedback || v.label)}">v${i + 1}${i === 0 ? ' 初稿' : ''}</button>`
+    ).join('');
+    versEl.querySelectorAll('[data-ver-idx]').forEach(b => {
+      b.onclick = () => {
+        const idx = Number(b.dataset.verIdx);
+        if (!Number.isFinite(idx) || !versions[idx]) return;
+        activeVerIdx = idx;
+        applySnap(versions[idx].snap, versions[idx].meta);
+        renderVersions();
+        showNote(versions[idx].note ? `已切换到 v${idx + 1}：${versions[idx].note}` : `已切换到 v${idx + 1}（${versions[idx].label}）`, 'info');
+      };
+    });
+    if (undoBtn) undoBtn.hidden = activeVerIdx <= 0;
+  };
+
+  const showNote = (text, tone = 'ok') => {
+    if (!noteEl) return;
+    if (!text) { noteEl.hidden = true; return; }
+    noteEl.hidden = false;
+    noteEl.className = 'sk-rf-note ' + tone;
+    noteEl.innerHTML = `<span>${tone === 'bad' ? '⚠' : (tone === 'info' ? 'ⓘ' : '✓')}</span><span>${esc(text)}</span>`;
+  };
+
+  const setView = (v) => {
+    curView = v;
+    if (stage) stage.dataset.view = v;
+    studio?.querySelectorAll('[data-st-view]').forEach(b => b.classList.toggle('active', b.dataset.stView === v));
+    syncPreview();
+  };
+
+  const syncPreview = () => {
+    const txt = contentEl?.value || '';
+    const lines = txt ? txt.split('\n').length : 0;
+    if (statEl) statEl.textContent = `${txt.length} 字 · ${lines} 行`;
+    const stepCnt = (stepsEl?.value || '').split('\n').map(x => x.trim()).filter(Boolean).length;
+    if (stepsNum) stepsNum.textContent = String(stepCnt);
+    if (mdBox && (curView === 'preview' || curView === 'split')) {
+      mdBox.innerHTML = txt.trim()
+        ? mdToHtml(txt)
+        : '<div class="pf-empty" style="margin:24px 0">暂无流程正文。可点击上方「✨ AI 生成」或切到「源码编辑」手工编写。</div>';
+    }
+    if (refineDock) refineDock.hidden = !(alwaysShowRefine || txt.trim().length > 0);
+  };
+
+  const setBusy = (on, msg = '') => {
+    if (busyEl) busyEl.hidden = !on;
+    if (busyTxt && msg) busyTxt.textContent = msg;
+    if (rfGo) rfGo.disabled = on;
+    if (rfInput) rfInput.disabled = on;
+    refineDock?.querySelectorAll('.sk-rf-chip').forEach(c => { c.disabled = on; });
+  };
+
+  const runAi = async ({ feedback = '' } = {}) => {
+    const isRev = Boolean(feedback && (contentEl?.value || '').trim());
+    const nameVal = (nameEl?.value || '').trim();
+    const domVal = (domainEl?.value || 'mesh').trim() || 'mesh';
+    const goalVal = (goalEl?.value || '').trim() || (descEl?.value || '').trim() || nameVal;
+    if (!isRev && !goalVal) {
+      toast('请先填写 Skill 名称或流程需求描述', 'warn');
+      goalEl?.focus();
+      return null;
+    }
+    // 首次修订前先把当前手写/已有内容存成 v1，方便随时撤销回来
+    if (isRev && versions.length === 0 && (contentEl?.value || '').trim()) {
+      versions.push({ label: '修订前原稿', feedback: '', note: '', snap: takeSnap(), meta: lastMeta });
+      activeVerIdx = 0;
+    }
+    setBusy(true, isRev
+      ? 'AI 正在按你的修改意见定向修订，并重新核对平台真实工具…'
+      : 'AI 正在实时扫描平台工具 / 知识库 / 经验，生成规范流程…');
+    try {
+      const stepsArr = (stepsEl?.value || '').split('\n').map(x => x.trim()).filter(Boolean);
+      const historyPayload = versions
+        .filter(v => v.feedback)
+        .slice(-5)
+        .map(v => ({ feedback: v.feedback, note: v.note }));
+      const d = await api('/skills/ai-write', {
+        method: 'POST',
+        timeout: 120000,
+        body: JSON.stringify({
+          name: nameVal,
+          domain: domVal,
+          goal: goalVal,
+          trigger: (triggerEl?.value || '').trim(),
+          description: (descEl?.value || '').trim(),
+          content: (contentEl?.value || '').trim(),
+          steps: stepsArr,
+          feedback,
+          history: historyPayload,
+        }),
+      });
+      const dr = d.draft || {};
+      if (dr.name && (!nameVal || isRev)) { if (nameEl && !nameVal) nameEl.value = dr.name; }
+      if (dr.domain && ['geometry', 'mesh', 'solver', 'post'].includes(dr.domain) && domainEl) {
+        domainEl.value = dr.domain;
+      }
+      if (dr.trigger && triggerEl) triggerEl.value = dr.trigger;
+      if (dr.description && descEl) descEl.value = dr.description;
+      if (dr.content && contentEl) contentEl.value = dr.content;
+      if (Array.isArray(dr.steps) && dr.steps.length && stepsEl) {
+        stepsEl.value = dr.steps.join('\n');
+      }
+      const meta = {
+        available_tools_count: d.available_tools_count || 0,
+        available_libs_count: d.available_libs_count || 0,
+        matched_tools: d.matched_tools || [],
+        recommended_libs: Array.isArray(dr.recommended_libs) ? dr.recommended_libs : [],
+        model: d.model || '',
+        latency_ms: d.latency_ms || 0,
+      };
+      renderCapBar(meta);
+      const changeNote = d.change_note || (isRev ? `已按意见完成修订（命中 ${meta.matched_tools.length} 个平台工具）` : `初稿已生成（命中 ${meta.matched_tools.length} 个平台工具）`);
+      // 若当前回退在旧版本上继续修订，截断后面的分支
+      if (activeVerIdx >= 0 && activeVerIdx < versions.length - 1) {
+        versions = versions.slice(0, activeVerIdx + 1);
+      }
+      versions.push({
+        label: isRev ? `修订：${feedback.slice(0, 18)}` : 'AI 生成初稿',
+        feedback,
+        note: changeNote,
+        snap: takeSnap(),
+        meta,
+      });
+      activeVerIdx = versions.length - 1;
+      renderVersions();
+      setView('preview');
+      if (mdBox) mdBox.parentElement.scrollTop = 0;
+      showNote(`v${versions.length} · ${changeNote}`, 'ok');
+      if (rfInput && isRev) rfInput.value = '';
+      toast(isRev ? `已按意见完成 v${versions.length} 修订` : `AI 流程已生成，命中 ${meta.matched_tools.length} 个平台工具`, 'ok');
+      if (onAfterApply) onAfterApply(d);
+      return d;
+    } catch (e) {
+      showNote('生成/修订失败：' + (e.message || String(e)), 'bad');
+      toast(esc(e.message), 'err');
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  studio?.querySelectorAll('[data-st-view]').forEach(b => { b.onclick = () => setView(b.dataset.stView); });
+  contentEl?.addEventListener('input', syncPreview);
+  stepsEl?.addEventListener('input', syncPreview);
+  if (stepsBtn && stepsDrawer) stepsBtn.onclick = () => { stepsDrawer.hidden = !stepsDrawer.hidden; };
+  if (stepsClose && stepsDrawer) stepsClose.onclick = () => { stepsDrawer.hidden = true; };
+  if (copyBtn) copyBtn.onclick = async () => {
+    try { await navigator.clipboard.writeText(contentEl?.value || ''); toast('已复制 Markdown 正文', 'ok'); }
+    catch { toast('复制失败，请手动全选复制', 'warn'); }
+  };
+  if (undoBtn) undoBtn.onclick = () => {
+    if (activeVerIdx <= 0) return;
+    activeVerIdx--;
+    applySnap(versions[activeVerIdx].snap, versions[activeVerIdx].meta);
+    renderVersions();
+    showNote(`已撤销回退至 v${activeVerIdx + 1}`, 'info');
+  };
+  if (rfGo) rfGo.onclick = () => {
+    const fb = (rfInput?.value || '').trim();
+    if (!fb) { toast('请先输入哪里需要修改的意见', 'warn'); rfInput?.focus(); return; }
+    runAi({ feedback: fb });
+  };
+  rfInput?.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      rfGo?.click();
+    }
+  });
+  refineDock?.querySelectorAll('[data-rf-q]').forEach(c => {
+    c.onclick = () => {
+      if (rfInput) rfInput.value = c.dataset.rfQ;
+      runAi({ feedback: c.dataset.rfQ });
+    };
+  });
+
+  setView(defaultView);
+  renderVersions();
+  return { runAi, setView, syncPreview, showNote };
+}
+
 export function makeSkills({ root, skillAll, newDialog }) {
-  /* ==================== 新建 Skill（支持直接上传文件/文件夹/ZIP + 手工填写） ==================== */
+  /* ==================== 新建 Skill（上传文件/文件夹/ZIP + AI 帮写与对话修订 + 手工填写） ==================== */
   root.querySelector('#sk-new')?.addEventListener('click', () => {
-    let mode = 'upload'; // 'upload' | 'manual'
+    let mode = 'upload'; // 'upload' | 'ai' | 'manual'
     let picked = []; // [{file, rel}]
 
     newDialog('新建 Skill',
       `<div class="sk-mode-tabs" id="sk-mode-tabs">
         <button type="button" class="sk-mt active" data-sk-mode="upload">📁 上传文件 / 文件夹 / ZIP</button>
-        <button type="button" class="sk-mt" data-sk-mode="ai">✨ AI 帮写流程（自动匹配工具/知识/经验）</button>
-        <button type="button" class="sk-mt" data-sk-mode="manual">✎ 手工填写正文</button>
+        <button type="button" class="sk-mt" data-sk-mode="ai">✨ AI 帮写与修订（自动匹配工具/知识/经验）</button>
+        <button type="button" class="sk-mt" data-sk-mode="manual">✎ 手工编写</button>
       </div>
       <div id="sk-pane-upload" style="margin-top:10px">
         <div class="sk-dropzone" id="sk-dropzone">
@@ -495,28 +820,25 @@ export function makeSkills({ root, skillAll, newDialog }) {
           <div class="sk-prev-tree" id="sk-prev-tree"></div>
         </div>
       </div>
-      <div id="sk-pane-ai" hidden style="margin-top:10px;padding:10px 12px;border:1px solid #d5e3f7;border-radius:10px;background:#f7faff">
-        <div class="pf-mini" style="margin-bottom:6px">AI 会<b>实时扫描平台当前所有可用工具（MCP + 1314/1315 托管端口）、知识库目录与记忆通道</b>，根据你的需求自动编写完整可执行流程（明确何时调哪个真实工具、何时查知识库与经验记忆、何时验收兜底）。</div>
-        <label class="pf-field"><b>用自然语言描述你想要的工作流程</b>
-          <textarea class="pf-textarea" id="sk-ai-goal" rows="3" placeholder="例如：帮我写一个脏几何缺陷检测与水密修复流程——先查历史水密公差经验与知识库规范，再检查自由边和孔洞，按阈值补洞缝合，最后复检自由边归零才算通过；失败两次则询问工程师。"></textarea>
-        </label>
-        <div class="pf-row" style="margin-top:8px;gap:8px;align-items:center;flex-wrap:wrap">
-          <button type="button" class="btn small primary" id="sk-ai-gen">✨ AI 发现工具并生成完整 Skill</button>
-          <span class="pf-mini" id="sk-ai-status"></span>
+      <div id="sk-pane-ai" hidden class="sk-ai-hero">
+        <div class="sk-ai-hero-top">
+          <span class="sk-ai-badge">✨ 实时工具感知</span>
+          <span class="pf-mini">自动扫描平台全部可用工具（MCP + 托管端口）、知识库与经验记忆；生成后可随时提意见多轮修订</span>
         </div>
-      </div>
-      <div id="sk-ai-matched" hidden style="margin-top:8px;padding:8px 10px;border-radius:8px;background:#f3f9f5;border:1px solid #cbe7d4"></div>
-      <div class="pf-form" style="margin-top:10px">
-        <label class="pf-field"><b>名称</b><input class="pf-input" id="sk-name" placeholder="上传或 AI 帮写时可留空自动生成"></label>
-        <label class="pf-field"><b>域</b><select class="pf-select" id="sk-domain"><option value="geometry">geometry（脏几何/CAD）</option><option value="mesh" selected>mesh（网格生成）</option><option value="solver">solver（求解）</option><option value="post">post（后处理）</option></select></label>
-        <label class="pf-field" style="grid-column:1/-1"><b>触发条件（逗号分隔关键词）</b><input class="pf-input" id="sk-trigger" placeholder="脏几何,自由边,补洞,水密修复"></label>
-        <label class="pf-field" style="grid-column:1/-1"><b>描述</b><textarea class="pf-textarea" id="sk-desc" rows="2"></textarea></label>
-      </div>
-      <div id="sk-pane-manual" hidden>
-        <div class="pf-form" style="margin-top:8px">
-          <label class="pf-field" style="grid-column:1/-1"><b>流程正文（Markdown，智能体会读取并按此调工具/查库/查经验）</b><textarea class="pf-textarea pf-mono" id="sk-content" rows="9" placeholder="## 适用场景&#10;...&#10;## 标准执行流程&#10;1. 先调 recall_memory / search_knowledge ...&#10;2. 再调具体工具 ..."></textarea></label>
-          <label class="pf-field" style="grid-column:1/-1"><b>步骤摘要（每行一个）</b><textarea class="pf-textarea" id="sk-steps" rows="3"></textarea></label>
+        <div class="sk-ai-hero-row">
+          <textarea class="pf-textarea" id="sk-ai-goal" rows="2" placeholder="用自然语言描述流程目标，例如：对导入的导弹数模做脏几何缺陷检查和水密修复，优先查知识库和历史水密公差，自由边归零才验收通过…"></textarea>
+          <button type="button" class="btn primary sk-ai-hero-btn" id="sk-ai-gen">✨ 生成 Skill</button>
         </div>
+        <div class="pf-mini" id="sk-ai-status" style="margin-top:6px"></div>
+      </div>
+      <div class="sk-meta-grid" style="margin-top:10px">
+        <label class="pf-field"><b>名称</b><input class="pf-input" id="sk-name" placeholder="上传或 AI 帮写可留空自动生成"></label>
+        <label class="pf-field"><b>业务域</b><select class="pf-select" id="sk-domain"><option value="geometry">geometry（脏几何/CAD）</option><option value="mesh" selected>mesh（网格生成）</option><option value="solver">solver（求解）</option><option value="post">post（后处理）</option></select></label>
+        <label class="pf-field"><b>触发关键词（逗号分隔）</b><input class="pf-input" id="sk-trigger" placeholder="脏几何,自由边,补洞,水密修复"></label>
+        <label class="pf-field" style="grid-column:1/-1"><b>一句话描述</b><input class="pf-input" id="sk-desc" placeholder="概述适用场景、核心工具链与产出"></label>
+      </div>
+      <div id="sk-pane-manual" hidden style="margin-top:10px">
+        ${skillStudioHTML({ contentId: 'sk-content', stepsId: 'sk-steps' })}
       </div>`,
       async (m, taxOf) => {
         const out = m.el.querySelector('#nd-out');
@@ -561,10 +883,10 @@ export function makeSkills({ root, skillAll, newDialog }) {
       {
         extra: '<button type="button" class="btn" data-ai>✨ AI 帮写流程</button>',
         onMount(m) {
+          m.el.querySelector('.pf-modal')?.classList.add('sk-studio-modal');
           const paneUp = m.el.querySelector('#sk-pane-upload');
           const paneAi = m.el.querySelector('#sk-pane-ai');
           const paneMan = m.el.querySelector('#sk-pane-manual');
-          const matchedBox = m.el.querySelector('#sk-ai-matched');
           const aiStatus = m.el.querySelector('#sk-ai-status');
           const inFiles = m.el.querySelector('#sk-in-files');
           const inDir = m.el.querySelector('#sk-in-dir');
@@ -574,12 +896,24 @@ export function makeSkills({ root, skillAll, newDialog }) {
           const prevCnt = m.el.querySelector('#sk-prev-cnt');
           const clearBtn = m.el.querySelector('#sk-pick-clear');
 
+          const studio = mountSkillStudio(paneMan, {
+            nameEl: m.el.querySelector('#sk-name'),
+            domainEl: m.el.querySelector('#sk-domain'),
+            triggerEl: m.el.querySelector('#sk-trigger'),
+            descEl: m.el.querySelector('#sk-desc'),
+            contentEl: m.el.querySelector('#sk-content'),
+            stepsEl: m.el.querySelector('#sk-steps'),
+            goalEl: m.el.querySelector('#sk-ai-goal'),
+            defaultView: 'edit',
+          });
+
           const setMode = (next) => {
             mode = next;
             paneUp.hidden = mode !== 'upload';
             paneAi.hidden = mode !== 'ai';
             paneMan.hidden = mode === 'upload';
             m.el.querySelectorAll('[data-sk-mode]').forEach(b => b.classList.toggle('active', b.dataset.skMode === mode));
+            if (mode !== 'upload') studio.syncPreview();
           };
           m.el.querySelectorAll('[data-sk-mode]').forEach(b => b.onclick = () => setMode(b.dataset.skMode));
 
@@ -591,7 +925,6 @@ export function makeSkills({ root, skillAll, newDialog }) {
             clearBtn.hidden = false;
             prevCnt.textContent = `已选 ${picked.length} 个文件`;
             prevTree.innerHTML = buildPreviewTree(picked);
-            // 自动读取 SKILL.md（或首个 .md）预填名称、描述与触发词
             const entry = picked.find(x => /(^|\/)SKILL\.md$/i.test(x.rel.replace(/\\/g, '/')))
               || picked.find(x => /\.md$/i.test(x.rel));
             if (entry) {
@@ -628,66 +961,31 @@ export function makeSkills({ root, skillAll, newDialog }) {
             if (e.dataTransfer?.files?.length) acceptFiles(e.dataTransfer.files);
           });
 
-          const runAiWrite = async () => {
-            const nameVal = m.el.querySelector('#sk-name').value.trim();
-            const domVal = m.el.querySelector('#sk-domain').value.trim() || 'mesh';
-            const goalVal = (m.el.querySelector('#sk-ai-goal')?.value || '').trim()
-              || m.el.querySelector('#sk-desc').value.trim()
-              || nameVal;
-            if (!goalVal) {
-              setMode('ai');
-              m.el.querySelector('#sk-ai-goal')?.focus();
-              toast('请先填写 Skill 名称或流程需求描述', 'warn');
-              return;
-            }
+          const triggerGenerate = async () => {
+            if (mode === 'upload') setMode('ai');
             const genBtn = m.el.querySelector('#sk-ai-gen');
             const footAi = m.el.querySelector('[data-ai]');
-            if (genBtn) { genBtn.disabled = true; genBtn.textContent = 'AI 扫描平台工具并生成中…'; }
+            if (genBtn) { genBtn.disabled = true; genBtn.textContent = '生成中…'; }
             if (footAi) footAi.disabled = true;
-            if (aiStatus) aiStatus.innerHTML = chip('正在扫描平台工具 / 知识库 / 经验并编写流程…', 'info');
+            if (aiStatus) aiStatus.innerHTML = chip('正在扫描平台真实工具、知识库与经验并编写流程…', 'info');
             try {
-              const d = await post('/skills/ai-write', {
-                name: nameVal,
-                domain: domVal,
-                goal: goalVal,
-                content: m.el.querySelector('#sk-content').value.trim(),
-              });
-              const dr = d.draft || {};
-              if (dr.name && !nameVal) m.el.querySelector('#sk-name').value = dr.name;
-              if (dr.domain && ['geometry', 'mesh', 'solver', 'post'].includes(dr.domain)) {
-                m.el.querySelector('#sk-domain').value = dr.domain;
+              const d = await studio.runAi({ feedback: '' });
+              if (d && aiStatus) {
+                aiStatus.innerHTML = chip(`已生成（命中 ${(d.matched_tools || []).length} 个工具）`, 'ok')
+                  + ' <span class="pf-mini">不满意？直接在下方「AI 对话式修订」说出要改的地方</span>';
+              } else if (!d && aiStatus) {
+                aiStatus.innerHTML = '';
               }
-              if (dr.trigger) m.el.querySelector('#sk-trigger').value = dr.trigger;
-              if (dr.description) m.el.querySelector('#sk-desc').value = dr.description;
-              if (dr.content) m.el.querySelector('#sk-content').value = dr.content;
-              if (Array.isArray(dr.steps) && dr.steps.length) {
-                m.el.querySelector('#sk-steps').value = dr.steps.join('\n');
-              }
-              // 生成完保持在可编辑区（mode='ai' 或 'manual' 均展示完整正文并走 POST /skills 落库）
-              if (mode === 'upload') setMode('manual');
-              const toolsHit = d.matched_tools || [];
-              const libsHit = Array.isArray(dr.recommended_libs) ? dr.recommended_libs : [];
-              if (matchedBox) {
-                matchedBox.hidden = false;
-                matchedBox.innerHTML = `<div class="pf-mini" style="margin-bottom:4px">
-                  <b>AI 已扫描平台 ${d.available_tools_count || 0} 个可用工具与 ${d.available_libs_count || 0} 个知识库</b>（${d.latency_ms || 0}ms），已写入下方流程正文与步骤，可直接微调后点「创建」：</div>
-                  <div class="pf-row" style="gap:4px;flex-wrap:wrap">
-                    ${toolsHit.map(t => chip('⚙ ' + t, 'green')).join('') || chip('仅使用通用引导', 'gray')}
-                    ${libsHit.map(l => chip('📚 ' + l, 'blue')).join('')}
-                  </div>`;
-              }
-              if (aiStatus) aiStatus.innerHTML = chip(`已生成（命中 ${toolsHit.length} 个真实工具）`, 'ok');
-              toast(`AI 流程已生成，命中 ${toolsHit.length} 个平台工具`, 'ok');
-            } catch (e) {
-              if (aiStatus) aiStatus.innerHTML = chip('生成失败', 'bad') + ' ' + esc(e.message);
-              toast(esc(e.message), 'err');
             } finally {
-              if (genBtn) { genBtn.disabled = false; genBtn.textContent = '✨ AI 发现工具并生成完整 Skill'; }
+              if (genBtn) { genBtn.disabled = false; genBtn.textContent = '✨ 生成 Skill'; }
               if (footAi) footAi.disabled = false;
             }
           };
-          m.el.querySelector('#sk-ai-gen')?.addEventListener('click', runAiWrite);
-          m.el.querySelector('[data-ai]').onclick = runAiWrite;
+          m.el.querySelector('#sk-ai-gen')?.addEventListener('click', triggerGenerate);
+          m.el.querySelector('[data-ai]').onclick = triggerGenerate;
+          m.el.querySelector('#sk-ai-goal')?.addEventListener('keydown', (e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); triggerGenerate(); }
+          });
         },
       });
   });
@@ -710,45 +1008,49 @@ export function makeSkills({ root, skillAll, newDialog }) {
     };
   });
 
-  /* ==================== 查看（双栏目录树浏览器） / 编辑 / 启停 / 删除 ==================== */
+  /* ==================== 查看（双栏目录树浏览器） / 编辑（可视化渲染预览 + 对话式 AI 修订） / 启停 / 删除 ==================== */
   root.querySelectorAll('[data-sk-view]').forEach(b => b.onclick = () => openSkillExplorer(b.dataset.skView, skillAll));
   root.querySelectorAll('[data-sk-edit]').forEach(b => b.onclick = async () => {
     const s = (skillAll || []).find(x => x.skill_id === b.dataset.skEdit) || await get('/skills/' + encodeURIComponent(b.dataset.skEdit));
-    const m = modal(`<h3>编辑 Skill</h3><div class="pf-form">
-      <label class="pf-field"><b>名称</b><input class="pf-input" id="e-name" value="${esc(s.name)}"></label>
-      <label class="pf-field"><b>域</b><input class="pf-input" id="e-domain" value="${esc(s.domain || '')}"></label>
-      <label class="pf-field" style="grid-column:1/-1"><b>触发条件</b><input class="pf-input" id="e-trigger" value="${esc(s.trigger || '')}"></label>
-      <label class="pf-field" style="grid-column:1/-1"><b>描述</b><textarea class="pf-textarea" id="e-desc" rows="2">${esc(s.description || '')}</textarea></label>
-      <label class="pf-field" style="grid-column:1/-1"><b>正文</b><textarea class="pf-textarea" id="e-content" rows="8">${esc(s.content || '')}</textarea></label>
-      <label class="pf-field" style="grid-column:1/-1"><b>步骤（每行一个）</b><textarea class="pf-textarea" id="e-steps" rows="3">${esc((s.steps || []).join('\n'))}</textarea></label></div>
-      <div style="margin-top:8px"><b style="font-size:12px">分类（全平台共用）</b><div id="e-tax"></div></div>
-      <div id="e-ai-out" class="pf-mini" style="margin-top:6px"></div>
-      <div class="pf-actions" style="justify-content:flex-end"><button class="btn" data-x>取消</button><button class="btn" type="button" id="e-ai-btn">✨ AI 按平台工具完善流程</button><button class="btn primary" data-ok>保存</button></div>`, { wide: true });
+    const m = modal(`<h3>编辑 Skill · ${esc(s.name)}</h3>
+      <div class="sk-meta-grid" style="margin-top:8px">
+        <label class="pf-field"><b>名称</b><input class="pf-input" id="e-name" value="${esc(s.name)}"></label>
+        <label class="pf-field"><b>业务域</b><select class="pf-select" id="e-domain">
+          ${['geometry', 'mesh', 'solver', 'post'].map(d => `<option value="${d}" ${(s.domain || 'mesh') === d ? 'selected' : ''}>${d}</option>`).join('')}
+        </select></label>
+        <label class="pf-field"><b>触发关键词</b><input class="pf-input" id="e-trigger" value="${esc(s.trigger || '')}"></label>
+        <label class="pf-field" style="grid-column:1/-1"><b>一句话描述</b><input class="pf-input" id="e-desc" value="${esc(s.description || '')}"></label>
+      </div>
+      <div id="e-studio-host" style="margin-top:10px">
+        ${skillStudioHTML({ contentId: 'e-content', stepsId: 'e-steps', contentVal: s.content || '', stepsVal: (s.steps || []).join('\n') })}
+      </div>
+      <div style="margin-top:10px"><b style="font-size:12px">分类（全平台共用）</b><div id="e-tax" style="margin-top:4px"></div></div>
+      <div class="pf-actions" style="justify-content:flex-end;margin-top:10px">
+        <button class="btn" data-x>取消</button>
+        <button class="btn" type="button" id="e-ai-btn">✨ AI 按平台工具全面优化</button>
+        <button class="btn primary" data-ok>保存修改</button>
+      </div>`, { wide: true });
+    m.el.querySelector('.pf-modal')?.classList.add('sk-studio-modal');
+    const studio = mountSkillStudio(m.el.querySelector('#e-studio-host'), {
+      nameEl: m.el.querySelector('#e-name'),
+      domainEl: m.el.querySelector('#e-domain'),
+      triggerEl: m.el.querySelector('#e-trigger'),
+      descEl: m.el.querySelector('#e-desc'),
+      contentEl: m.el.querySelector('#e-content'),
+      stepsEl: m.el.querySelector('#e-steps'),
+      goalEl: m.el.querySelector('#e-desc'),
+      defaultView: (s.content || '').trim() ? 'preview' : 'edit',
+      alwaysShowRefine: true,
+    });
     const skTax = await mountPicker(m.el.querySelector('#e-tax'), { selected: (s.facet_tags || []).map(t => t.tag_id), compact: true });
     m.el.querySelector('[data-x]').onclick = m.close;
     m.el.querySelector('#e-ai-btn').onclick = async (ev) => {
       const btn = ev.currentTarget;
-      const outEl = m.el.querySelector('#e-ai-out');
-      btn.disabled = true; btn.textContent = 'AI 扫描工具并完善中…';
-      outEl.innerHTML = chip('正在结合平台真实工具与知识库完善流程…', 'info');
+      btn.disabled = true; btn.textContent = 'AI 优化中…';
       try {
-        const d = await post('/skills/ai-write', {
-          name: m.el.querySelector('#e-name').value.trim(),
-          domain: m.el.querySelector('#e-domain').value.trim() || 'mesh',
-          goal: m.el.querySelector('#e-desc').value.trim() || m.el.querySelector('#e-name').value.trim(),
-          content: m.el.querySelector('#e-content').value.trim(),
-        });
-        const dr = d.draft || {};
-        if (dr.trigger) m.el.querySelector('#e-trigger').value = dr.trigger;
-        if (dr.description) m.el.querySelector('#e-desc').value = dr.description;
-        if (dr.content) m.el.querySelector('#e-content').value = dr.content;
-        if (Array.isArray(dr.steps) && dr.steps.length) m.el.querySelector('#e-steps').value = dr.steps.join('\n');
-        const hit = d.matched_tools || [];
-        outEl.innerHTML = `${chip(`已完善（命中 ${hit.length} 个真实工具）`, 'ok')} ${hit.map(x => chip(x, 'green')).join(' ')}`;
-      } catch (e) {
-        outEl.innerHTML = chip('完善失败', 'bad') + ' ' + esc(e.message);
+        await studio.runAi({ feedback: '请结合平台当前真实可用工具、参数说明、知识库与记忆通道，全面核对并完善本 Skill 流程，修正可能过时或缺失的工具用法' });
       } finally {
-        btn.disabled = false; btn.textContent = '✨ AI 按平台工具完善流程';
+        btn.disabled = false; btn.textContent = '✨ AI 按平台工具全面优化';
       }
     };
     m.el.querySelector('[data-ok]').onclick = async () => {

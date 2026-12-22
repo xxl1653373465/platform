@@ -8,7 +8,7 @@ function tabs(a){return `<div class="pf-tabs">${[['params','参数记忆'],['exp
    data-card-click 标记整卡可点击弹详情（按钮区域除外）。 */
 function paramCard(p){
   return `<div class="pf-sec pf-clickable" data-card-click="p:${p.id}"><div class="pf-between"><b>${esc(p.key)}</b>${chip(p.status||'published',p.status==='pending'?'warn':'ok')}</div>
-    <div class="pf-mono" style="margin:6px 0;font-size:15px;font-weight:600;color:#1d4ed8">${esc(p.value)}</div>
+    <div class="pf-mono" style="margin:6px 0;font-size:15px;font-weight:600;color:var(--brand,#1d4ed8)">${esc(p.value)}</div>
     <div class="pf-row" style="flex-wrap:wrap;gap:3px;margin:4px 0">${tagChips(p.facet_tags)}</div>
     <div class="pf-row" style="gap:6px;margin:4px 0">${chip(p.scope)}${chip('置信 '+p.confidence,'info')}</div>
     <div class="pf-mini">来源：${esc(p.source_task||'—')} · ${esc(fmtTime(p.updated_at))}</div>
@@ -26,7 +26,7 @@ function ledgerCard(l){
   return `<div class="pf-sec pf-clickable" data-card-click="l:${esc(l.task_id)}"><div class="pf-between"><b>${esc(l.task_id)}</b><span class="pf-mini">${esc(fmtTime(l.updated_at))}</span></div>
     <div class="pf-sub" style="margin:6px 0">${esc(l.result||'—')}</div>
     ${l.lesson?`<div class="pf-mini" style="margin:4px 0">经验：${esc(l.lesson)}</div>`:''}
-    <div class="pf-row" style="gap:6px;margin:4px 0;flex-wrap:wrap">${l.reusable_params?`<span class="pf-mono" style="font-size:10px;background:#f0f4f8;padding:2px 6px;border-radius:4px">${esc(l.reusable_params)}</span>`:''}${l.artifacts?`<span class="pf-mono" style="font-size:10px;background:#f0fdf4;padding:2px 6px;border-radius:4px">${esc(l.artifacts)}</span>`:''}</div></div>`;
+    <div class="pf-row" style="gap:6px;margin:4px 0;flex-wrap:wrap">${l.reusable_params?`<span class="pf-mono" style="font-size:10px;background:var(--line-2,#f0f4f8);padding:2px 6px;border-radius:4px">${esc(l.reusable_params)}</span>`:''}${l.artifacts?`<span class="pf-mono" style="font-size:10px;background:var(--ok-soft,#f0fdf4);padding:2px 6px;border-radius:4px">${esc(l.artifacts)}</span>`:''}</div></div>`;
 }
 
 export default async function(q){
@@ -179,9 +179,9 @@ function detailModal(title,rowsHtml,tagsHtml){
   document.querySelectorAll('#modals .pf-overlay').forEach(w=>{
     const h=w.querySelector('h3'); if(h&&h.textContent.indexOf('记忆详情')===0) w.remove();
   });
-  const m=modal(`<div class="pf-detail-head"><div class="pf-detail-icon" style="background:#eef2ff;color:#6366f1">🧠</div><h3>记忆详情 · ${esc(title)}</h3></div>
+  const m=modal(`<div class="pf-detail-head"><div class="pf-detail-icon" style="background:var(--brand-soft,#eef2ff);color:var(--brand,#6366f1)">🧠</div><h3>记忆详情 · ${esc(title)}</h3></div>
     <div class="pf-kv" style="grid-template-columns:110px 1fr">${rowsHtml}</div>
-    ${tagsHtml?`<div style="margin-top:12px;padding:10px 12px;background:#f8fafc;border-radius:8px;border:1px solid #e8edf5"><div class="pf-mini" style="margin-bottom:6px;font-weight:600;color:#52627a">统一分类</div><div class="pf-row" style="flex-wrap:wrap;gap:4px">${tagsHtml}</div></div>`:''}
+    ${tagsHtml?`<div style="margin-top:12px;padding:10px 12px;background:var(--panel,#f8fafc);border-radius:8px;border:1px solid var(--line,#e8edf5)"><div class="pf-mini" style="margin-bottom:6px;font-weight:600;color:var(--muted,#52627a)">统一分类</div><div class="pf-row" style="flex-wrap:wrap;gap:4px">${tagsHtml}</div></div>`:''}
     <div class="pf-actions" style="justify-content:flex-end;margin-top:14px"><button class="btn" data-x>关闭</button></div>`,{wide:true});
   m.el.querySelector('[data-x]').onclick=m.close;
   return m;

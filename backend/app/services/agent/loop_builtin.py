@@ -6,12 +6,36 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Callable
 
 from ...repo import tool_repo
 from .. import capability
 from .loop_knowledge import _group_libs, _knowledge_cached
 from .session import AgentSession
+
+# P0-2：Skill 正文上限。原 6000 字硬截断会切掉主流程 Skill 的「硬闸门 / 完成标准」。
+# 提到 12000 覆盖现有最长正文（sk-1 为 9880 字），超限时给分节读取引导。
+SKILL_BODY_MAX_CHARS = 12000
+
+
+def _sanitize_skill_body(body: str) -> str:
+    """清除历史正文里已废弃的 enable_tool_group 指引。
+
+    平台没有该工具（能力实时发现），但线上 skill 表的旧正文仍含此写法，
+    sync_builtin_skill_packages 又明确不覆盖已有正文；若不在注入时改写，
+    模型会照读后调用不存在的工具、白耗一轮。仓库内 Skill 文件已同步清理。
+    """
+    # 限制不跨行，避免残缺的 enable_tool_group( 吞掉后续正常正文
+    body = re.sub(r"`?enable_tool_group\([^)\n]*\)`?",
+                  "平台已实时提供全部工具，无需分组开关", body or "")
+    body = re.sub(r"（(?:MCP[，,])?\s*`?missile`?\s*分组[，,]\s*"
+                  r"(?:调用前先\s*)?平台已实时提供全部工具，无需分组开关）",
+                  "（平台已实时提供全部工具，无需分组开关）", body)
+    body = re.sub(r"（MCP[，,]\s*需\s*平台已实时提供全部工具，无需分组开关）",
+                  "（MCP，平台已实时提供全部工具，无需分组开关）", body)
+    return body
+
 
 # ---------------------------------------------------------------- 内部工具声明
 INTERNAL_TOOLS = [
@@ -28,6 +52,8 @@ INTERNAL_TOOLS = [
                 "type": "object", "properties": {
                     "id": {"type": "string"}, "title": {"type": "string"},
                     "note": {"type": "string"},
+                    "acceptance": {"type": "string",
+                                   "description": "可选。该阶段的可验收标准（如「面网格最小角>10°」），供终局评审核对"},
                     "status": {"type": "string",
                                "enum": ["pending", "in_progress", "done", "failed", "skipped"],
                                "description": "可选。已完成的阶段可直接标 done；只允许前进，不会把已完成改回待开始"},
@@ -35,6 +61,8 @@ INTERNAL_TOOLS = [
                         "type": "object", "properties": {
                             "id": {"type": "string"}, "title": {"type": "string"},
                             "note": {"type": "string"},
+                            "acceptance": {"type": "string",
+                                           "description": "可选。该步骤的可验收标准，供终局评审核对"},
                             "status": {"type": "string",
                                        "enum": ["pending", "in_progress", "done", "failed", "skipped"],
                                        "description": "可选。已做完的步骤可直接标 done"}},
@@ -123,6 +151,36 @@ INTERNAL_TOOLS = [
             "window": {"type": "integer", "description": "前后各取几段，默认 2，最大 5"}},
             "required": ["chunk_id"]}}},
     {"type": "function", "function": {
+        "name": "write_note",
+        "description": ("草稿纸：把长工具回执里被截断的精确数值、对象 ID、失败根因"
+                        "按 key 存到本会话，跨轮保留。工具结果过长或需要记住关键参数时用；"
+                        "之后用 read_note 取回，避免反复查同一工具或丢失中间数值。"),
+        "parameters": {"type": "object", "properties": {
+            "key": {"type": "string", "description": "草稿键，如『弹体直径』『自由边根因』"},
+            "value": {"type": "string", "description": "要保存的精确内容（≤4000 字）"}},
+            "required": ["key", "value"]}}},
+    {"type": "function", "function": {
+        "name": "read_note",
+        "description": ("读回本会话草稿纸。key 留空则列出所有已存键。"
+                        "上下文压缩后需要精确数值/对象 ID 时用它取回。"),
+        "parameters": {"type": "object", "properties": {
+            "key": {"type": "string", "description": "草稿键；留空列出全部键"}},
+            "required": []}}},
+    {"type": "function", "function": {
+        "name": "propose_memory",
+        "description": ("主动沉淀记忆：把本轮确认的参数/经验/教训提交待审（不直接发布）。"
+                        "涉及可复用数值、踩坑教训、同类任务结论时用；人工批准后进入长期记忆。"
+                        "提交时务必给出 evidence（工具回执或知识条目 id）供审批核对。"),
+        "parameters": {"type": "object", "properties": {
+            "kind": {"type": "string", "enum": ["param", "experience", "ledger"],
+                     "description": "记忆类型：param 参数 / experience 经验 / ledger 台账"},
+            "key": {"type": "string", "description": "param 的键名，如『弹体直径』"},
+            "value": {"type": "string", "description": "要沉淀的内容（参数值或经验陈述）"},
+            "evidence": {"type": "string", "description": "依据：工具回执摘要或知识条目 id"},
+            "domain": {"type": "string", "description": "（可选）领域，如 导弹"},
+            "scope": {"type": "string", "description": "（可选）适用范围，默认全平台"}},
+            "required": ["kind", "value", "evidence"]}}},
+    {"type": "function", "function": {
         "name": "recall_memory",
         "description": ("查长期记忆：历史沉淀的参数值、经验教训、同类任务台账。"
                         "用户说「用上次/之前/记忆里的参数」，或要复用历史成功经验时用。"
@@ -171,7 +229,11 @@ def _handle_internal(
 ) -> dict | None:
     """执行内部工具。返回给前端的事件，同时其 message 会注入下一轮。"""
     name, args = tc["name"], tc.get("args") or {}
-    planner = session.planner
+    # L1：session=None（如离线单测/直接调用）时不崩，plan 类工具给出明确提示。
+    planner = getattr(session, "planner", None) if session is not None else None
+
+    if name in ("update_plan", "update_node_status") and planner is None:
+        return {"type": "warning", "message": "当前无会话计划上下文，无法操作计划节点。"}
 
     if name == "update_plan":
         msg = planner.create_plan(args.get("plan_id", ""), args.get("title", ""),
@@ -221,7 +283,14 @@ def _handle_internal(
         skills_wl = set((agent or {}).get("skills") or [])
         if agent and skills_mode == "mounted" and sid not in skills_wl and s.get("name") not in skills_wl:
             return {"type": "skill", "message": f"当前智能体未挂载 Skill：{sid}", "skill_id": sid}
-        body = (s.get("content") or s.get("description") or "")[:6000]
+        raw_body = _sanitize_skill_body(s.get("content") or s.get("description") or "")
+        # P0-2：原 6000 字硬截断会把主流程 Skill 的「硬闸门 / 完成标准」整段切掉
+        # （missile-cfd-meshing-workflow 正文 9880 字，截断点正好落在硬闸门中间）。
+        # 上限提到 12000，并在超限时明确告知剩余内容去哪读。
+        body = raw_body[:SKILL_BODY_MAX_CHARS]
+        if len(raw_body) > SKILL_BODY_MAX_CHARS:
+            body += (f"\n\n…（正文共 {len(raw_body)} 字符，已显示前 {SKILL_BODY_MAX_CHARS} 字；"
+                     "其余内容请用 read_skill_resource 读取 resources/ 下的参考文件）")
         steps = s.get("steps") or []
         text = f"Skill「{s.get('name')}」（skill_id={sid}）正文：\n{body}"
         if steps:
@@ -391,6 +460,53 @@ def _handle_internal(
             segs.append(f"[chunk_id={r['chunk_id']} {lib}]{mark}\n{(r.get('text') or '').strip()}")
         return {"type": "knowledge", "chunk_id": cid, "groups": {},
                 "message": ("知识库原文（含上下文）：\n\n" + "\n\n".join(segs))[:8000]}
+
+    if name == "propose_memory":
+        from ...core.db import uid as _uid
+        from ...repo import approval_repo as _apr
+        kind = str(args.get("kind") or "param")
+        if kind not in ("param", "experience", "ledger"):
+            return {"type": "memory", "message": f"不支持的记忆类型：{kind}"}
+        value = str(args.get("value") or "").strip()
+        evidence = str(args.get("evidence") or "").strip()
+        if not value or not evidence:
+            return {"type": "memory", "message": "propose_memory 需要非空 value 与 evidence（依据）"}
+        key = str(args.get("key") or "").strip() or value[:20]
+        title = f"[Agent沉淀] {key}"[:120]
+        summary = f"{kind}｜{value[:400]}\n依据：{evidence[:300]}"[:900]
+        try:
+            _apr.insert_item(_uid("ap"), "memory", "agent", type_=kind, target="memory",
+                             title=title, summary=summary, tags=["agent", kind],
+                             submitter="OrchestratorAgent",
+                             scope=str(args.get("scope") or "全平台")[:100],
+                             rule="agent_propose", convert={},
+                             domain=str(args.get("domain") or "")[:50], model="", part="")
+            return {"type": "memory", "message":
+                    f"已提交待审记忆（{kind}）：{key}。人工批准后进入长期记忆，当前尚不可直接召回。"}
+        except Exception as exc:
+            return {"type": "memory", "message": f"记忆提交失败：{exc}"}
+
+    if name in ("write_note", "read_note"):
+        from ...repo import agent_repo as _ar
+        sid = getattr(session, "id", "") or ""
+        key = str(args.get("key") or "").strip()[:100]
+        if name == "write_note":
+            value = str(args.get("value") or "")[:4000]
+            if not key or not value:
+                return {"type": "note", "message": "write_note 需要非空 key 与 value"}
+            _ar.put_note(sid, key, value)
+            return {"type": "note", "key": key,
+                    "message": f"已保存到草稿纸[{key}]（{len(value)} 字），可用 read_note 取回。"}
+        if key:
+            val = _ar.get_note(sid, key)
+            return {"type": "note", "key": key,
+                    "message": (f"草稿纸[{key}]：\n{val}" if val is not None
+                                else f"草稿纸中没有 key=「{key}」")}
+        notes = _ar.list_notes(sid)
+        if not notes:
+            return {"type": "note", "message": "本会话草稿纸为空"}
+        text = "\n".join(f"- {n['key']}（{len(n.get('value') or '')} 字）" for n in notes)
+        return {"type": "note", "message": "本会话草稿纸键：\n" + text}
 
     if name == "recall_memory":
         from .. import memory_recall

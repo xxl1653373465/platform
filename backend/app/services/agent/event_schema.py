@@ -37,6 +37,12 @@ class AgentEventType(StrEnum):
     ERROR = "error"                    # 红条
     TEXT_CHUNK = "text_chunk"          # 正文气泡
     REASONING_CHUNK = "reasoning_chunk"  # 思维链增量（DeepSeek-R1 等；管道不渲染，聊天页消费）
+    TURN_RESET = "turn_reset"          # 中间轮过渡独白分离（v3.58）
+    TOOL_APPROVAL_REQUIRED = "tool_approval_required"  # 写工具执行前人工审批卡（v3.59）
+    VERIFICATION = "verification"      # 结果级闸门验收未通过（P1-2）
+    ACCEPTANCE = "acceptance"          # 终局验收评审结论（P1-2）
+    NOTE = "note"                      # 草稿纸读写回执（P1-1）
+    MEMORY = "memory"                  # 主动记忆沉淀回执（P1-5）
     DONE = "done"                      # 撤流动 + 折叠摘要
     USAGE = "usage"                    # 内部 token 计量（loop 消费，不入管道）
 
@@ -169,6 +175,44 @@ class ReasoningChunkEvent(_Ev):
     delta: str = ""
 
 
+class TurnResetEvent(_Ev):
+    turn: int = 0
+    note: str = ""
+
+
+class ToolApprovalRequiredEvent(_Ev):
+    id: str = ""
+    name: str = ""
+    args: dict[str, Any] = {}
+    schema_obj: dict[str, Any] = {}
+    description: str = ""
+    turn: int | None = None
+
+
+class VerificationEvent(_Ev):
+    """结果级闸门验收结论（P1-2）。"""
+    passed: bool = False
+    gates: list[dict[str, Any]] = []
+    summary: str = ""
+
+
+class AcceptanceEvent(_Ev):
+    """终局验收评审结论（P1-2）。`pass` 是 Python 保留字，经 extra 承载。"""
+    missing: list[str] = []
+    fix_suggestion: str = ""
+
+
+class NoteEvent(_Ev):
+    """草稿纸读写回执（P1-1）。"""
+    key: str = ""
+    message: str = ""
+
+
+class MemoryEvent(_Ev):
+    """主动记忆沉淀回执（P1-5）。"""
+    message: str = ""
+
+
 class DoneEvent(_Ev):
     stop_reason: str = ""
     turns: int | None = None
@@ -200,6 +244,12 @@ _MODELS: dict[str, type[_Ev]] = {
     AgentEventType.ERROR: ErrorEvent,
     AgentEventType.TEXT_CHUNK: TextChunkEvent,
     AgentEventType.REASONING_CHUNK: ReasoningChunkEvent,
+    AgentEventType.TURN_RESET: TurnResetEvent,
+    AgentEventType.TOOL_APPROVAL_REQUIRED: ToolApprovalRequiredEvent,
+    AgentEventType.VERIFICATION: VerificationEvent,
+    AgentEventType.ACCEPTANCE: AcceptanceEvent,
+    AgentEventType.NOTE: NoteEvent,
+    AgentEventType.MEMORY: MemoryEvent,
     AgentEventType.DONE: DoneEvent,
     AgentEventType.USAGE: UsageEvent,
 }

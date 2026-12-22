@@ -88,6 +88,10 @@ class AgentSession:
             elif role in ("user", "assistant", "system"):
                 self.history.append({"role": role, "content": r.get("content") or ""})
         self.history = trim_history(self.history, MAX_HISTORY)
+        # P0-1：chat_message 只取最近 MAX_HISTORY 条窗口，窗口首条可能正好落在一串
+        # tool 回执中间。trim_history 在 len<=keep 时原样返回，孤儿 role=tool 会直接
+        # 进入下一次请求 → OpenAI 兼容接口 400。这里无条件从头部清掉孤儿 tool。
+        self.history = drop_orphan_leading_tools(self.history)
         self._dirty_from = len(self.history)
         self._loaded_len = len(self.history)
 
@@ -169,6 +173,20 @@ class AgentSession:
         return cls(session_id, max_depth=max_depth)
 
 
+def drop_orphan_leading_tools(history: list[dict]) -> list[dict]:
+    """丢弃开头没有对应 assistant.tool_calls 的孤儿 role=tool 消息。
+
+    OpenAI 协议要求：role=tool 必须紧跟携带对应 tool_call_id 的 assistant 消息。
+    从 chat_message 按最近 N 条窗口还原时，窗口首条可能正好是一串 tool 回执的中间，
+    其 assistant 已被窗口截掉；这类消息进入请求会被接口直接 400 拒绝。
+    只裁头部连续 tool（之后若出现 user / assistant，说明已回到合法边界）。
+    """
+    i = 0
+    while i < len(history) and history[i].get("role") == "tool":
+        i += 1
+    return history[i:] if i else history
+
+
 def trim_history(history: list[dict], keep: int = MAX_HISTORY) -> list[dict]:
     """裁剪历史，但**不切断 assistant.tool_calls 与其 tool 回复的配对**。
 
@@ -177,7 +195,8 @@ def trim_history(history: list[dict], keep: int = MAX_HISTORY) -> list[dict]:
     若首条是孤儿 tool 消息就继续丢，直到序列合法。
     """
     if len(history) <= keep:
-        return history
+        # P0-1：短历史同样可能有孤儿 tool（窗口从 tool 消息开始），必须清掉
+        return drop_orphan_leading_tools(history)
     cut = len(history) - keep
     # 向后移动切点，跳过孤立的 tool 消息
     while cut < len(history) and history[cut].get("role") == "tool":

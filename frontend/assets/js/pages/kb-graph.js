@@ -40,7 +40,7 @@ export function mountGraphCanvas(host, opts = {}) {
       <select class="pf-select" id="kbg-pick" style="max-width:180px" title="定位到某个节点"><option value="">定位节点…</option></select>
       <span class="pf-pill" id="kbg-compat" title="节点按抽取时的 Schema 版本记录">—</span>
     </div>
-    <div class="kbg-toolbar" style="border-top:1px dashed #e3ebf3">
+    <div class="kbg-toolbar" style="border-top:1px dashed var(--line-2,#e3ebf3)">
       <button class="btn tiny" id="kbg-layout">切换分层布局</button>
       <button class="btn tiny" id="kbg-reset">重置视图</button>
       <button class="btn tiny" id="kbg-fresh">只看本次新增</button>
@@ -144,6 +144,7 @@ export function mountGraphCanvas(host, opts = {}) {
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
+    const dark = document.documentElement.dataset.theme === 'dark';
     const vis = {}; visible().forEach(n => { vis[n.id] = 1; });
     const pos = {}; st.nodes.forEach(n => { pos[n.id] = [n.x * st.scale + st.tx, n.y * st.scale + st.ty]; });
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
@@ -157,7 +158,11 @@ export function mountGraphCanvas(host, opts = {}) {
       const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
       const ax = a[0] + Math.cos(ang) * 9, ay = a[1] + Math.sin(ang) * 9;
       const bx = b[0] - Math.cos(ang) * 10, by = b[1] - Math.sin(ang) * 10;
-      const col = hl ? '#e07b23' : dim ? 'rgba(201,214,228,.35)' : e.fresh ? '#2f9e6b' : act ? '#2b7be4' : '#c9d6e4';
+      const col = hl ? '#f59e0b'
+        : dim ? (dark ? 'rgba(90,122,158,.24)' : 'rgba(201,214,228,.35)')
+        : e.fresh ? (dark ? '#34d399' : '#2f9e6b')
+        : act ? (dark ? '#38bdf8' : '#2b7be4')
+        : (dark ? '#334e6e' : '#c9d6e4');
       ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by);
       ctx.strokeStyle = col; ctx.lineWidth = hl ? 2.4 : act ? 1.7 : 1; ctx.stroke();
       ctx.beginPath();
@@ -169,8 +174,11 @@ export function mountGraphCanvas(host, opts = {}) {
         const vx = (bx - ax) / (len || 1), vy = (by - ay) / (len || 1);
         const mx = (ax + bx) / 2 - vy * 8, my = (ay + by) / 2 + vx * 8;
         ctx.font = (hl ? '700 8.6px' : '8px') + " 'Segoe UI','Microsoft YaHei',sans-serif";
-        ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,255,255,.96)'; ctx.strokeText(e.rel || '', mx, my);
-        ctx.fillStyle = hl ? '#b35c0e' : dim ? 'rgba(132,150,168,.45)' : act ? '#1a4d9b' : '#8496a8';
+        ctx.lineWidth = 3; ctx.strokeStyle = dark ? 'rgba(11,21,34,.92)' : 'rgba(255,255,255,.96)'; ctx.strokeText(e.rel || '', mx, my);
+        ctx.fillStyle = hl ? (dark ? '#fbbf24' : '#b35c0e')
+          : dim ? (dark ? 'rgba(148,163,184,.38)' : 'rgba(132,150,168,.45)')
+          : act ? (dark ? '#7dd3fc' : '#1a4d9b')
+          : (dark ? '#8fa8c2' : '#8496a8');
         ctx.fillText(e.rel || '', mx, my);
       }
     }
@@ -183,19 +191,19 @@ export function mountGraphCanvas(host, opts = {}) {
       const sel = n.id === st.sel, hov = n.id === st.hover;
       const r = hl ? 12 : sel ? 12 : hov ? 11 : 9;
       ctx.globalAlpha = dim ? .3 : 1;
-      if (hl) { ctx.beginPath(); ctx.arc(p[0], p[1], r + 6, 0, 7); ctx.strokeStyle = 'rgba(224,123,35,.5)'; ctx.lineWidth = 3.4; ctx.stroke(); }
-      if (sel) { ctx.beginPath(); ctx.arc(p[0], p[1], r + 5, 0, 7); ctx.strokeStyle = 'rgba(43,123,228,.42)'; ctx.lineWidth = 3; ctx.stroke(); }
+      if (hl) { ctx.beginPath(); ctx.arc(p[0], p[1], r + 6, 0, 7); ctx.strokeStyle = 'rgba(245,158,11,.55)'; ctx.lineWidth = 3.4; ctx.stroke(); }
+      if (sel) { ctx.beginPath(); ctx.arc(p[0], p[1], r + 5, 0, 7); ctx.strokeStyle = 'rgba(56,189,248,.48)'; ctx.lineWidth = 3; ctx.stroke(); }
       if (n.fresh) {
-        ctx.beginPath(); ctx.arc(p[0], p[1], r + 8, 0, 7); ctx.strokeStyle = 'rgba(28,100,64,.5)';
+        ctx.beginPath(); ctx.arc(p[0], p[1], r + 8, 0, 7); ctx.strokeStyle = dark ? 'rgba(52,211,153,.55)' : 'rgba(28,100,64,.5)';
         ctx.lineWidth = 1.6; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]);
       }
       ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, 7);
-      ctx.fillStyle = hl ? '#e07b23' : colorOf(n.type); ctx.fill();
-      ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.6; ctx.stroke();
+      ctx.fillStyle = hl ? '#f59e0b' : colorOf(n.type); ctx.fill();
+      ctx.strokeStyle = dark ? '#0d1a2a' : '#fff'; ctx.lineWidth = 1.6; ctx.stroke();
       ctx.font = (hl || sel ? '700 10.5px' : '9.4px') + " 'Segoe UI','Microsoft YaHei',sans-serif";
       const txt = n.label.length > 14 ? n.label.slice(0, 14) + '…' : n.label;
-      ctx.lineWidth = 3.2; ctx.strokeStyle = 'rgba(255,255,255,.95)'; ctx.strokeText(txt, p[0], p[1] + r + 9);
-      ctx.fillStyle = dim ? '#9aa8b8' : '#22303f'; ctx.fillText(txt, p[0], p[1] + r + 9);
+      ctx.lineWidth = 3.2; ctx.strokeStyle = dark ? 'rgba(11,21,34,.92)' : 'rgba(255,255,255,.95)'; ctx.strokeText(txt, p[0], p[1] + r + 9);
+      ctx.fillStyle = dim ? (dark ? '#647d99' : '#9aa8b8') : (dark ? '#e6f1fc' : '#22303f'); ctx.fillText(txt, p[0], p[1] + r + 9);
       ctx.globalAlpha = 1;
     }
     const c = host.querySelector('#kbg-hl-count');
@@ -324,8 +332,10 @@ export function mountGraphCanvas(host, opts = {}) {
     },
     redraw: draw,
     get state() { return st; },
-    destroy() { st.dead = true; window.removeEventListener('resize', onResize); },
+    destroy() { st.dead = true; window.removeEventListener('resize', onResize); themeObs.disconnect(); },
   };
+  const themeObs = new MutationObserver(() => draw());
+  themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
   return api;
 }
 

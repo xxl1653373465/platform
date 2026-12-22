@@ -6,7 +6,7 @@ from ..core.security import current_user, require
 from ..core.db import uid
 from ..core.errors import err
 from ..core import events
-from ..services import mcp_bridge, llm, skill_pkg
+from ..services import mcp_bridge, llm, skill_pkg, skill_lint
 from ..repo import tool_repo
 
 router = APIRouter(prefix="/api/v1", tags=["tools"])
@@ -862,6 +862,12 @@ def create_skill(body: dict, request: Request):
     sid = body.get("skill_id") or uid("sk-")
     if tool_repo.skill_exists(sid):
         raise err("CODE_EXISTS", "Skill ID 已存在")
+    # P1-6：保存前 lint，error 级（如 enable_tool_group）直接拒绝，避免把废弃 API 注入提示词
+    _issues = skill_lint.lint_skill(str(body.get("content") or ""),
+                                    {"version": body.get("version", "")})
+    if not skill_lint.lint_ok(_issues):
+        raise err("VALIDATION_ERROR", "Skill 校验未通过：" + "；".join(
+            i["detail"] for i in _issues if i["level"] == "error"))
     tool_repo.insert_skill(sid, name, body.get("domain", "mesh"), body.get("trigger", ""),
                            body.get("description", ""), body.get("content", ""),
                            json.dumps(body.get("steps") or [], ensure_ascii=False),
@@ -888,6 +894,12 @@ def edit_skill(skill_id: str, body: dict, request: Request):
         allowed["tags"] = json.dumps(body["tags"] or [], ensure_ascii=False)
     if "enabled" in body:
         allowed["enabled"] = 1 if body["enabled"] else 0
+    if "content" in body:
+        _issues = skill_lint.lint_skill(str(body.get("content") or ""),
+                                        {"version": body.get("version", "")})
+        if not skill_lint.lint_ok(_issues):
+            raise err("VALIDATION_ERROR", "Skill 校验未通过：" + "；".join(
+                i["detail"] for i in _issues if i["level"] == "error"))
     tool_repo.update_skill(skill_id, allowed)
     _apply_tags("skill", skill_id, body)
     events.publish("skill.updated", {"skill_id": skill_id}, producer="SkillRegistry")
@@ -1264,10 +1276,148 @@ def capabilities(q: str = "", domain: str = "", top_tools: int = 12, agent_id: s
     return out
 
 
+def _fmt_tool_params_brief(schema: dict | None, max_params: int = 6) -> str:
+    """把工具 JSON Schema 压缩为紧凑的参数使用说明（含必填标记与简短含义），方便 AI 写出具体调用方式。"""
+    if not isinstance(schema, dict):
+        return ""
+    props = schema.get("properties")
+    if not isinstance(props, dict) or not props:
+        return "（无参数）"
+    req_set = set(schema.get("required") or []) if isinstance(schema.get("required"), list) else set()
+    parts: list[str] = []
+    for k, meta in list(props.items())[:max_params]:
+        m = meta if isinstance(meta, dict) else {}
+        t = str(m.get("type") or "").strip()
+        d = str(m.get("description") or "").replace("\n", " ").strip()[:28]
+        flag = "*" if k in req_set else ""
+        if t and d:
+            parts.append(f"{k}{flag}({t}:{d})")
+        elif d:
+            parts.append(f"{k}{flag}({d})")
+        elif t:
+            parts.append(f"{k}{flag}({t})")
+        else:
+            parts.append(f"{k}{flag}")
+    if len(props) > max_params:
+        parts.append(f"...共{len(props)}参")
+    return " | 参数: " + ", ".join(parts)
+
+
+def _parse_skill_ai_output(
+    raw_text: str,
+    *,
+    fallback_name: str,
+    fallback_domain: str,
+    valid_tool_names: set[str],
+) -> dict:
+    """容错解析 AI 帮写输出：优先解析 YAML Frontmatter + Markdown，兜底兼容 JSON 与纯 Markdown，绝不因转义/截断报 JSONDecodeError。"""
+    txt = (raw_text or "").strip()
+    # 剥离外层代码块包裹（```markdown ... ``` / ```yaml ... ``` / ```json ... ```）
+    m_fence = re.match(r"^```(?:markdown|md|yaml|json)?\s*\n([\s\S]*?)\n```\s*$", txt, re.IGNORECASE)
+    if m_fence:
+        txt = m_fence.group(1).strip()
+
+    draft: dict = {
+        "name": fallback_name,
+        "domain": fallback_domain,
+        "trigger": "",
+        "description": "",
+        "steps": [],
+        "recommended_tools": [],
+        "recommended_libs": [],
+        "content": "",
+    }
+
+    # 1. 尝试 JSON 兜底（兼容部分强制 JSON 的模型）
+    if txt.startswith("{"):
+        try:
+            obj = json.loads(txt)
+            if isinstance(obj, dict) and (obj.get("content") or obj.get("steps") or obj.get("description")):
+                draft.update({k: v for k, v in obj.items() if v is not None})
+                txt = ""
+        except Exception:
+            pass
+
+    # 2. 主路径：YAML Frontmatter (--- ... ---) + 原始 Markdown 正文
+    if txt:
+        fm_match = re.match(r"^---\s*\n([\s\S]*?)\n---\s*\n?([\s\S]*)$", txt)
+        if fm_match:
+            fm_raw, body = fm_match.group(1), fm_match.group(2).strip()
+            cur_list_key: str | None = None
+            for line in fm_raw.splitlines():
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                if s.startswith("- ") and cur_list_key in ("steps", "recommended_tools", "recommended_libs"):
+                    item = s[2:].strip().strip("\"'`")
+                    if item:
+                        draft[cur_list_key].append(item)
+                    continue
+                kv = re.match(r"^([A-Za-z0-9_]+)\s*:\s*(.*)$", s)
+                if not kv:
+                    continue
+                k, v = kv.group(1).strip(), kv.group(2).strip()
+                cur_list_key = None
+                if k in ("steps", "recommended_tools", "recommended_libs"):
+                    cur_list_key = k
+                    if v and v not in ("[]", "|", ">"):
+                        # 行内列表 [a, b] 或逗号分隔
+                        v_clean = v.strip("[]")
+                        for part in re.split(r"[,，]", v_clean):
+                            p = part.strip().strip("\"'`")
+                            if p:
+                                draft[k].append(p)
+                elif k in ("name", "domain", "trigger", "description", "change_note"):
+                    val = v.strip().strip("\"'")
+                    if val:
+                        draft[k] = val
+            draft["content"] = body
+        else:
+            # 3. 纯 Markdown 兜底：整段作为正文，自动抽标题与摘要
+            draft["content"] = txt
+            h1 = re.search(r"^#\s+(.+)$", txt, re.MULTILINE)
+            if h1 and not draft["name"]:
+                draft["name"] = h1.group(1).strip()[:60]
+
+    content_txt = str(draft.get("content") or "").strip()
+    if not draft.get("name"):
+        draft["name"] = fallback_name or "新建仿真流程 Skill"
+    if str(draft.get("domain") or "").strip() not in ("geometry", "mesh", "solver", "post"):
+        draft["domain"] = fallback_domain if fallback_domain in ("geometry", "mesh", "solver", "post") else "mesh"
+
+    # 若步骤未在 frontmatter 中填写，自动从正文 ### 阶段/步骤 标题抽取
+    if not isinstance(draft.get("steps"), list):
+        draft["steps"] = []
+    if not draft["steps"] and content_txt:
+        extracted_steps = []
+        for m_h in re.finditer(r"^#{2,3}\s+((?:阶段|步骤|Step|\d+[\.、\)])[^\n]{1,60})$", content_txt, re.MULTILINE | re.IGNORECASE):
+            st = re.sub(r"\*+|`", "", m_h.group(1)).strip()
+            if st and st not in extracted_steps:
+                extracted_steps.append(st)
+        draft["steps"] = extracted_steps[:12]
+
+    # 校验真实命中到的平台工具：优先信任 Frontmatter 显式声明的 recommended_tools（避免把正文“不要调用 `X`”的边界说明误算成推荐工具）；
+    # 仅当 Frontmatter 未声明任何有效工具时，才从正文反引号兜底扫描补齐。
+    raw_rec = draft.get("recommended_tools") if isinstance(draft.get("recommended_tools"), list) else []
+    matched_tools: list[str] = []
+    for x in raw_rec:
+        tok = str(x).strip().strip("`")
+        if tok in valid_tool_names and tok not in matched_tools:
+            matched_tools.append(tok)
+    if not matched_tools:
+        for m_tok in re.findall(r"`([A-Za-z][A-Za-z0-9_.-]{2,60})`", content_txt):
+            if m_tok in valid_tool_names and m_tok not in matched_tools:
+                matched_tools.append(m_tok)
+    draft["recommended_tools"] = matched_tools
+    if not isinstance(draft.get("recommended_libs"), list):
+        draft["recommended_libs"] = []
+    return draft
+
+
 @router.post("/skills/ai-write")
 def skill_ai(body: dict, request: Request):
     """智能 AI 帮写 Skill：实时发现平台可用工具（MCP + HTTP 直调）、知识库目录与记忆通道，
-    根据用户自然语言需求生成完整可执行的 Skill SOP（明确何时调什么工具、何时查库/查经验、何时验收/兜底）。"""
+    根据用户自然语言需求生成完整可执行的 Skill SOP（明确何时调什么工具、怎么填参、何时查库/查经验、何时验收/兜底）。"""
     cu = current_user(request)
     require(cu, "config")
     from ..services import capability, memory_recall
@@ -1277,7 +1427,16 @@ def skill_ai(body: dict, request: Request):
     domain = str(body.get("domain") or "mesh").strip() or "mesh"
     goal = str(body.get("goal") or body.get("description") or "").strip()
     existing = str(body.get("content") or "").strip()
-    query_text = " ".join(x for x in (name, goal, domain) if x).strip()
+    feedback = str(body.get("feedback") or "").strip()
+    existing_trigger = str(body.get("trigger") or "").strip()
+    existing_desc = str(body.get("description") or "").strip()
+    raw_steps = body.get("steps")
+    existing_steps = [str(x).strip() for x in raw_steps if str(x).strip()] if isinstance(raw_steps, list) else []
+    raw_hist = body.get("history")
+    rev_history = [h for h in raw_hist if isinstance(h, dict)][-5:] if isinstance(raw_hist, list) else []
+    is_revision = bool(feedback and existing)
+    # 修订时把 feedback 也拼进检索词，确保用户新提到的工具/术语能实时进入工具清单
+    query_text = " ".join(x for x in (name, goal, feedback, domain) if x).strip()
 
     # 1. 实时发现平台真实可用工具（远程 MCP + HTTP 直调 + 平台工具），绝不让模型凭空编造工具名
     caps = capability.discover(query_text=query_text, top_tools=60, top_skills=5, include_remote=True)
@@ -1295,13 +1454,14 @@ def skill_ai(body: dict, request: Request):
             continue
         seen_tool_ids.add(tid)
         valid_tool_names.add(tid)
-        props = list(((t.get("schema") or {}).get("properties") or {}).keys())[:6]
         src = t.get("client_name") or "MCP"
-        desc = (t.get("description") or t.get("label") or "").replace("\n", " ")[:90]
-        p_str = f" | 参数:{','.join(props)}" if props else ""
+        desc = (t.get("description") or t.get("label") or "").replace("\n", " ").strip()[:100]
+        p_str = _fmt_tool_params_brief(t.get("schema"), max_params=6)
         tool_lines.append(f"- `{tid}` [{src}]: {desc}{p_str}")
     for t in plat_tools:
         tid = (t.get("tool_id") or "").strip()
+        if tid.startswith("acceptance."):
+            continue
         fn = (t.get("gs_function") or "").strip()
         key = fn or tid
         if not key or key in seen_tool_ids:
@@ -1309,10 +1469,9 @@ def skill_ai(body: dict, request: Request):
         seen_tool_ids.add(key)
         valid_tool_names.add(key)
         valid_tool_names.add(tid)
-        props = list(((t.get("schema") or {}).get("properties") or {}).keys())[:6]
-        desc = (t.get("description") or t.get("label") or "").replace("\n", " ")[:90]
-        p_str = f" | 参数:{','.join(props)}" if props else ""
-        tool_lines.append(f"- `{key}` [平台]: {desc}{p_str}")
+        desc = (t.get("description") or t.get("label") or "").replace("\n", " ").strip()[:100]
+        p_str = _fmt_tool_params_brief(t.get("schema"), max_params=6)
+        tool_lines.append(f"- `{key}` [平台/直调]: {desc}{p_str}")
     # 追加剩余全量工具名，确保模型知晓全貌而不胡编
     all_remote_names = [n for n in (caps.get("remote_all_names") or []) if n not in seen_tool_ids]
     for n in all_remote_names:
@@ -1347,71 +1506,137 @@ def skill_ai(body: dict, request: Request):
     extra_names_block = (", ".join(all_remote_names[:80])) if all_remote_names else ""
     kb_block = "\n".join(kb_lines) or "（暂无知识库）"
 
-    prompt = (
-        "你是 CFD 流体仿真智能平台的资深 Skill 架构师。请根据用户的需求，结合平台**当前真实存在的工具、知识库和记忆能力**，"
-        "编写一份专业、可直接被智能体执行的 Skill 工艺规范。\n\n"
-        "【硬性要求】\n"
-        "1. **严禁编造不存在的工具名**：正文与步骤中引用的业务工具必须严格来自下方「平台真实可用工具」或「内置检索/交互工具」；若某环节平台暂无对应工具，请明确标注“（待接入工具 / 需人工操作）”。\n"
-        "2. **明确写出知识库与经验记忆调用时机**：清楚写明哪一步应调用 `search_knowledge`（可点名对应知识库 ID/名称）查阅参数基线/规范，哪一步应调用 `recall_memory`（param/experience/ledger）查询历史成功参数或避坑经验，哪一步应调用 `ask_user` 请工程师确认。\n"
-        "3. **流程结构清晰可执行**：正文 `content` 使用规范 Markdown，包含：\n"
-        "   - `## 适用场景与目标`\n"
-        "   - `## 前置核查（知识库与经验检索）`\n"
-        "   - `## 标准执行流程`（按阶段写明：调用工具名、关键入参来源、验收判据/硬闸门）\n"
-        "   - `## 异常处理与经验沉淀提示`\n"
-        "4. 只输出合法 JSON 对象，字段如下：\n"
-        "   {\"name\":\"简短规范的 Skill 名称（若用户已填则沿用）\","
-        "\"domain\":\"geometry|mesh|solver|post\","
-        "\"trigger\":\"6~10个逗号分隔的精准触发词\","
-        "\"description\":\"1~2句话概述适用场景与产出\","
-        "\"steps\":[\"阶段1：...\",\"阶段2：...\"],"
-        "\"recommended_tools\":[\"实际引用到的平台工具名\"],"
-        "\"recommended_libs\":[\"涉及的知识库名称或ID\"],"
-        "\"content\":\"完整 Markdown 正文\"}\n\n"
-        f"【用户输入】\n- Skill 名称：{name or '（请根据需求建议）'}\n"
-        f"- 业务域：{domain}\n"
-        f"- 需求描述：{goal or '（请结合名称和域生成该领域标准流程）'}\n"
-        + (f"- 已有正文（请在此基础上完善优化）：\n{existing[:1500]}\n" if existing else "")
-        + "\n【内置检索与交互工具（始终可用）】\n"
-        "- `search_knowledge`: 检索平台知识库（参数基线、处理规范、案例库，支持指定 library_id）\n"
-        "- `read_knowledge_entry` / `read_knowledge_chunk`: 读取知识库条目或分段原文\n"
-        "- `recall_memory`: 检索长期记忆（kind=param 参数记忆 / experience 踩坑经验 / ledger 同类任务台账）\n"
-        "- `load_tools`: 按名加载尚未加载 schema 的平台工具\n"
-        "- `ask_user`: 信息不足或遇到高风险决策时向工程师提供选项确认\n\n"
-        f"【平台真实可用业务工具（已按相关性排序，共 {len(seen_tool_ids) + len(all_remote_names)} 个）】\n"
-        f"{tools_block}\n"
-        + (f"\n其余可用工具名：{extra_names_block}\n" if extra_names_block else "")
-        + f"\n【平台现有知识库目录】\n{kb_block}\n"
-        + (f"\n【相关历史记忆/经验参考】\n{mem_hint}\n" if mem_hint else "")
-    )
+    hist_block = ""
+    if rev_history:
+        hist_block = "\n".join(
+            f"- 第{i + 1}轮意见：{str(h.get('feedback') or '')[:140]}"
+            + (f"（已修改：{str(h.get('note') or '')[:100]}）" if h.get("note") else "")
+            for i, h in enumerate(rev_history)
+        )
+
+    if is_revision:
+        prompt = (
+            "你是 CFD 流体仿真智能平台的资深 Skill 架构师。用户对当前这版 `SKILL.md` 提出了明确的修改意见，"
+            "请**基于当前草稿进行精准的定向修订**，并输出修订后的完整 `SKILL.md`。\n\n"
+            "【修订硬性要求】\n"
+            "1. **只改该改的，保留未指出的正确部分**：严格落实用户的修改意见（增删步骤、替换工具、修正参数/判据、调整风格或篇幅），不要把原本写对的章节随意删光。\n"
+            "2. **严禁编造不存在的工具名**：新增或替换的业务工具必须严格来自下方「平台真实可用业务工具」或「内置检索与交互工具」；若某能力暂无工具请标明「（待接入工具 / 需人工处理）」。\n"
+            "3. **同步更新所有受影响字段**：正文、步骤清单 `steps`、`recommended_tools`、`trigger`、工具清单速查表必须与修订结果保持完全一致。\n"
+            "4. **写明 `change_note`**：在 Frontmatter 中用一句话概括本次具体改了哪些地方（供前端提示用户）。\n"
+            "5. **严格按以下 Frontmatter + Markdown 格式直接输出**（不要输出 JSON，不要在最外层套代码块）：\n"
+            "---\n"
+            "name: Skill 名称\n"
+            "domain: geometry 或 mesh 或 solver 或 post\n"
+            "trigger: 6~10个逗号分隔的精准触发词\n"
+            "description: 1~2句话概述适用场景、核心工具链与产出\n"
+            "change_note: 一句话概括本次按用户意见修改了哪几处\n"
+            "steps:\n"
+            "  - 阶段1：...\n"
+            "recommended_tools:\n"
+            "  - 实际引用到的精确工具名\n"
+            "recommended_libs:\n"
+            "  - 涉及的知识库名称\n"
+            "---\n"
+            "（修订后的完整 Markdown 正文）\n\n"
+            f"【用户本次修改意见（最高优先级）】\n{feedback}\n\n"
+            + (f"【此前几轮修订记录】\n{hist_block}\n\n" if hist_block else "")
+            + f"【当前草稿元信息】\n- 名称：{name or '（待定）'}\n- 业务域：{domain}\n"
+            + (f"- 原始需求：{goal}\n" if goal else "")
+            + (f"- 当前触发词：{existing_trigger}\n" if existing_trigger else "")
+            + (f"- 当前描述：{existing_desc}\n" if existing_desc else "")
+            + (f"- 当前步骤：{' | '.join(existing_steps[:12])}\n" if existing_steps else "")
+            + f"\n【当前草稿 Markdown 正文】\n{existing[:8500]}\n\n"
+            + "【内置检索与交互工具（始终可用）】\n"
+            "- `search_knowledge`: 检索平台知识库（参数: query*, library_id, top_k）\n"
+            "- `read_knowledge_entry` / `read_knowledge_chunk`: 读取知识库条目或分段原文\n"
+            "- `recall_memory`: 检索长期记忆（参数: query*, kind=param|experience|ledger）\n"
+            "- `load_tools`: 按工具名列表加载尚未加载 schema 的平台工具（参数: names*）\n"
+            "- `ask_user`: 信息不足或遇到高风险决策时向工程师提供选项确认（参数: question*, options）\n\n"
+            f"【平台真实可用业务工具（已按相关性排序，共 {len(seen_tool_ids) + len(all_remote_names)} 个，参数带*为必填）】\n"
+            f"{tools_block}\n"
+            + (f"\n其余可用工具名（需要时可先 `load_tools` 再调用）：{extra_names_block}\n" if extra_names_block else "")
+            + f"\n【平台现有知识库目录】\n{kb_block}\n"
+            + (f"\n【相关历史记忆/经验参考】\n{mem_hint}\n" if mem_hint else "")
+        )
+    else:
+        prompt = (
+            "你是 CFD 流体仿真智能平台的资深 Skill 架构师。请根据用户的需求，结合平台**当前真实存在的工具、知识库和记忆能力**，"
+            "编写一份专业、可直接被智能体执行的 `SKILL.md` 工艺规范。\n\n"
+            "【硬性要求】\n"
+            "1. **必须落到具体工具名和调用方法**：根据用户需求，从下方「平台真实可用业务工具」和「内置检索与交互工具」中挑选最合适的工具；**严禁编造清单之外的工具名**。若某环节平台确无对应工具，请明确标注「（待接入工具 / 需人工处理）」。\n"
+            "2. **每一步都要写清「怎么用」**：在 `## 标准执行流程` 中，每个阶段必须明确列出：\n"
+            "   - **调用工具**：用反引号写精确工具名（如 `` `ImportCADFile` ``）\n"
+            "   - **参数与用法**：说明关键/必填参数（带 `*` 为必填）的取值来源（用户输入 / 上一步返回值 / 知识库基线 / 记忆召回）及调用顺序\n"
+            "   - **检查与验收**：如何判断该步成功，失败时调用哪个修复/检查工具或用 `ask_user` 请工程师确认\n"
+            "3. **明确知识库与记忆检索时机**：写明在哪一步调用 `search_knowledge`（点名下方对应知识库名称/ID）查参数基线或规范，在哪一步调用 `recall_memory`（param/experience/ledger）复用历史成功参数或规避踩坑经验。\n"
+            "4. **严格按以下 Frontmatter + Markdown 格式直接输出**（不要输出 JSON，不要在最外层套代码块）：\n"
+            "---\n"
+            "name: 简短规范的 Skill 名称（若用户已填则沿用）\n"
+            "domain: geometry 或 mesh 或 solver 或 post\n"
+            "trigger: 6~10个逗号分隔的精准触发词\n"
+            "description: 1~2句话概述适用场景、核心工具链与产出\n"
+            "steps:\n"
+            "  - 阶段1：...\n"
+            "  - 阶段2：...\n"
+            "recommended_tools:\n"
+            "  - 实际引用到的精确工具名1\n"
+            "  - 实际引用到的精确工具名2\n"
+            "recommended_libs:\n"
+            "  - 涉及的知识库名称\n"
+            "---\n"
+            "## 适用场景与目标\n"
+            "...\n"
+            "## 工具清单与调用速查\n"
+            "（用表格列出本流程用到的每个工具名、作用、关键参数与调用时机）\n"
+            "## 前置核查（知识库与经验检索）\n"
+            "...\n"
+            "## 标准执行流程\n"
+            "### 阶段1：...\n"
+            "...\n"
+            "## 异常处理与经验沉淀\n"
+            "...\n\n"
+            f"【用户输入】\n- Skill 名称：{name or '（请根据需求建议）'}\n"
+            f"- 业务域：{domain}\n"
+            f"- 需求描述：{goal or '（请结合名称和域生成该领域标准流程）'}\n"
+            + (f"- 已有正文（请在此基础上完善优化）：\n{existing[:2500]}\n" if existing else "")
+            + "\n【内置检索与交互工具（始终可用）】\n"
+            "- `search_knowledge`: 检索平台知识库（参数: query*, library_id, top_k）\n"
+            "- `read_knowledge_entry` / `read_knowledge_chunk`: 读取知识库条目或分段原文\n"
+            "- `recall_memory`: 检索长期记忆（参数: query*, kind=param|experience|ledger）\n"
+            "- `load_tools`: 按工具名列表加载尚未加载 schema 的平台工具（参数: names*）\n"
+            "- `ask_user`: 信息不足或遇到高风险决策时向工程师提供选项确认（参数: question*, options）\n\n"
+            f"【平台真实可用业务工具（已按相关性排序，共 {len(seen_tool_ids) + len(all_remote_names)} 个，参数带*为必填）】\n"
+            f"{tools_block}\n"
+            + (f"\n其余可用工具名（需要时可先 `load_tools` 再调用）：{extra_names_block}\n" if extra_names_block else "")
+            + f"\n【平台现有知识库目录】\n{kb_block}\n"
+            + (f"\n【相关历史记忆/经验参考】\n{mem_hint}\n" if mem_hint else "")
+        )
     try:
         r = llm.chat(
             [
-                {"role": "system", "content": "你是严谨的 CFD 平台 Skill 编排专家。只输出合法 JSON，绝不编造不存在的工具名。"},
+                {
+                    "role": "system",
+                    "content": "你是严谨的 CFD 平台 Skill 编排专家。严格按 Frontmatter + Markdown 格式输出，绝不编造不存在的工具名，必须写清每个工具怎么调用、参数从哪来。",
+                },
                 {"role": "user", "content": prompt},
             ],
-            temperature=0.25,
-            max_tokens=2600,
-            timeout=90.0,
-            json_mode=True,
+            temperature=0.2 if is_revision else 0.25,
+            max_tokens=4096,
+            timeout=120.0,
+            json_mode=False,
             enable_thinking=False,
         )
-        draft = json.loads(r["content"])
-        if not isinstance(draft, dict):
-            raise ValueError("模型未返回 JSON 对象")
-        raw_rec_val = draft.get("recommended_tools")
-        raw_rec: list = raw_rec_val if isinstance(raw_rec_val, list) else []
-        matched_tools = [str(x).strip() for x in raw_rec if str(x).strip() in valid_tool_names]
-        # 同时从正文中扫描真实命中到的反引号工具名补齐，保证展示清单准确
-        content_txt = str(draft.get("content") or "")
-        for m_tok in re.findall(r"`([A-Za-z][A-Za-z0-9_.-]{2,60})`", content_txt):
-            if m_tok in valid_tool_names and m_tok not in matched_tools:
-                matched_tools.append(m_tok)
-        draft["recommended_tools"] = matched_tools
-        if not isinstance(draft.get("steps"), list):
-            draft["steps"] = []
+        draft = _parse_skill_ai_output(
+            r.get("content") or "",
+            fallback_name=name,
+            fallback_domain=domain,
+            valid_tool_names=valid_tool_names,
+        )
         return {
             "draft": draft,
-            "matched_tools": matched_tools,
+            "is_revision": is_revision,
+            "change_note": str(draft.get("change_note") or "").strip(),
+            "matched_tools": draft["recommended_tools"],
             "available_tools_count": len(seen_tool_ids) + len(all_remote_names),
             "available_libs_count": len(libs),
             "model": r.get("model"),

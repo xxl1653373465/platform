@@ -10,7 +10,8 @@ from __future__ import annotations
 from ..core.db import execute, now, one, query, transaction, uid
 
 
-def insert_user_message(sid: str, content: str, *, bump_session: bool = False) -> int:
+def insert_user_message(sid: str, content: str, *, bump_session: bool = False,
+                        meta_json: str = "{}") -> int:
     """原子落一条 role=user 消息，返回新消息的 seq。
 
     bump_session=True 时顺带把 chat_session.updated_at 顶到当前：agent_mode 路线
@@ -23,7 +24,7 @@ def insert_user_message(sid: str, content: str, *, bump_session: bool = False) -
         new_seq = seq0 + 1
         execute("INSERT INTO chat_message(message_id,session_id,role,agent,content,meta,created_at,seq) "
                 "VALUES(?,?,?,?,?,?,?,?)",
-                (uid("msg-"), sid, "user", "user", content, "{}", now(), new_seq))
+                (uid("msg-"), sid, "user", "user", content, meta_json or "{}", now(), new_seq))
         if bump_session:
             execute("UPDATE chat_session SET updated_at=? WHERE session_id=?", (now(), sid))
     return new_seq

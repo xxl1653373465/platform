@@ -43,6 +43,8 @@ logger = logging.getLogger(__name__)
 
 # v3.49 问题1：后台运行任务强引用，防止 asyncio.create_task 的 Task 被 GC 提前回收
 _BG_TASKS: set = set()
+# v3.59：写操作工具执行前挂起审批 Future（key = "{sid}:{call_id}"）
+_PENDING_APPROVALS: dict[str, asyncio.Future] = {}
 
 router = APIRouter(prefix="/api/v1", tags=["agent"])
 
@@ -69,7 +71,8 @@ def _sse(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
 
 
-def _accept_user_message(sid: str, message: str, agent_name: str) -> int:
+def _accept_user_message(sid: str, message: str, agent_name: str,
+                         meta_json: str = "{}") -> int:
     """B2（v3.27）：把用户这轮的提问按 chat.py::_accept_user 同口径落一条 user 消息。
 
     原实现只把提问塞进 AgentSession.history（内存 → session.persist 写的是
@@ -80,7 +83,7 @@ def _accept_user_message(sid: str, message: str, agent_name: str) -> int:
     """
     # 原子落 user 消息收口于 chat_repo（与 chat._accept_user 共用单点）。
     # 本路线需顺带顶新会话 updated_at 供侧栏排序，故 bump_session=True。
-    return chat_repo.insert_user_message(sid, message, bump_session=True)
+    return chat_repo.insert_user_message(sid, message, bump_session=True, meta_json=meta_json)
 
 
 def _persist_agent_reply(sid: str, reply: str, agent_name: str, meta: dict,
@@ -262,9 +265,14 @@ async def run(body: dict, request: Request):
         sandbox     可选，true 时不真调 GridStar
     """
     cu = current_user(request)
+    from ..services import document_loader
+    pub_atts, doc_block, vision_parts = document_loader.resolve_turn_attachments(body.get("attachments"))
     message = (body.get("message") or "").strip()
-    if not message:
+    if not message and not pub_atts:
         raise err("VALIDATION_ERROR", "message 不能为空")
+    if not message and pub_atts:
+        names = "、".join(a.get("name", "附件") for a in pub_atts[:3])
+        message = f"请查看并分析附件：{names}"
 
     sid = body.get("session_id") or uid("muy")
     cfg = {**_CONFIG}
@@ -292,7 +300,8 @@ async def run(body: dict, request: Request):
     # B2：显式落用户消息（与 RAG 路线同构），刷新后对话列表能还原本轮提问
     agent_name = (agent or {}).get("name", "") or "OrchestratorAgent"
     run_started = now()
-    user_seq = _accept_user_message(sid, message, agent_name)
+    att_meta_json = json.dumps({"attachments": pub_atts}, ensure_ascii=False) if pub_atts else "{}"
+    user_seq = _accept_user_message(sid, message, agent_name, meta_json=att_meta_json)
     session.user_persisted = True   # 告诉 persist 别再写一遍这条 user
     session.persisted_user_text = message   # 按内容精确认领，避免误跳循环内部注入的 user 提示
 
@@ -319,6 +328,8 @@ async def run(body: dict, request: Request):
     )
     if run_id is None:
         raise err("TASK_STATE_INVALID", "当前会话已有智能体任务正在执行，请等待完成或先取消")
+    # P0-6：run_id 透传到工具审计，串联逐轮 trace 与工具调用
+    executor.run_id = run_id
     queue: asyncio.Queue = asyncio.Queue(maxsize=512)
     _SENTINEL = object()
     alive = True   # 消费者是否仍在；断连后置 False，pump 不再入队但继续跑完
@@ -375,6 +386,21 @@ async def run(body: dict, request: Request):
                 "task": "", "calls": [], "knowledge": {}, "skills": [],
                 "ok": None, "turns": 0, "answer": "", "duration_ms": 0,
                 "_seen": {}})
+        # P0-5：写审批默认开启，仅显式传 false 才关闭。
+        # 破坏性工具（Delete/Clear/Export…）即使关闭写审批仍由 loop 强制走审批。
+        require_write_approval = bool(body.get("require_write_approval", True))
+
+        async def _request_tool_approval(call_id: str, name: str, args: dict) -> dict:
+            key = f"{sid}:{call_id}"
+            fut: asyncio.Future = asyncio.get_running_loop().create_future()
+            _PENDING_APPROVALS[key] = fut
+            try:
+                return await asyncio.wait_for(fut, timeout=600.0)
+            except asyncio.TimeoutError:
+                return {"approved": False, "args": args}
+            finally:
+                _PENDING_APPROVALS.pop(key, None)
+
         try:
             async for ev in agent_loop.run_agent_loop(
                 message, session, executor, reflection,
@@ -384,6 +410,13 @@ async def run(body: dict, request: Request):
                 max_turns=cfg["max_turns"], max_seconds=cfg["max_seconds"],
                 max_depth=cfg["max_plan_depth"], top_tools=cfg["top_tools"],
                 enable_thinking=bool(body.get("enable_thinking")),
+                doc_context=doc_block,
+                vision_images=vision_parts,
+                # P0-5：始终提供审批回调，破坏性工具在 loop 内强制走审批；
+                # require_write_approval 作为「普通写操作是否需审批」的开关传入。
+                approval_callback=_request_tool_approval,
+                require_write_approval=require_write_approval,
+                run_id=run_id,
             ):
                 et = ev.get("type")
                 if et == "text_chunk":
@@ -700,6 +733,36 @@ def calls(sid: str, limit: int = 100):
         except Exception:
             r["args"] = {}
     return {"items": rows, "total": len(rows)}
+
+
+@router.post("/agent/tool-approvals/{sid}/{call_id}")
+async def resolve_tool_approval(sid: str, call_id: str, body: dict, request: Request):
+    """提交写操作工具执行前审批结果（批准/修改参数/记住默认偏好/拒绝跳过）。"""
+    current_user(request)
+    key = f"{sid}:{call_id}"
+    fut = _PENDING_APPROVALS.get(key)
+    if fut is None or fut.done():
+        raise err("NOT_FOUND", "该工具审批已过期或不存在")
+    fut.set_result({
+        "approved": bool((body or {}).get("approved")),
+        "args": (body or {}).get("args") if isinstance((body or {}).get("args"), dict) else None,
+        "remember": bool((body or {}).get("remember")),
+    })
+    return {"ok": True, "session_id": sid, "call_id": call_id}
+
+
+@router.get("/agent/tool-param-memory")
+def list_tool_param_memory():
+    from ..services import tool_memory
+    return {"items": tool_memory.catalog()}
+
+
+@router.delete("/agent/tool-param-memory/{tool_name}")
+def delete_tool_param_memory(tool_name: str, request: Request):
+    require(current_user(request), "memory_write")
+    from ..services import tool_memory
+    deleted = tool_memory.delete_tool(tool_name)
+    return {"ok": True, "tool": tool_name, "deleted": deleted}
 
 
 @router.get("/agent/capabilities")

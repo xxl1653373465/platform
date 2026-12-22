@@ -16,6 +16,7 @@ from tools import quality
 from tools import advanced
 from tools import missile
 from tools import aerospace
+from tools import model
 from tools import generic
 
 logger = logging.getLogger(__name__)
@@ -222,6 +223,14 @@ _CORE_TOOL_GROUPS = (
             aerospace.AerospacePlaneAnisoProcessAnisotropy,
             aerospace.FinalizeHalfModel,
             aerospace.CreateAerospacePlaneFarFieldBlock,
+        ),
+    },
+    {
+        "id": "model",
+        "description": "点云小模型部件识别：查询训练台中当前已启用（active）的 AI 部件识别模型清单，并按模型名自动解析推理服务端口对当前数模执行部件分割。",
+        "tools": (
+            model.GetActiveModels,
+            model.RecognizePartsWithModel,
         ),
     },
     )

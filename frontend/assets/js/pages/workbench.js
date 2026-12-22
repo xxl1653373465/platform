@@ -44,27 +44,7 @@ export default async function(q){
     ['今日网格任务',today.length,`累计 ${tasks.filter(t=>t.status==='completed').length} 个完成`,'violet']
   ];
   const gridstarSvc=sv.items.find(s=>s.service_id==='gridstar');
-  const alertBits=[];
-  if(gridstarSvc && gridstarSvc.status!=='connected') alertBits.push('GridStar 网格引擎尚未启动（可一键启动或走沙箱演示）');
-  if(running && running.status==='failed') alertBits.push(`最近任务 ${running.task_id} 存在失败阶段，可呼出 AI 副驾驶快速诊断`);
-  if(pending.length) alertBits.push(`有 ${pending.length} 条对话沉淀待人工拍板`);
   const html=`<div class="page-head"><div><div class="page-kicker"><i></i>01 · 智能指挥舱</div><h1 class="page-title">工作台</h1></div></div>
-  <section class="wb-cmd-hero">
-    <div class="wb-cmd-top">
-      <div class="wb-cmd-kicker">✦ AI COMMAND CENTER · 气动网格智能编排</div>
-      <div class="wb-cmd-status">${alertBits.length?esc(alertBits[0]):'全部核心通道就绪 · 可直接下达自然语言目标'}</div>
-    </div>
-    <div class="wb-cmd-bar">
-      <input type="text" class="wb-cmd-input" id="wb-cmd-input" placeholder="直接描述目标，例如：做导弹 Ma6 网格生成（Ma 6.0、攻角 0°、加密一档）或询问自由边修复方案…" autocomplete="off">
-      <button type="button" class="btn primary" id="wb-cmd-go">✦ 智能执行</button>
-      <button type="button" class="btn wb-cmd-cp" id="wb-cmd-cp" title="在侧边副驾驶中快速问答 (Ctrl+K)">侧边副驾驶</button>
-    </div>
-    <div class="wb-cmd-chips">
-      <button type="button" class="wb-qk" data-wb-q="做导弹 Ma6 网格生成，Ma 6.0、攻角 0°，加密一档">⚡ 生成导弹 Ma6 加密网格</button>
-      <button type="button" class="wb-qk" data-wb-q="导弹 Ma6 水密自由边不为 0 时应该怎么处理？">🔍 诊断水密自由边问题</button>
-      <button type="button" class="wb-qk" data-wb-q="汇总知识库里弹身/弹翼各向异性网格的关键参数基线与质量闸门">📘 查核心参数基线</button>
-    </div>
-  </section>
   <section class="wb-topo-card" aria-label="平台全链路实时协同拓扑">
     <div class="wb-topo-head">
       <div class="pf-inline" style="gap:8px">
@@ -176,18 +156,6 @@ export default async function(q){
     </aside>
   </div>`;
   return {html, mount(root){
-    const cmdInput=root.querySelector('#wb-cmd-input');
-    const dispatchCmd=(text)=>{
-      const q=(text||'').trim();
-      if(!q){ toast('请先输入目标或问题','warn'); cmdInput?.focus(); return; }
-      const pre=pageState('chat-prefill',{text:''});
-      pre.text=q; pre.route='auto'; pre.autoSend=true;
-      go('chat');
-    };
-    root.querySelector('#wb-cmd-go')?.addEventListener('click',()=>dispatchCmd(cmdInput?.value));
-    cmdInput?.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); dispatchCmd(cmdInput.value); } });
-    root.querySelector('#wb-cmd-cp')?.addEventListener('click',()=>emit('cfd-copilot-open',{prefill:(cmdInput?.value||'').trim()}));
-    root.querySelectorAll('[data-wb-q]').forEach(b=>b.onclick=()=>dispatchCmd(b.dataset.wbQ));
     root.querySelectorAll('[data-start]').forEach(b=>b.onclick=async()=>{
       b.disabled=true; b.textContent='启动中…';
       try{ await post('/services/'+b.dataset.start+'/start'); toast('服务已连接，相关工具已解锁','ok'); render(); }

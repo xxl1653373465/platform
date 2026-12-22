@@ -1,0 +1,21 @@
+# GridStar 服务器侧依赖清单
+# ---------------------------------------------------------------------------
+# 说明：
+#   dataset/dataset_manager_server.py    仅标准库，无需安装
+#   training/training_service.py         仅标准库，无需安装
+#   dataset/pgd_to_training_sample.py    需要 numpy
+#   inference/pointcloud_inference_server*.py
+#                                        需要 torch + pointcept（重依赖），
+#                                        通常直接复用训练/推理的 conda 环境
+#                                        （如 /mnt/51T/anaconda3/envs/infer），
+#                                        不在此文件里重复声明。
+#
+# 推荐做法：不新建环境，直接使用现成的 infer 环境：
+#   INFER=/mnt/51T/anaconda3/envs/infer/bin/python
+#   $INFER -c "import numpy, torch; print(numpy.__version__, torch.__version__)"
+#
+# 若确需独立环境（例如仅跑数据集/训练服务）：
+#   python3.10 -m venv /mnt/51T/tangwenzong/venvs/gridstar-server
+#   /mnt/51T/tangwenzong/venvs/gridstar-server/bin/pip install -r requirements.txt
+# ---------------------------------------------------------------------------
+numpy>=1.24

@@ -45,7 +45,7 @@ export default async function(q){
   </div>
   <div class="pf-grid g3" style="margin-top:14px">
     <section class="pf-sec"><h3>仿真主链路</h3><div class="pf-sub">脏几何清洗 → 分部件识别 → 8 阶段网格生成 → 质量闸门与 CGNS 导出。</div><div class="pf-actions"><a class="btn tiny" href="#/defect">脏几何处理</a><a class="btn tiny" href="#/mesh">网格生成</a></div></section>
-    <section class="pf-sec"><h3>小模型自迭代</h3><div class="pf-sub">人工标注纠偏回流数据集，增量训练部件识别模型，持续提升精度。</div><div class="pf-actions"><a class="btn tiny" href="#/defect?tab=train">缺陷训练</a><a class="btn tiny" href="#/mesh?tab=models">部件模型</a></div></section>
+    <section class="pf-sec"><h3>小模型自迭代</h3><div class="pf-sub">人工标注纠偏回流数据集，增量训练部件识别模型，持续提升精度。</div><div class="pf-actions"><a class="btn tiny" href="#/datasets">数据集管理</a><a class="btn tiny" href="#/small-models">小模型管理</a><a class="btn tiny" href="#/defect?tab=train">缺陷训练</a></div></section>
     <section class="pf-sec"><h3>知识与经验沉淀</h3><div class="pf-sub">对话与任务自动提炼参数与经验，经审批入库并持续反哺后续推理。</div><div class="pf-actions"><a class="btn tiny" href="#/knowledge?tab=pending">知识待审</a><a class="btn tiny" href="#/memory?tab=pending">记忆待审</a></div></section>
   </div>`;
   return {html,mount(root){

@@ -18,6 +18,15 @@ from typing import Optional
 from .planner import HierarchicalPlanner
 from .reflection import ReflectionLoop, ReflectionResult
 
+
+def context_tokens(text: str) -> int:
+    """P1-1：token 口径统一入口。优先用平台的 CJK 感知估算，缺失时退回字符数。"""
+    try:
+        from ..document_loader import estimate_tokens
+        return estimate_tokens(text)
+    except Exception:
+        return len(text or "")
+
 BUDGET_PLAN = 1500          # 计划快照
 BUDGET_REFLECTION = 1000    # 反思结论
 BUDGET_KNOWLEDGE = 1800     # 知识库（v3.50：改注入正文而非 220 字摘要，放宽）
@@ -61,12 +70,26 @@ class SmartContext:
             if snap:
                 budget = max(0, min(BUDGET_PLAN, remaining))
                 if len(snap) > budget:
+                    # P1-1：阶段级折叠——展开当前焦点所在阶段，其余阶段只留标题行，
+                    # 避免一刀切截断把后半段阶段与「当前焦点」切没。
                     lines = snap.split("\n")
-                    idx = next((i for i, ln in enumerate(lines) if "当前焦点" in ln), -1)
-                    if idx > 0:
-                        snap = "\n".join(lines[:idx + 3])
-                    if len(snap) > budget:
-                        snap = snap[:budget] + "\n..."
+                    # 每行只保留「状态/标题/进度」，去掉 note、耗时、工具数等可省字段
+                    folded_lines = []
+                    for ln in lines:
+                        s = ln.strip()
+                        if s.startswith("<deep_plan>") or s.startswith("</deep_plan>"):
+                            folded_lines.append(s)
+                        elif s.startswith("## "):
+                            folded_lines.append(s)
+                        elif s.startswith("**当前焦点**") or s.startswith("**") and "进度" in s:
+                            folded_lines.append(s[:budget])
+                        elif s.startswith("- ["):
+                            # 截掉 " — note"，保留 " 耗时/工具x" 也去掉
+                            title = s.split(" — ")[0]
+                            title = title.split(" 耗时")[0].split(" 工具x")[0]
+                            folded_lines.append(ln[:len(ln) - len(ln.lstrip())] + title)
+                    folded = "\n".join(folded_lines)
+                    snap = folded if len(folded) <= budget else folded[:budget] + "\n..."
                 parts.append(snap)
                 remaining = max(0, remaining - len(snap))
 
@@ -130,6 +153,8 @@ class SmartContext:
             if is_dispatcher else
             "2. **精简规划**：复杂多步任务先用 update_plan 建一次计划，状态真正变化时再用 nodes 数组批量 update_node_status；"
             "简单单步任务无需建计划。不要重复提交计划，也不要把计划节点报错写给用户看。\n"
+            "   **强制规划判定**：用户诉求含 ≥3 个动作（如「导入→分割→生成网格」）或涉及 ≥2 类工具族时，"
+            "首轮必须先 update_plan 建计划再动手；不得以「简单任务」为由跳过，否则会被判未完成而反复续跑。\n"
         )
         prompt = (
             "# 角色\n"
@@ -163,6 +188,8 @@ class SmartContext:
             "- **调用工具的中间轮次**：前端执行管道已实时展示每步工具调用与状态，**直接发起工具调用，不要写长篇过程播报、客套话或自言自语**；若确需说明，最多 1 句（≤20 字）。\n"
             "- **严禁向用户絮叨内部过程**：不要解释 load_tools、节点 ID 格式、重复委派等系统内部动作，也不要复述原始 JSON。\n"
             "- **最终总结**：先给结论，再用简明表格/要点列出关键参数与结果指标、异常项与下一步建议；杜绝按轮次写流水账复盘。\n"
+            "- **验收交代**：任务收尾必须给出「验收：通过/未通过 + 依据（工具回执或知识条目 id）」。"
+            "只有工具回执/知识依据能证明的结果才算完成，不得以「模型自述完成」充当验收。\n"
             "- Markdown：加粗关键数值，路径与工具名用反引号。\n"
         )
         if not is_dispatcher:
@@ -191,6 +218,57 @@ class SmartContext:
 
     def clear(self) -> None:
         self._last_text = ""
+
+
+def compress_history_slots(history: list[dict], recent_keep: int = 20) -> list[dict]:
+    """P1-1：槽位式结构化压缩（无 LLM、零延迟）。
+
+    把旧消息压成固定槽位摘要：已确认参数/对象 ID/失败步骤/未解决问题。
+    比 chat_memory 的「每条截 200 字再压 3-5 句」更保留精确信息。
+    只对超过 recent_keep 的历史生效，最近 N 条原文照常保留。
+    """
+    if len(history) <= recent_keep:
+        return list(history)
+    old, recent = history[:-recent_keep], history[-recent_keep:]
+    params, ids, failures, unresolved = [], [], [], []
+    for m in old:
+        content = m.get("content") or ""
+        if not isinstance(content, str):
+            continue
+        text = content.strip()
+        if not text:
+            continue
+        low = text.lower()
+        if any(k in low for k in ("参数", "尺寸", "直径", "弦长", "厚度", "公差", "角度", "param")):
+            params.append(text[:240])
+        if any(k in low for k in ("id=", "objectid", "对象id", "chunk_id", "entry_id")):
+            ids.append(text[:200])
+        if any(k in low for k in ("失败", "error", "failed", "自由边", "负体积")):
+            failures.append(text[:240])
+        elif m.get("role") == "assistant" and text.startswith(("下一步", "待", "建议")):
+            unresolved.append(text[:200])
+
+    def slot(name: str, items: list[str], limit: int = 3) -> str:
+        if not items:
+            return ""
+        seen, out = set(), []
+        for it in items:
+            if it in seen:
+                continue
+            seen.add(it)
+            out.append(it)
+            if len(out) >= limit:
+                break
+        return f"- {name}：" + "；".join(out)
+
+    lines = [s for s in (
+        slot("已确认参数", params), slot("关键对象ID", ids),
+        slot("失败/返工步骤", failures), slot("未解决问题", unresolved)) if s]
+    if not lines:
+        return recent
+    summary = "[前情结构化摘要]\n" + "\n".join(lines)
+    return [{"role": "user", "content": summary},
+            {"role": "assistant", "content": "已了解上述参数与状态，继续。"}] + recent
 
 
 def render_knowledge(groups: dict, chunks: list[dict] | None = None,

@@ -80,7 +80,7 @@ export function paintGraphTable(root){
   tbl.innerHTML=`<table class="pf-tbl"><thead><tr><th>实体</th><th>类型</th><th>关系</th><th>文档</th></tr></thead><tbody>${p.pageItems.map(n=>{
     const deg=_graph.rel.filter(e=>e.source_id===n.node_id||e.target_id===n.node_id).length;
     const hit=_graph.hlNodes.has(n.node_id);
-    return `<tr data-row-node="${esc(n.node_id)}" style="cursor:pointer;${hit?'background:#fff6ec':''}"><td><b>${esc(n.label)}</b>${hit?chip('命中','warn'):''}${n.fresh?chip('fresh','ok'):''}</td><td>${esc(n.type)}</td><td>${deg}</td><td class="pf-mono">${esc((n.doc_id||'').slice(0,20))}</td></tr>`;
+    return `<tr data-row-node="${esc(n.node_id)}" style="cursor:pointer;${hit?'background:var(--amber-soft,#fff6ec)':''}"><td><b>${esc(n.label)}</b>${hit?chip('命中','warn'):''}${n.fresh?chip('fresh','ok'):''}</td><td>${esc(n.type)}</td><td>${deg}</td><td class="pf-mono">${esc((n.doc_id||'').slice(0,20))}</td></tr>`;
   }).join('')||'<tr><td colspan="4"><div class="pf-empty">暂无节点，可先上传资料或点「从选中库条目抽取」</div></td></tr>'}</tbody></table>`+pagerHTML(p,'kb-graph-ent');
   tbl.querySelectorAll('[data-row-node]').forEach(tr=>tr.onclick=()=>{
     if(_graph.canvas) _graph.canvas.focus(tr.dataset.rowNode); else selectNode(root,tr.dataset.rowNode);
@@ -129,7 +129,7 @@ export async function runGraphQuery(root){
   /* 关系名直接命中的边再补进去（selectNode 只按节点重算，会覆盖掉这部分） */
   if(_graph.canvas){ _graph.canvas.addEdges(d.matched_relations||[]); }
   paintGraphTable(root);
-  if(out) out.innerHTML=(d.paths||[]).map(p=>`<div class="pf-sec" style="padding:9px;margin-bottom:6px;background:#fffaf4">
+  if(out) out.innerHTML=(d.paths||[]).map(p=>`<div class="pf-sec" style="padding:9px;margin-bottom:6px;background:var(--panel,#fffaf4)">
       <div class="pf-between"><b>${esc(p.node.label)}</b>${chip(p.node.type,'warn')}</div>
       ${(p.edges||[]).map(e=>{const o=e.source_id===p.node.node_id?e.target_id:e.source_id;
         const n=_graph.ent.find(x=>x.node_id===o);
@@ -154,7 +154,7 @@ export async function runGraphRag(root){
   const kc=root.querySelector('#gr-kb-count'); if(kc) kc.textContent=hits.length;
   const byId={}; _graph.ent.forEach(n=>byId[n.node_id]=n.label);
   if(pBox) pBox.innerHTML=g.error?'<div class="pf-empty">'+esc(g.error)+'</div>':
-    paths.map(p=>`<div class="pf-sec" style="padding:8px;margin-bottom:6px;background:#fffaf4">
+    paths.map(p=>`<div class="pf-sec" style="padding:8px;margin-bottom:6px;background:var(--panel,#fffaf4)">
       <div class="pf-between"><b>${esc(p.node.label)}</b>${chip(p.node.type,'warn')}</div>
       ${(p.edges||[]).map(e=>{const o=e.source_id===p.node.node_id?e.target_id:e.source_id;
         return `<div class="pf-evt"><span class="ty">${esc(e.relation)}</span><span>${e.source_id===p.node.node_id?'→':'←'} ${esc(byId[o]||o)}</span></div>`;}).join('')||'<div class="pf-mini">该实体暂无关系</div>'}

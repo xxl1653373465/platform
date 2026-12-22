@@ -48,7 +48,7 @@ export function availHTML(d){
     const list=d.tools.filter(t=>t.domain===k), ok=list.filter(t=>toolAvailable(t)).length;
     const tone=ok===list.length&&list.length?'ok':ok?'warn':'bad';
     return `<div class="tool-stat"><div class="k">${DOMAIN_LABEL[k]} <span class="pf-dot ${tone}"></span></div>
-      <div class="v" style="font-size:15px">${ok}<small style="font-size:10px;color:#8a97a6"> / ${list.length}</small></div></div>`;
+      <div class="v" style="font-size:15px">${ok}<small style="font-size:10px;color:var(--muted,#8a97a6)"> / ${list.length}</small></div></div>`;
   }).join('');
   return {avail,
     stats:stats.map(x=>`<div class="tool-stat"><div class="k">${x[0]}</div><div class="v">${x[1]}</div></div>`).join(''),

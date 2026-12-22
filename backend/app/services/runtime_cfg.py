@@ -9,6 +9,7 @@ UI 可改、存 DB、即时生效；默认值兜底来自 core.config（.env / �
 """
 from __future__ import annotations
 
+import os
 from urllib.parse import urlparse
 
 from ..core.config import GRIDSTAR_EXE
@@ -18,6 +19,13 @@ DEFAULTS = {
     "gridstar_exe": str(GRIDSTAR_EXE),
     "gridstar_http_url": "http://127.0.0.1:1313",
     "mcp_port": "5656",
+    "part_dataset_admin_url": os.environ.get(
+        "PART_DATASET_ADMIN_URL", os.environ.get("GRIDSTAR_DATASET_ADMIN_URL", "")
+    ).strip(),
+    "part_training_url": os.environ.get(
+        "PART_TRAINING_URL", os.environ.get("GRIDSTAR_TRAINING_URL", "")
+    ).strip(),
+    "part_inference_host": os.environ.get("PART_INFERENCE_HOST", "127.0.0.1").strip(),
 }
 
 

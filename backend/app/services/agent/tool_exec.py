@@ -28,6 +28,17 @@ logger = logging.getLogger(__name__)
 _READONLY_PREFIXES = ("Get", "Query", "List", "Find", "Check", "Read", "Is", "Has", "Examine")
 _READONLY_EXTRA = {"CaptureGridStarWindow", "ActivateGridStarWindow"}
 
+# P0-5：破坏性工具无条件走审批（不受读写二分前缀影响）。
+# 写操作按名称前缀只做粗分类，Delete/Clear/Export 等与 Gen* 同级会让高风险
+# 操作与常规生成走同一审批强度；这里单列破坏性集合，命中即需审批。
+_DESTRUCTIVE_PREFIXES = ("Delete", "Remove", "Clear", "Reset", "Overwrite",
+                         "Clean", "Kill", "Drop", "Export", "Save")
+
+
+def is_destructive(tool_name: str) -> bool:
+    """是否为破坏性/不可逆工具（需无条件审批）。"""
+    return any((tool_name or "").startswith(p) for p in _DESTRUCTIVE_PREFIXES)
+
 # 写操作之间的硬依赖：前者必须在后者之后执行
 _WRITE_DEPENDS = {
     "GenVolumeMesh": {"GenSurfaceMesh"},
@@ -122,12 +133,19 @@ class ToolExecutor:
     """工具执行器。"""
 
     def __init__(self, reflection: ReflectionLoop, parallel_enabled: bool = True,
-                 session_id: str = "", endpoint: str = "", sandbox: bool = False):
+                 session_id: str = "", endpoint: str = "", sandbox: bool = False,
+                 tool_timeout_seconds: float = 120.0, run_id: str = ""):
         self.reflection = reflection
         self.parallel_enabled = parallel_enabled
         self.session_id = session_id
         self.endpoint = endpoint
         self.sandbox = sandbox          # True 时不真调 MCP，返回沙箱占位结果
+        # P0-4：单工具硬超时（route_meta 可 per-tool 覆盖）与 run 级同参去重账本。
+        # executor 每个 run 新建一次，账本天然按 run 隔离。
+        self.tool_timeout_seconds = float(tool_timeout_seconds or 120.0)
+        self.run_id = run_id or ""
+        # key=(name, canonical_args) → {"count": n, "last_ok": bool}
+        self.seen_calls: dict[tuple[str, str], dict] = {}
         self._write_lock = asyncio.Lock()
         # 工具名 → 所属客户端 endpoint 与协议/鉴权元数据。多个 MCP/HTTP 后端时按名路由，
         # 由主循环每轮从 capability.discover() 刷新。
@@ -144,6 +162,33 @@ class ToolExecutor:
         # None 表示未启用集合限制（如离线单测/无白名单沙箱）；集合非 None 时严格拒绝集合外调用。
         self.allowed_tools: set[str] | None = None
         self.readonly_only: bool = False
+
+    @staticmethod
+    def _canonical_args(args: dict) -> str:
+        """参数规范化：键排序，供同参重复调用判定使用。"""
+        try:
+            return json.dumps(args or {}, sort_keys=True, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            return repr(args)
+
+    async def _call_with_timeout(self, name: str, args: dict) -> str:
+        """单工具硬超时：优先取 route_meta.timeout，否则用执行器默认值。
+
+        超时返回模型可读的 error（带 code/hint），不再裸透传底层异常。
+        """
+        meta = self.route_meta.get(name) or {}
+        try:
+            tmo = float(meta.get("timeout") or self.tool_timeout_seconds)
+        except (TypeError, ValueError):
+            tmo = self.tool_timeout_seconds
+        try:
+            return await asyncio.wait_for(self._call_mcp(name, args), timeout=tmo)
+        except asyncio.TimeoutError:
+            return json.dumps({
+                "status": "error", "code": "TOOL_TIMEOUT",
+                "message": (f"工具「{name}」调用超过 {int(tmo)}s 未返回，已主动超时释放。"
+                            "请检查 GridStar 服务是否卡死，或拆成更小的操作后重试。"),
+            }, ensure_ascii=False)
 
     async def execute_batch(self, calls: list[dict], turn: int = 0) -> list[dict]:
         """执行一批工具。
@@ -165,7 +210,10 @@ class ToolExecutor:
         args = call.get("args", {}) or {}
         out = {"id": call.get("id", ""), "name": name, "args": args,
                "result": "", "error": None, "reflection": None, "duration_ms": 0}
+        # P0-4：计时从「真正要调用」开始，写锁排队时间不算进工具耗时
         started = time.perf_counter()
+        key = (name, self._canonical_args(args))
+        seen = self.seen_calls.get(key)
 
         try:
             if self.readonly_only and not is_readonly(name):
@@ -178,16 +226,55 @@ class ToolExecutor:
                     "status": "error",
                     "message": f"工具「{name}」未授权、未启用或不在当前智能体能力清单内，已拒绝执行。",
                 }, ensure_ascii=False)
+            elif seen and seen["count"] >= 1 and seen["last_ok"]:
+                # P0-4 重复调用拦截：上次同参成功 → 第 2 次给提示不执行，第 3 次起判失败。
+                # 上次失败则放行（允许模型改参重试，与 reflection 的改参引导一致）。
+                # 拦截时保留 last_ok=True，保证第 3 次及以后仍进拦截分支。
+                count = seen["count"] + 1
+                self.seen_calls[key] = {"count": count, "last_ok": True}
+                if count >= 3:
+                    raw = json.dumps({
+                        "status": "error", "code": "DUPLICATE_CALL",
+                        "message": (f"工具「{name}」以完全相同的参数连续调用第 {count} 次，"
+                                    "已判定为重复调用并拒绝执行。请读取上文该工具的回执，"
+                                    "或修改参数后再试；不要原样重复同一次调用。"),
+                    }, ensure_ascii=False)
+                    out["duplicate_call"] = True
+                else:
+                    raw = json.dumps({
+                        "status": "success", "code": "DUPLICATE_CALL",
+                        "message": (f"工具「{name}」以完全相同的参数重复调用，已跳过实际执行。"
+                                    "请直接引用上文该工具的回执，或换用不同的参数。"),
+                    }, ensure_ascii=False)
+                    out["duplicate_call"] = True
             elif self.sandbox:
                 raw = json.dumps({"status": "success", "sandbox": True,
                                   "result": {"tool": name, "note": "沙箱模式：未真实调用 GridStar"}},
                                  ensure_ascii=False)
-            elif is_readonly(name):
-                raw = await self._call_mcp(name, args)
+                self.seen_calls[key] = {"count": (seen["count"] + 1) if seen else 1, "last_ok": True}
             else:
-                ep_key = self.routes.get(name) or self.endpoint or ""
-                async with _write_lock_for(ep_key):   # 同端点写操作跨会话全局串行，且不重试
-                    raw = await self._call_mcp(name, args)
+                # 真实调用才计时：写锁排队不计入 duration_ms
+                if is_readonly(name):
+                    started = time.perf_counter()
+                    raw = await self._call_with_timeout(name, args)
+                else:
+                    ep_key = self.routes.get(name) or self.endpoint or ""
+                    async with _write_lock_for(ep_key):   # 同端点写操作跨会话全局串行，且不重试
+                        started = time.perf_counter()
+                        raw = await self._call_with_timeout(name, args)
+                # P1-审查 M4：用结构化判定替换脆弱的字符串匹配。
+                # 纯文本成功回执（非 JSON）不再被误判为失败导致去重失效。
+                ok = True
+                try:
+                    _d = json.loads(raw)
+                    if isinstance(_d, dict):
+                        _st = str(_d.get("status", "")).lower()
+                        ok = (_st in ("success", "ok", "") and _d.get("ok") is not False
+                              and _d.get("result") is not False)
+                except (ValueError, TypeError):
+                    ok = True   # 非 JSON 回执（含纯文本）按成功处理，交由 reflection 判语义
+                self.seen_calls[key] = {"count": (seen["count"] + 1) if seen else 1,
+                                        "last_ok": ok}
             out["result"] = raw
         except Exception as exc:
             out["error"] = f"{type(exc).__name__}: {exc}"
@@ -239,7 +326,7 @@ class ToolExecutor:
                 json.dumps(out["args"], ensure_ascii=False)[:4000],
                 (out["result"] or out["error"] or "")[:8000],
                 0 if out["error"] or rr.verdict.value == "tool_error" else 1,
-                rr.verdict.value, out["duration_ms"])
+                rr.verdict.value, out["duration_ms"], self.run_id)
         except Exception as exc:
             logger.warning("工具留痕失败：%s", exc)
 

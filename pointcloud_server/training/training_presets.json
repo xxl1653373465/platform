@@ -1,0 +1,31 @@
+{
+  "comment": "训练参数预设表。submit 时用 \"preset\":\"<名>\" 引用；请求里显式给的字段优先于预设。params 的键名将原样拼成 tools/train.py 的 --options k=v，须与训练包 config 的键名一致。",
+  "plane_7class": {
+    "comment": "飞机 7 类（含 tail），对应 4PT_train_7class",
+    "num_classes": 7,
+    "label_names": [
+      "nose", "fuselage", "vertical_tail", "horizontal_tail",
+      "main_wing", "engine", "tail"
+    ],
+    "params": {
+      "epoch": 300,
+      "eval_epoch": 10,
+      "batch_size": 8,
+      "gradient_accumulation_steps": 2
+    }
+  },
+  "plane_6class": {
+    "comment": "飞机 6 类（原基线）",
+    "num_classes": 6,
+    "label_names": [
+      "nose", "fuselage", "vertical_tail", "horizontal_tail",
+      "main_wing", "engine"
+    ],
+    "params": {
+      "epoch": 300,
+      "eval_epoch": 10,
+      "batch_size": 8,
+      "gradient_accumulation_steps": 2
+    }
+  }
+}

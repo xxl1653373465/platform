@@ -18,15 +18,20 @@ export default async function(q){
   // 旧深链兼容：?tab=services / ?tab=clients / ?tab=tools / ?tab=new / ?tab=caps 统一落到合并后的「MCP 与工具」页签
   const raw=q.tab||'mcp';
   const active=(raw==='tools'||raw==='new'||raw==='services'||raw==='clients'||raw==='caps')?'mcp':raw;
-  const [sv,tools,clients,services,skills,logs]=await Promise.all([get('/services'),get('/tools'),get('/mcp/clients'),get('/mcp/services'),get('/skills'),get('/mcp/logs')]);
+  const safe = (p, fb) => get(p).catch(() => fb);
+  const [sv,tools,clients,services,skills,logs,provRes,llmRes,agRes,skAllRes]=await Promise.all([
+    get('/services'),get('/tools'),get('/mcp/clients'),get('/mcp/services'),get('/skills'),get('/mcp/logs'),
+    safe('/llm/providers',{items:[]}),
+    safe('/llm/models?all=1',{items:[]}),
+    safe('/agents/registry?all=1',{items:[],categories:[]}),
+    safe('/skills?enabled_only=0',null),
+  ]);
   state.services=sv.items;
-  // 大模型配置中心 + 智能体注册表（独立 try：新模块异常不能拖垮整页）
-  let providers=[],llmModels=[],agentList=[],agentCats=[],skillAll=[];
-  try{ providers=(await get('/llm/providers')).items; }catch{}
-  try{ llmModels=(await get('/llm/models?all=1')).items; }catch{}
-  try{ const ar=await get('/agents/registry?all=1'); agentList=ar.items; agentCats=ar.categories; }catch{}
-  // 编辑弹窗要能改停用中的 Skill，因此单独取全量（列表仍只显示启用项，口径不变）
-  try{ skillAll=(await get('/skills?enabled_only=0')).items; }catch{ skillAll=skills.items; }
+  const providers=provRes.items||[];
+  const llmModels=llmRes.items||[];
+  const agentList=agRes.items||[];
+  const agentCats=agRes.categories||[];
+  const skillAll=(skAllRes&&skAllRes.items)||skills.items;
   const av=availHTML({tools:tools.items,services:services.items,skills:skillAll,svcs:sv.items});
   const html=`<div class="page-head"><div><div class="page-kicker"><i></i>07 · 知识与服务</div><h1 class="page-title">工具与服务</h1>
     <p class="page-sub">三软件服务状态 → 工具/Skill/MCP 可用性 → 挂载给智能体</p></div></div>
@@ -115,12 +120,18 @@ export default async function(q){
           const ag=d.agent;
           const head=ag?`<div class="pf-row" style="flex-wrap:wrap;margin-bottom:8px">${chip(ag.name,'info')}${chip(ag.category_label||'')}
             ${ag.is_dispatcher?chip('总调度','ok'):''}${chip(ag.mounted_tools||ag.mounted_skills?`挂载 ${ag.mounted_tools} 工具 / ${ag.mounted_skills} Skill`:'全平台能力',ag.mounted_tools||ag.mounted_skills?'':'ok')}</div>`:'';
-          const tl=(d.tools||[]).map(t=>`<tr><td><b>${esc(t.label||t.tool_id)}</b><div class="pf-mini pf-mono">${esc(t.tool_id)}</div></td>
+          const schemaMap={};
+          const schemaBtn=(key,name,schema,desc)=>{
+            schemaMap[key]={name,schema:schema||{},desc:desc||''};
+            const cnt=Object.keys((schema&&schema.properties)||{}).length;
+            return `<button type="button" class="btn tiny" data-cp-schema="${esc(key)}">Schema (${cnt})</button>`;
+          };
+          const tl=(d.tools||[]).map((t,i)=>`<tr><td><b>${esc(t.label||t.tool_id)}</b><div class="pf-mini pf-mono">${esc(t.tool_id)}</div></td>
             <td>${chip(t.domain||'—')}<div class="pf-mini">${esc(t.category||'')}</div></td>
-            <td class="pf-mini">${esc(t.mcp_service_id||'—')}</td><td>${t.enabled?chip('启用','ok'):chip('停用','')}</td></tr>`).join('')
+            <td class="pf-mini">${esc(t.mcp_service_id||'—')}</td><td>${t.enabled?chip('启用','ok'):chip('停用','')} ${schemaBtn('p'+i,t.label||t.tool_id,t.schema,t.description)}</td></tr>`).join('')
             ||'<tr><td colspan="4"><div class="pf-empty">该智能体挂载范围内没有平台工具</div></td></tr>';
-          const rl=(d.remote_tools||[]).map(t=>`<tr><td><b>${esc(t.label||t.remote_name)}</b><div class="pf-mini pf-mono">${esc(t.remote_name||t.tool_id)}</div></td>
-            <td class="pf-mini">${esc(t.client_name||t.client_id||'—')}</td><td>${chip(t.domain||'—')}</td><td>${t.enabled?chip('启用','ok'):chip('停用','')}</td></tr>`).join('')
+          const rl=(d.remote_tools||[]).map((t,i)=>`<tr><td><b>${esc(t.label||t.remote_name)}</b><div class="pf-mini pf-mono">${esc(t.remote_name||t.tool_id)}</div></td>
+            <td class="pf-mini">${esc(t.client_name||t.client_id||'—')}</td><td>${chip(t.domain||'—')}</td><td>${t.enabled?chip('启用','ok'):chip('停用','')} ${schemaBtn('r'+i,t.label||t.remote_name||t.tool_id,t.schema,t.description)}</td></tr>`).join('')
             ||'<tr><td colspan="4"><div class="pf-empty">无可用远程 MCP 工具</div></td></tr>';
           const sl=(d.skills||[]).map(s=>`<tr><td><b>${esc(s.name)}</b><div class="pf-mini pf-mono">${esc(s.skill_id)} · v${esc(s.version||'1.0.0')}</div></td>
             <td class="pf-mini">${esc(s.trigger||'—')}</td><td>${(s.content||'').length?chip((s.content||'').length+' 字','ok'):chip('仅描述','warn')}</td></tr>`).join('')
@@ -133,11 +144,24 @@ export default async function(q){
             ${(d.degraded||[]).length?`<div class="pf-mini" style="margin-top:6px">${chip('降级：'+d.degraded.join('/'),'warn')}</div>`:''}
             <div class="soft-divider"></div>
             <b style="font-size:12px">平台工具</b>
-            <div style="max-height:200px;overflow:auto;margin-top:5px"><table class="pf-tbl"><thead><tr><th>工具</th><th>域 / 分类</th><th>MCP 服务</th><th>状态</th></tr></thead><tbody>${tl}</tbody></table></div>
+            <div style="max-height:200px;overflow:auto;margin-top:5px"><table class="pf-tbl"><thead><tr><th>工具</th><th>域 / 分类</th><th>MCP 服务</th><th>状态 / Schema</th></tr></thead><tbody>${tl}</tbody></table></div>
             <b style="font-size:12px;display:block;margin-top:10px">远程 MCP 工具（客户端发现）</b>
-            <div style="max-height:180px;overflow:auto;margin-top:5px"><table class="pf-tbl"><thead><tr><th>工具</th><th>来源客户端</th><th>域</th><th>状态</th></tr></thead><tbody>${rl}</tbody></table></div>
+            <div style="max-height:180px;overflow:auto;margin-top:5px"><table class="pf-tbl"><thead><tr><th>工具</th><th>来源客户端</th><th>域</th><th>状态 / Schema</th></tr></thead><tbody>${rl}</tbody></table></div>
             <b style="font-size:12px;display:block;margin-top:10px">Skill</b>
             <div style="max-height:180px;overflow:auto;margin-top:5px"><table class="pf-tbl"><thead><tr><th>Skill</th><th>触发词</th><th>正文</th></tr></thead><tbody>${sl}</tbody></table></div>`;
+          out.querySelectorAll('[data-cp-schema]').forEach(b=>b.onclick=()=>{
+            const info=schemaMap[b.dataset.cpSchema]; if(!info) return;
+            const props=(info.schema&&info.schema.properties)||{}, req=new Set((info.schema&&info.schema.required)||[]);
+            const rows=Object.entries(props).map(([k,v])=>`<tr><td class="mono"><b>${esc(k)}</b>${req.has(k)?' *':''}</td><td class="mono">${esc(v.type||'any')}</td><td class="mono">${v.default!==undefined?esc(JSON.stringify(v.default)):'—'}</td><td>${esc(v.description||'')}</td></tr>`).join('')||'<tr><td colspan="4" class="pf-mini">无声明入参</td></tr>';
+            const sm=modal(`<h3>工具参数 Schema · ${esc(info.name)}</h3>
+              ${info.desc?`<div class="pf-sub" style="margin-bottom:8px">${esc(info.desc.slice(0,260))}</div>`:''}
+              <table class="pf-tbl"><thead><tr><th>参数名</th><th>类型</th><th>默认值</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table>
+              <details style="margin-top:10px"><summary class="pf-mini" style="cursor:pointer">查看完整 JSON Schema</summary>
+                <pre class="mono" style="margin-top:6px;padding:8px;border-radius:6px;background:rgba(15,23,42,.75);color:#cbd5e1;font-size:11px;max-height:220px;overflow:auto">${esc(JSON.stringify(info.schema||{},null,2))}</pre>
+              </details>
+              <div class="pf-actions" style="justify-content:flex-end;margin-top:10px"><button class="btn primary" data-sx>关闭</button></div>`,{wide:true});
+            sm.el.querySelector('[data-sx]').onclick=sm.close;
+          });
         }catch(e){ out.innerHTML='<div class="pf-empty">发现失败：'+esc(e.message)+'</div>'; }
       };
       m.el.querySelector('#cp-run').onclick=run;

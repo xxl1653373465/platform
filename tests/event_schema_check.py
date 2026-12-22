@@ -88,6 +88,12 @@ def main():
                   "detail": "d", "retryable": False},
         "text_chunk": {"type": "text_chunk", "delta": "你好"},
         "reasoning_chunk": {"type": "reasoning_chunk", "delta": "思考中"},
+        "turn_reset": {"type": "turn_reset", "turn": 2, "note": "正在调用工具"},
+        "tool_approval_required": {"type": "tool_approval_required", "id": "c3", "name": "DealWatertight", "args": {}, "turn": 2},
+        "verification": {"type": "verification", "passed": False, "gates": [], "summary": "s"},
+        "acceptance": {"type": "acceptance", "pass": False, "missing": [], "fix_suggestion": "x"},
+        "note": {"type": "note", "key": "k", "message": "m"},
+        "memory": {"type": "memory", "message": "m"},
         "done": {"type": "done", "stop_reason": "completed", "turns": 4,
                  "usage": {"input": 100, "output": 50}, "elapsed_ms": 1200,
                  "plan": None, "message": {"role": "assistant", "content": "结论"}},
@@ -101,7 +107,7 @@ def main():
                 ok = False; bad.append(t)
         except Exception as exc:
             ok = False; bad.append(f"{t}:{exc}")
-    rec("S4: 18 类代表载荷可类型化", ok and len(samples) == len(catalog), f"bad={bad}")
+    rec("S4: 全类代表载荷可类型化", ok and len(samples) == len(catalog), f"bad={bad}")
     tc_ev = parse_event(samples["tool_call"])
     rec("S4: extra 字段容忍（turn 透传）", isinstance(tc_ev, ToolCallEvent) and tc_ev.turn == 2)
 

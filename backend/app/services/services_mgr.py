@@ -14,15 +14,46 @@ PY = ENV_DIR / "03-Python运行时" / "runtime" / "python.exe"
 
 
 _port_cache: dict[tuple[str, int], tuple[float, bool]] = {}
+_listen_cache: tuple[float, set[int]] = (0.0, set())
+_listen_lock = threading.Lock()
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
 
 
 def _clear_port_cache(*ports: int) -> None:
+    global _listen_cache
+    with _listen_lock:
+        _listen_cache = (0.0, set())
     if not ports:
         _port_cache.clear()
         return
     for k in list(_port_cache.keys()):
         if k[1] in ports:
             _port_cache.pop(k, None)
+
+
+def _local_listening_ports() -> set[int] | None:
+    """一次性快照本机全部 TCP LISTEN 端口（3s 缓存），避免在 Windows 上对未监听回环端口
+    调用 socket.connect_ex 触发 1~2 秒 TCP SYN 重传卡顿。"""
+    global _listen_cache
+    now_t = time.time()
+    ts, cached = _listen_cache
+    if now_t - ts < 3.0 and ts > 0:
+        return cached
+    with _listen_lock:
+        now_t = time.time()
+        ts, cached = _listen_cache
+        if now_t - ts < 3.0 and ts > 0:
+            return cached
+        try:
+            import psutil
+            ports: set[int] = set()
+            for c in psutil.net_connections(kind="tcp"):
+                if c.laddr and c.status == psutil.CONN_LISTEN:
+                    ports.add(int(c.laddr.port))
+            _listen_cache = (time.time(), ports)
+            return ports
+        except Exception:
+            return None
 
 
 def _kill_port(port: int) -> None:
@@ -43,24 +74,28 @@ def _kill_port(port: int) -> None:
 
 
 def port_open(port: int, host: str = "127.0.0.1") -> bool:
-    key = (host, int(port))
+    port_i = int(port)
+    host_l = (host or "127.0.0.1").strip().lower()
+    key = (host_l, port_i)
+    ttl = 5.0 if host_l in _LOOPBACK_HOSTS else 10.0
     hit = _port_cache.get(key)
-    if hit and time.time() - hit[0] < 2.0:
+    if hit and time.time() - hit[0] < ttl:
         return hit[1]
-    # 先查 LISTEN 表：GridStar 忙时 accept 队列可能暂时不响应，connect 会误判为不可达。
+    # 本机回环端口直接查 LISTEN 快照：既规避 GridStar 忙时 accept 误判，
+    # 又彻底消除 Windows 上对未监听回环端口 connect_ex 阻塞 1~2 秒的根因。
+    if host_l in _LOOPBACK_HOSTS:
+        listening = _local_listening_ports()
+        if listening is not None:
+            ok = port_i in listening
+            _port_cache[key] = (time.time(), ok)
+            return ok
     ok = False
     try:
-        import psutil
-        for c in psutil.net_connections(kind="tcp"):
-            if c.laddr and c.laddr.port == int(port) and c.status == psutil.CONN_LISTEN:
-                ok = True
-                break
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.25)
+            ok = s.connect_ex((host_l, port_i)) == 0
     except Exception:
         ok = False
-    if not ok:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(1.0)
-            ok = s.connect_ex((host, int(port))) == 0
     _port_cache[key] = (time.time(), ok)
     return ok
 

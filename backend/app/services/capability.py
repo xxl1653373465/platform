@@ -256,7 +256,8 @@ def list_skills(domain: str = "", only_enabled: bool = True) -> list[dict]:
     return rows
 
 
-def match_skills(text: str, limit: int = 3, skills: list[dict] | None = None) -> list[dict]:
+def match_skills(text: str, limit: int = 3, skills: list[dict] | None = None,
+                 boost_ids: set[str] | None = None) -> list[dict]:
     """按用户问题匹配 Skill：触发词/名称/标签优先，其次中英文分词与意图词根。
 
     纯规则、可解释、离线；命中即返回证据词，便于界面展示「为什么选它」。
@@ -326,6 +327,10 @@ def match_skills(text: str, limit: int = 3, skills: list[dict] | None = None) ->
                     if desc_score >= 4:
                         break
         score += desc_score
+        # P1-6：人工挂载的 Skill 优先——即使关键词分低于未挂载项，也不能被 [:limit] 挤掉。
+        if boost_ids and (s.get("skill_id") in boost_ids or s.get("name") in boost_ids):
+            score += 100
+            ev.insert(0, "已挂载")
         if score > 0:
             scored.append({**s, "match_score": score, "evidence": list(dict.fromkeys(ev))[:5]})
     scored.sort(key=lambda x: -x["match_score"])
@@ -383,7 +388,8 @@ def _skill_tool_names(skills: list[dict]) -> set[str]:
 
 # ------------------------------------------------------------------ 统一发现
 def discover(query_text: str = "", domain: str = "", top_tools: int = 12,
-             top_skills: int = 3, include_remote: bool = True) -> dict:
+             top_skills: int = 3, include_remote: bool = True,
+             boost_skill_ids: set[str] | None = None) -> dict:
     """智能体每轮调用：实时发现可用能力 + 按场景裁剪。
 
     返回结构稳定，前端与提示词构造都依赖它：
@@ -403,7 +409,8 @@ def discover(query_text: str = "", domain: str = "", top_tools: int = 12,
     except Exception:
         skills = []; degraded.append("skills_unavailable")
     try:
-        matched = match_skills(query_text, top_skills, skills=skills) if query_text else []
+        matched = match_skills(query_text, top_skills, skills=skills,
+                               boost_ids=boost_skill_ids) if query_text else []
     except Exception:
         matched = []
 

@@ -105,7 +105,7 @@ function mountParamEditor(host, initialSchema){
       </div>
     </div>
     <div data-pe-visual>
-      <div style="overflow:auto;max-height:240px;border:1px solid var(--line,#dce3ec);border-radius:8px;background:#fff">
+      <div style="overflow:auto;max-height:240px;border:1px solid var(--line,#dce3ec);border-radius:8px;background:var(--panel,#fff)">
         <table class="pf-tbl" style="margin:0;width:100%">
           <thead><tr>
             <th style="width:140px">参数名</th>
@@ -151,7 +151,7 @@ function mountParamEditor(host, initialSchema){
 
   const renderRows=()=>{
     if(!rows.length){
-      tbody.innerHTML=`<tr><td colspan="6" class="pf-mini" style="text-align:center;padding:12px;color:#8a97a6">暂无参数，点击下方「＋ 添加参数」逐行配置</td></tr>`;
+      tbody.innerHTML=`<tr><td colspan="6" class="pf-mini" style="text-align:center;padding:12px;color:var(--muted,#8a97a6)">暂无参数，点击下方「＋ 添加参数」逐行配置</td></tr>`;
       updateCount();
       return;
     }

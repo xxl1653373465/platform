@@ -192,14 +192,24 @@ export async function defectAnnotateTool(opts = {}) {
   }
 
   /* ---------- 画布（弹体轮廓 + 网格 + 框选） ---------- */
+  // Canvas 无法用 CSS 变量，按当前主题切换配色（深色模式下白底改深底）
+  const isDark = () => document.documentElement.getAttribute('data-theme') === 'dark';
   function draw() {
+    const dark = isDark();
+    const C = dark
+      ? { bg: '#111d2d', grid: '#22354c', body: '#1a2b40', bodyLine: '#8fa7bf',
+          label: '#93aac2', box: '#34d399', boxFill: 'rgba(52,211,153,.14)',
+          drag: '#4f9cff', dragFill: 'rgba(79,156,255,.14)' }
+      : { bg: '#fbfdff', grid: '#e8eef5', body: '#f2f7fd', bodyLine: '#7b8a99',
+          label: '#8a97a6', box: '#1c6440', boxFill: 'rgba(28,100,64,.10)',
+          drag: '#1f5fbf', dragFill: 'rgba(31,95,191,.08)' };
     const W = cv.width, H = cv.height;
     ctx.clearRect(0, 0, W, H);
-    ctx.fillStyle = '#fbfdff'; ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = '#e8eef5'; ctx.lineWidth = 1;
+    ctx.fillStyle = C.bg; ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = C.grid; ctx.lineWidth = 1;
     for (let x = 40; x < W; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
     for (let y = 40; y < H; y += 40) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
-    ctx.strokeStyle = '#7b8a99'; ctx.lineWidth = 1.6; ctx.fillStyle = '#f2f7fd';
+    ctx.strokeStyle = C.bodyLine; ctx.lineWidth = 1.6; ctx.fillStyle = C.body;
     ctx.beginPath();
     ctx.moveTo(36, 150); ctx.quadraticCurveTo(84, 82, 140, 72);
     ctx.lineTo(400, 84); ctx.quadraticCurveTo(444, 88, 484, 116);
@@ -210,7 +220,7 @@ export async function defectAnnotateTool(opts = {}) {
     ctx.beginPath(); ctx.moveTo(400, 84); ctx.lineTo(400, 218); ctx.stroke();
     ctx.beginPath(); ctx.moveTo(232, 87); ctx.lineTo(280, 36); ctx.lineTo(308, 41); ctx.lineTo(280, 87); ctx.closePath(); ctx.stroke();
     ctx.beginPath(); ctx.moveTo(232, 215); ctx.lineTo(280, 266); ctx.lineTo(308, 261); ctx.lineTo(280, 215); ctx.closePath(); ctx.stroke();
-    ctx.fillStyle = '#8a97a6'; ctx.font = '10px sans-serif';
+    ctx.fillStyle = C.label; ctx.font = '10px sans-serif';
     ctx.fillText('弹头', 92, 138); ctx.fillText('弹身', 196, 138); ctx.fillText('尾段', 326, 138);
     /* 已知缺陷位置提示（十字标） */
     if (cur) {
@@ -222,12 +232,12 @@ export async function defectAnnotateTool(opts = {}) {
       ctx.fillStyle = '#b42318'; ctx.fillText(cur.name, fx + 14, fy - 10);
     }
     boxes.forEach((b, i) => {
-      ctx.strokeStyle = '#1c6440'; ctx.fillStyle = 'rgba(28,100,64,.10)'; ctx.lineWidth = 1.4;
+      ctx.strokeStyle = C.box; ctx.fillStyle = C.boxFill; ctx.lineWidth = 1.4;
       ctx.fillRect(b.x, b.y, b.w, b.h); ctx.strokeRect(b.x, b.y, b.w, b.h);
-      ctx.fillStyle = '#1c6440'; ctx.font = '10px sans-serif'; ctx.fillText('#' + (i + 1), b.x + 3, b.y + 12);
+      ctx.fillStyle = C.box; ctx.font = '10px sans-serif'; ctx.fillText('#' + (i + 1), b.x + 3, b.y + 12);
     });
     if (drag) {
-      ctx.strokeStyle = '#1f5fbf'; ctx.setLineDash([4, 3]); ctx.fillStyle = 'rgba(31,95,191,.08)';
+      ctx.strokeStyle = C.drag; ctx.setLineDash([4, 3]); ctx.fillStyle = C.dragFill;
       ctx.fillRect(drag.x, drag.y, drag.w, drag.h); ctx.strokeRect(drag.x, drag.y, drag.w, drag.h); ctx.setLineDash([]);
     }
   }

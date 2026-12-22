@@ -119,7 +119,7 @@ export function failureCardHTML(card, taskId) {
       <p><b>原因</b>：${esc(card.message || info.reason)}</p>
       ${ev ? `<p><b>证据</b>：<span class="pf-mono">${esc(ev)}</span></p>` : ''}
       ${card.stage ? `<p><b>失败阶段</b>：${esc(card.stage)}</p>` : ''}
-      ${exhausted ? '<p style="color:#8f1c13"><b>自动重试已用尽（3/3），已转人工。</b>请调参、回 02A 或转对话求助。</p>' : ''}
+      ${exhausted ? '<p style="color:var(--danger,#b42318)"><b>自动重试已用尽（3/3），已转人工。</b>请调参、回 02A 或转对话求助。</p>' : ''}
       ${info.kb.length ? `<p><b>知识库参考</b>：${info.kb.map(k => `<a href="#/knowledge?search=${encodeURIComponent(k[1])}">${esc(k[0])} ${esc(k[1])}</a>`).join(' · ')}</p>` : ''}
       <details style="margin-top:6px"><summary style="cursor:pointer;font-size:11px">协作过程（失败如何被处理）</summary>
         <div class="pf-mini" style="margin-top:5px;line-height:1.8">1 执行位判定失败 → 2 Orchestrator 归类（${esc(info.category)}）→ 3 按归类选择回退目标 → 4 重试计数 +1 → 5 耗尽转人工并给出 ≤4 个出路</div></details>

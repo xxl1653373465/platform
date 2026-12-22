@@ -4,6 +4,8 @@ import {mdToHtml, drawer} from '../ui.js';
 /* v3.27 P1：执行管道渲染器（独立模块，本页只负责喂事件，不碰渲染细节）。
    它不 import 任何页面模块，P3 的拖拽画布可以原样复用。 */
 import {mountPipeline} from '../flow-pipeline.js';
+/* v3.59：多模态附件 / 上下文环 / 轮次导航轨 / 写工具审批卡（独立模块） */
+import {mountChatEnhancements, msgAttachmentsHTML} from '../chat-enhancements.js';
 
 /* ── v3.27 P1 路线自动判定（用户 2026-12-10 裁定「按问题自动判断」）──────────
    两条路线并存，互不改写：
@@ -166,7 +168,7 @@ function msgHTML(m){
   const sandboxTag=(m.role!=='user'&&meta.sandbox)?`<span class="pf-pill warn" style="margin-left:4px;font-size:9.5px" title="沙箱模式：未真实调用 GridStar">沙箱</span>`:'';
   /* v3.22 #64 回复排版正规化：助手回复按 Markdown 渲染并把 [n]/(Mn) 升级为可点溯源徽章 */
   const bodyHtml=m.role==='user'
-    ? `<div class="body plain">${esc(m.content)}</div>`
+    ? `<div class="body plain">${esc(m.content)}</div>${msgAttachmentsHTML(meta.attachments)}`
     : `<div class="body md">${linkifyCitations(mdToHtml(m.content), srcs, mems)}</div>`;
   const senseHtml=m.role==='user'?'':senseStripHTML(metaToSense(meta));
   return `<div class="pf-msg ${m.role==='user'?'user':'assistant'}"${m.message_id?` data-mid="${esc(m.message_id)}"`:''}><div class="who"><span class="who-l">${m.role==='user'?'你':esc(m.agent||'OrchestratorAgent')}${modelTag}${routeTag}${sandboxTag}</span>${senseHtml}</div>${bodyHtml}${kbSrc}${memSrc}${meta.chips?.length?`<div class="pf-src">${meta.chips.map(c=>chip(c.label,c.status==='queued'?'info':'')).join('')}</div>`:''}${actionChipsHTML(m)}</div>`;
@@ -302,7 +304,7 @@ function createView(run, box, scroll, onDone){
     if(r.reasoning){ changed=true; v.syncReason(r); }
     if(r.acc){ changed=true; v.ensureBubble(); v.body.innerHTML=mdToHtml(r.acc); }
     else if(v.body){
-      v.body.innerHTML=r.stage?`<div class="pf-mini" style="color:#6c7a89">${esc(r.stage)}</div>`:'';
+      v.body.innerHTML=r.stage?`<div class="pf-mini" style="color:var(--muted,#6c7a89)">${esc(r.stage)}</div>`:'';
     }
     else if(r.stage && !r.reasoning){ const s=v.think.querySelector('.stage'); if(s) s.textContent=r.stage; }
     v.scroll(false, changed);
@@ -386,6 +388,8 @@ export default async function(q){
       </nav>
       <main class="chat-main">
         <div class="chat-box-wrap">
+          <div class="chat-drop-mask" id="chat-drop-mask" hidden>松开以添加附件（图片 / PDF / Office / 文本）</div>
+          <nav class="chat-turn-rail" id="chat-turn-rail" hidden aria-label="对话轮次导航"></nav>
           <div class="pf-chat" id="chat-box">${msgs.length>20?`<div class="chat-load-more" id="load-more">↑ 加载更早消息（还有 ${msgs.length-20} 条）</div>`:''}${msgs.slice(-20).map(msgHTML).join('')||'<div class="pf-empty">向编排 Agent 描述目标，例如"做导弹 Ma6 网格生成，Ma 6.0、攻角 0°，加密一档"。</div>'}</div>
           <button type="button" class="chat-jump-bottom" id="chat-jump-bottom" hidden title="回到底部并恢复自动跟随">↓ 回到底部</button>
         </div>
@@ -397,7 +401,11 @@ export default async function(q){
           </div>
           <!-- v3.27 P1 三重保险①：发送前就告诉用户这轮会走哪条路线、依据是什么 -->
           <div class="pipe-route" id="route-hint" hidden></div>
+          <div class="chat-approval-host" id="chat-approval-host" hidden></div>
+          <div class="chat-attach-bar" id="chat-attach-bar" hidden></div>
           <div class="chat-inputrow">
+            <button type="button" class="btn chat-attach-btn" id="chat-attach-btn" title="添加附件（也可拖拽或粘贴截图）">📎</button>
+            <input type="file" id="chat-file-input" multiple hidden accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.docx,.xlsx,.pptx,.md,.txt,.csv,.json,.yaml,.yml,.py,.js,.ts,.cpp,.h,.ini,.xml,.log">
             <textarea class="pf-textarea" id="chat-input" rows="2" placeholder="Enter 发送，Shift+Enter 换行"></textarea>
             <button type="button" class="btn danger" id="chat-stop" hidden title="中止当前流式回答与工具循环">■ 停止</button>
             <button class="btn primary" id="chat-send">发送</button>
@@ -414,6 +422,21 @@ export default async function(q){
               <input type="checkbox" id="sandbox-toggle"><span>沙箱</span></label>
             <label class="cfg-sandbox" title="默认关闭以获得 1~2 秒极速响应；开启后模型先深度思考再作答（适合复杂气动推理）">
               <input type="checkbox" id="thinking-toggle"><span>深度思考</span></label>
+            <label class="cfg-sandbox" title="开启后，智能体执行有副作用的写操作工具前会暂停并弹出参数审批卡，可在线修改参数后再放行">
+              <input type="checkbox" id="approval-toggle"><span>写审批</span></label>
+            <div class="ctx-ring-wrap" id="ctx-ring-wrap" tabindex="0" title="上下文窗口用量">
+              <svg viewBox="0 0 36 36" width="22" height="22" aria-hidden="true">
+                <circle class="ctx-ring-track" cx="18" cy="18" r="15.5" fill="none" stroke-width="4"></circle>
+                <circle class="ctx-ring-arc" id="ctx-ring-arc" cx="18" cy="18" r="15.5" fill="none" stroke-width="4" stroke-linecap="round" stroke-dasharray="97.39" stroke-dashoffset="97.39" transform="rotate(-90 18 18)"></circle>
+              </svg>
+              <div class="ctx-ring-pop">
+                <div><b>上下文用量</b> <span id="ctx-ring-pct">—</span></div>
+                <div class="rp-row"><span>窗口上限</span><b id="ctx-ring-max">—</b></div>
+                <div class="rp-row"><span>已用（估算）</span><b id="ctx-ring-used">—</b></div>
+                <div class="rp-row"><span>剩余</span><b id="ctx-ring-left">—</b></div>
+                <div class="rp-bar"><i id="ctx-ring-bar" style="width:0"></i></div>
+              </div>
+            </div>
           </div>
         </div>
         ${cur?`<div class="chat-task-strip"><span class="pf-mini">当前任务</span>${statusChip(cur.status)}<span class="pf-mini">${esc(cur.title)}</span><div class="pf-progress" style="flex:1;max-width:120px"><i style="width:${cur.progress||0}%"></i></div><a class="btn tiny" href="#/mesh?task=${cur.task_id}">打开</a></div>`:''}
@@ -791,6 +814,9 @@ export default async function(q){
           }else if(ev.type==='tool_call'){
             run.sense=run.sense||{skills:[],kb:0,mem:0,tools:0,toolsLabel:'调用工具'};
             run.sense.tools++;
+          }else if(ev.type==='tool_approval_required'){
+            if(enh) enh.enqueueApproval(run.sid, ev);
+            run.stage=`等待确认写操作工具：${ev.name||'tool'}`;
           }else if(ev.type==='done'){
             if(ev.stop_reason==='already_done'){ alreadyDone=true; continue; }
             run.final=ev;
@@ -841,23 +867,36 @@ export default async function(q){
       endRun(run, alreadyDone && !run.acc && !run.events.length);
     };
 
-    // 记忆「深度思考」开关（默认关闭，获得极速响应）
+    // 挂载多模态附件 / 上下文环 / 轮次导航轨 / 写工具审批卡
+    const enh=mountChatEnhancements({
+      root, box,
+      getSid: ()=>sid,
+      getModelId: ()=>root.querySelector('#model-select')?.value||'',
+    });
+
+    // 记忆「深度思考」与「写审批」开关（默认关闭）
     const thinkChk=root.querySelector('#thinking-toggle');
     if(thinkChk){
       try{ thinkChk.checked=localStorage.getItem('cfd_enable_thinking')==='1'; }catch{}
       thinkChk.addEventListener('change',()=>{ try{ localStorage.setItem('cfd_enable_thinking', thinkChk.checked?'1':'0'); }catch{} });
     }
-    const sendAgent=async(content,{session,agent_id,agentName,model_id,sandbox,enable_thinking})=>{
+    const apprChk=root.querySelector('#approval-toggle');
+    if(apprChk){
+      // P0-5：写审批默认开启。未显式关闭（值为 '0'）时一律勾选，避免静默放开写操作。
+      try{ apprChk.checked=localStorage.getItem('cfd_write_approval')!=='0'; }catch{ apprChk.checked=true; }
+      apprChk.addEventListener('change',()=>{ try{ localStorage.setItem('cfd_write_approval', apprChk.checked?'1':'0'); }catch{} });
+    }
+    const sendAgent=async(content,{session,agent_id,agentName,model_id,sandbox,enable_thinking,attachments,require_write_approval})=>{
       const run=startRun(session,'agent',agentName,sandbox);
       run.question=content;
-      const v=createView(run,box,scroll,(r)=>{ setSendIdle(); finishRun(r); });
+      const v=createView(run,box,scroll,(r)=>{ setSendIdle(); finishRun(r); enh.refreshContextUsage(); enh.refreshTurnRail(); });
       _attached.push(v);
       try{
         const r=await fetch(API+'/agent/run',{method:'POST',
           headers:{'Content-Type':'application/json','Accept':'text/event-stream'},
           credentials:'same-origin',
           signal:run.ctrl.signal,
-          body:JSON.stringify({session_id:session,message:content,agent_id,model_id,sandbox,enable_thinking:!!enable_thinking})});
+          body:JSON.stringify({session_id:session,message:content,agent_id,model_id,sandbox,enable_thinking:!!enable_thinking,attachments:attachments||[],require_write_approval:!!require_write_approval})});
         if(!r.ok||!r.body) throw new Error('智能体通道不可用（HTTP '+r.status+'）');
         await consumeAgentSSE(run, r);
       }catch(e){ if(!run.aborted && e?.name!=='AbortError') run.errText=e.message; }
@@ -867,7 +906,12 @@ export default async function(q){
 
     const send=async()=>{
       if(sending) return; // 流式期间禁止重复发送，避免两条流交错写同一个气泡
-      const input=root.querySelector('#chat-input'); const content=input.value.trim(); if(!content) return;
+      const input=root.querySelector('#chat-input');
+      const rawContent=input.value.trim();
+      const attIds=enh.getPendingIds();
+      const attMetas=enh.getPendingMetas();
+      if(!rawContent && !attIds.length) return;
+      const content=rawContent || ('请查看并分析附件：'+attMetas.slice(0,3).map(a=>a.name).join('、'));
       // v3.49 问题1：本会话已有进行中的流（可能由别的页签发起）→ 不重复发起
       if(sid&&_runs.get(sid)?.status==='running'){ toast('本轮仍在执行中，请稍候','warn'); return; }
       const sel=root.querySelector('#agent-select');
@@ -884,6 +928,7 @@ export default async function(q){
       const decision=pickRoute(content,toolNames,routeMode);
       const sandbox=!!root.querySelector('#sandbox-toggle')?.checked;
       const enable_thinking=!!root.querySelector('#thinking-toggle')?.checked;
+      const require_write_approval=!!root.querySelector('#approval-toggle')?.checked;
       setSendBusy();
       let session=sid;
       try{
@@ -893,19 +938,21 @@ export default async function(q){
           sessions.items.unshift({session_id:session,title:content.slice(0,20),status:'running',updated_at:new Date().toISOString()});
           resetPager('sess'); renderSessList(); }
         input.value='';
+        enh.clearPending();
         box.querySelector('.pf-empty')?.remove();
-        box.insertAdjacentHTML('beforeend',msgHTML({role:'user',content}));
+        box.insertAdjacentHTML('beforeend',msgHTML({role:'user',content,meta:attMetas.length?{attachments:attMetas}:{}}));
+        enh.refreshTurnRail();
         scroll(true);
         hideRouteHint();
         // v3.27 P1：智能体路线走独立分支，下面的 RAG 逻辑完全不受影响
         if(decision.route==='agent'){
-          await sendAgent(content,{session,agent_id,agentName,model_id,sandbox,enable_thinking});
+          await sendAgent(content,{session,agent_id,agentName,model_id,sandbox,enable_thinking,attachments:attIds,require_write_approval});
           return;
         }
         // v3.49 问题1：RAG 流式也登记到 _runs，切走再切回可重挂（createView 统一渲染）
         const run=startRun(session,'rag',agentName,false);
         run.question=content;
-        const v=createView(run,box,scroll,(r)=>{ setSendIdle(); finishRun(r); });
+        const v=createView(run,box,scroll,(r)=>{ setSendIdle(); finishRun(r); enh.refreshContextUsage(); enh.refreshTurnRail(); });
         _attached.push(v);
         // 流中断 / 兜底请求失败也必须 endRun（对齐 sendAgent 的写法）：
         // 否则 run 以 running 永留 _runs，永久拦截本会话新发送，切回时按钮卡在「生成中」。
@@ -914,12 +961,12 @@ export default async function(q){
         try{ r=await fetch(API+'/chat/sessions/'+encodeURIComponent(session)+'/messages/stream',
             {method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',
              signal:run.ctrl.signal,
-             body:JSON.stringify({content,agent,agent_id,model_id,enable_thinking})}); }
+             body:JSON.stringify({content,agent,agent_id,model_id,enable_thinking,attachments:attIds})}); }
         catch(netErr){ if(run.aborted || netErr?.name==='AbortError') throw netErr; r=null; }
         if(!r||!r.ok||!r.body){
           // 兜底：退回非流式（老端点一行没改，随时可用）
           run.stage='流式不可用，改用整段返回…'; _notify(run);
-          const d=await post('/chat/sessions/'+encodeURIComponent(session)+'/messages',{content,agent,agent_id,model_id,enable_thinking});
+          const d=await post('/chat/sessions/'+encodeURIComponent(session)+'/messages',{content,agent,agent_id,model_id,enable_thinking,attachments:attIds});
           run.final=d; run.acc=d.message?.content||'';
         }else{
           const reader=r.body.getReader(), dec=new TextDecoder(); let buf='';

@@ -109,12 +109,14 @@ class PlanNode:
     """任务树节点。"""
 
     def __init__(self, node_id: str, title: str, status: str = STATUS_PENDING,
-                 depth: int = 0, note: str = ""):
+                 depth: int = 0, note: str = "", acceptance: str = ""):
         self.id = node_id
         self.title = title
         self.status = status
         self.depth = depth
         self.note = note
+        # P1-2：可选验收标准，供终局评审核对（"面网格最小角>10°"等）
+        self.acceptance = acceptance
         self.children: list["PlanNode"] = []
         self.parent: Optional["PlanNode"] = None
         self.created_at = datetime.now().isoformat()
@@ -210,6 +212,7 @@ class PlanNode:
         return {
             "id": self.id, "title": self.title, "status": self.status,
             "depth": self.depth, "note": self.note,
+            "acceptance": self.acceptance,
             "tone": STATUS_TONE.get(self.status, "info"),
             "label": STATUS_LABELS.get(self.status, self.status),
             "children": [c.to_dict() for c in self.children],
@@ -235,6 +238,9 @@ class HierarchicalPlanner:
         self.session_id = session_id
         self.max_depth = max(2, int(max_depth or 3))   # 至少计划+阶段两层
         self.plan: Optional[PlanNode] = None
+        # P1-3：计划绑定创建它的 run 与用户诉求，跨任务时重建而非沿用
+        self.run_id: str = ""
+        self.user_text: str = ""
         self._load()
 
     # ---------------------------------------------------------- 持久化（SQLite）
@@ -245,6 +251,8 @@ class HierarchicalPlanner:
                 data = json.loads(row["plan_json"])
                 if data:
                     self.plan = self._from_dict(data)
+                    self.run_id = row.get("run_id") or ""
+                    self.user_text = row.get("user_text") or ""
         except Exception as exc:
             logger.warning("计划加载失败：%s", exc)
 
@@ -253,7 +261,8 @@ class HierarchicalPlanner:
             payload = json.dumps(self.plan.to_dict(), ensure_ascii=False) if self.plan else None
             title = self.plan.title if self.plan else ""
             done, total = self.plan.progress() if self.plan else (0, 0)
-            agent_repo.upsert_plan(self.session_id, payload, title, done, total)
+            agent_repo.upsert_plan(self.session_id, payload, title, done, total,
+                                   self.run_id, self.user_text)
         except Exception as exc:
             logger.warning("计划保存失败：%s", exc)
 
@@ -261,7 +270,8 @@ class HierarchicalPlanner:
     def _from_dict(data: dict, parent: Optional[PlanNode] = None) -> PlanNode:
         node = PlanNode(node_id=data.get("id", ""), title=data.get("title", ""),
                         status=data.get("status", STATUS_PENDING),
-                        depth=data.get("depth", 0), note=data.get("note", ""))
+                        depth=data.get("depth", 0), note=data.get("note", ""),
+                        acceptance=data.get("acceptance", "") or "")
         node.parent = parent
         node.started_at = data.get("started_at")
         node.completed_at = data.get("completed_at")
@@ -291,7 +301,8 @@ class HierarchicalPlanner:
             st = want if want in STATUSES else STATUS_PENDING
             node = PlanNode(node_id=item.get("id") or str(uuid.uuid4())[:8],
                             title=item.get("title", ""),
-                            status=st, note=item.get("note", ""))
+                            status=st, note=item.get("note", ""),
+                            acceptance=str(item.get("acceptance") or "")[:500])
             if st == STATUS_IN_PROGRESS:
                 node.started_at = node.created_at
             elif st in (STATUS_DONE, STATUS_FAILED, STATUS_SKIPPED):
@@ -330,6 +341,49 @@ class HierarchicalPlanner:
             return msg + "。后续推进只用 update_node_status，不要重复调用 update_plan。"
 
         return self._merge_plan(cand, dropped)
+
+    def reset_for_new_task(self, run_id: str, user_text: str) -> None:
+        """P1-3：归档旧计划并清空内存，供新一轮任务重建。
+
+        由主循环在新用户消息被判定为「与当前计划无关的新任务」时调用。
+        """
+        try:
+            agent_repo.archive_plan(self.session_id)
+        except Exception as exc:
+            logger.warning("归档旧计划失败：%s", exc)
+        self.plan = None
+        self.run_id = run_id or ""
+        self.user_text = (user_text or "")[:500]
+
+    def bind_run(self, run_id: str, user_text: str) -> None:
+        """把当前任务绑定到本次 run（首次建计划前调用）。"""
+        if not self.run_id:
+            self.run_id = run_id or ""
+            self.user_text = (user_text or "")[:500]
+
+    def reopen_completed_for_acceptance(self) -> bool:
+        """P1-审查 M1：终局验收未通过时，把最近完成的叶子退回 in_progress，
+        使 is_complete() 变 False、驱动 auto_continue 真正继续而非直接收尾。
+        这是验收层的显式回滚，绕过 done 终态（模型自身仍不得 done→in_progress）。
+        """
+        if self.plan is None:
+            return False
+
+        def last_done(n):
+            if n.status == STATUS_DONE and not n.children:
+                return n
+            for c in n.children:
+                got = last_done(c)
+                if got is not None:
+                    return got
+            return None
+
+        target = last_done(self.plan)
+        if target is None:
+            return False
+        target.status = STATUS_IN_PROGRESS
+        self._save()
+        return True
 
     # ---------------------------------------------------------- 幂等合并
     @staticmethod
@@ -395,6 +449,8 @@ class HierarchicalPlanner:
             ok.id = nk.id or ok.id        # 采纳新 id，模型后续 update_node_status 才对得上
             if nk.note:
                 ok.note = nk.note
+            if nk.acceptance:
+                ok.acceptance = nk.acceptance
             self._coerce_status(ok, nk.status)
             k, a, r = self._merge_children(ok, nk)
             kept += 1 + k
@@ -420,6 +476,19 @@ class HierarchicalPlanner:
     def _merge_plan(self, cand: PlanNode, dropped: int) -> str:
         old = self.plan
         assert old is not None      # 调用方已保证存在旧计划
+        # P1-3：plan_id 变化 = 新任务，按新计划重建，不继承旧任务的已完成节点。
+        # 原实现按标题/id 合并会混入上一个任务的进度，并保留已成旧节点。
+        if self._norm(old.id) != self._norm(cand.id):
+            # L4：与首次建树一致，含子节点的阶段初始化为 in_progress，
+            # 避免重建后阶段停留在 pending 多耗一轮才推进。
+            for phase in cand.children:
+                if phase.children:
+                    phase.status = STATUS_IN_PROGRESS
+            self.plan = cand
+            self._save()
+            done, total = cand.progress()
+            return (f"检测到新计划 id（{cand.title}），已按新任务重建，"
+                    f"进度 {done}/{total}。旧任务计划已归档。")
         if self._sig(old) == self._sig(cand):
             done, total = old.progress()
             return (f"计划已存在且结构未变：{old.title}，进度 {done}/{total}。"
@@ -459,6 +528,15 @@ class HierarchicalPlanner:
             node.note = note
         if node.status == new_status:
             return f"节点「{node.title}」已经是{STATUS_LABELS.get(new_status, new_status)}状态"
+        # P1-3：父子一致性——父节点不得越过未完成子节点直接标完成/跳过。
+        if (node.children and new_status in (STATUS_DONE, STATUS_SKIPPED)):
+            unfinished = [c.title for c in node.children
+                          if c.status not in (STATUS_DONE, STATUS_SKIPPED)]
+            if unfinished:
+                return (f"Error: 节点「{node.title}」仍有 {len(unfinished)} 个未完成子节点"
+                        f"（{('、'.join(unfinished[:5]))}），不能标记为"
+                        f"{STATUS_LABELS.get(new_status, new_status)}。"
+                        "请先完成或跳过全部子节点；父节点会自动推进。")
         # 宽容处理：pending 直接跳终态时自动补一次 in_progress，
         # 免得模型因状态机过严白白多一轮往返。
         if node.status == STATUS_PENDING and new_status in (STATUS_DONE, STATUS_FAILED):

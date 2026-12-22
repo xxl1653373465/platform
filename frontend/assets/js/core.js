@@ -17,12 +17,14 @@ export const pages = [
   {id:'defect', no:'02A', name:'脏几何处理', group:'run', desc:'缺陷识别 · 自动修复 · 人工确认'},
   {id:'mesh', no:'02', name:'网格生成', group:'run', desc:'分部件识别 · 8 阶段生成 · CGNS'},
   {id:'chat', no:'03', name:'智能问答', group:'run', desc:'多智能体编排 · 知识问答'},
+  {id:'datasets', no:'04A', name:'数据集管理', group:'data', desc:'业务领域树 · .pgd 转换 · GridStar 标注'},
+  {id:'small-models', no:'04B', name:'小模型管理', group:'data', desc:'Pointcept 训练 · 模型启停 · 推理实例'},
   {id:'knowledge', no:'05', name:'知识库', group:'know', desc:'文档向量 · 知识图谱 · 待审'},
   {id:'memory', no:'06', name:'记忆', group:'know', desc:'参数基线 · 经验沉淀 · 台账'},
   {id:'tools', no:'07', name:'工具与服务', group:'know', desc:'MCP · Skill · 模型 · 智能体'},
   {id:'governance', no:'09', name:'用户管理', group:'know', desc:'权限矩阵 · 运行监控'},
 ];
-export const groups = [{id:'run',label:'运行'},{id:'know',label:'知识与服务'}];
+export const groups = [{id:'run',label:'运行'},{id:'data',label:'数据与训练'},{id:'know',label:'知识与服务'}];
 
 export function esc(v){ return String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 export function parseTags(v){
@@ -84,10 +86,41 @@ export async function api(path, opts={}){
     if(timer) clearTimeout(timer);
   }
 }
-export const get=(p)=>api(p);
-export const post=(p,b)=>api(p,{method:'POST',body:JSON.stringify(b||{})});
-export const patch=(p,b)=>api(p,{method:'PATCH',body:JSON.stringify(b||{})});
-export const del=(p)=>api(p,{method:'DELETE'});
+// 短时 GET 响应缓存 + 并发请求去重：
+// 同一页面切换/mountFlowBar 重复请求（如 /flow/context、/services）直接命中，
+// 任意写操作（POST/PATCH/DELETE）或 SSE 状态变更事件都会立即清空缓存，保证数据强一致。
+const _getCache = new Map();     // path -> { ts, data }
+const _getInflight = new Map();  // path -> Promise
+const GET_CACHE_TTL_MS = 3000;
+export function clearGetCache(prefix = '') {
+  if (!prefix) { _getCache.clear(); return; }
+  for (const k of [..._getCache.keys()]) {
+    if (k.startsWith(prefix)) _getCache.delete(k);
+  }
+}
+
+export const get=(p, opts={})=>{
+  const fresh = !!opts.fresh;
+  if(!fresh){
+    const hit = _getCache.get(p);
+    if(hit && (Date.now() - hit.ts) < GET_CACHE_TTL_MS){
+      return Promise.resolve(hit.data);
+    }
+    const inflight = _getInflight.get(p);
+    if(inflight) return inflight;
+  }
+  const req = api(p, opts).then(data=>{
+    _getCache.set(p, {ts: Date.now(), data});
+    return data;
+  }).finally(()=>{
+    _getInflight.delete(p);
+  });
+  _getInflight.set(p, req);
+  return req;
+};
+export const post=(p,b)=>{ clearGetCache(); return api(p,{method:'POST',body:JSON.stringify(b||{})}); };
+export const patch=(p,b)=>{ clearGetCache(); return api(p,{method:'PATCH',body:JSON.stringify(b||{})}); };
+export const del=(p)=>{ clearGetCache(); return api(p,{method:'DELETE'}); };
 
 /* toast 默认安全：msg 常是 e.message（后端错误会回显用户输入/LLM 内容），
    直接 innerHTML 是注入面。先解析再按白名单重建：只保留无属性的 b/br/i/em/strong
@@ -159,7 +192,7 @@ export function capturePrompt(c){
     <div class="pf-kicker">对话沉淀判定 · ${esc(c.judged_by||'agent')}</div>
     <h3>${esc(c.title||'对话沉淀')}</h3>
     <div class="pf-sub">${esc(c.summary||'')}</div>
-    <div class="pf-sec" style="margin:12px 0;background:#f8fbff"><b>判定理由</b><div class="pf-sub" style="margin-top:4px">${esc(c.rule||'')}</div>
+    <div class="pf-sec" style="margin:12px 0;background:var(--panel,#f8fbff)"><b>判定理由</b><div class="pf-sub" style="margin-top:4px">${esc(c.rule||'')}</div>
     <div style="margin-top:8px">${chip('去向：'+target, c.type==='memory'?'info':'ok')} ${chip('scope：'+(c.scope||'全平台'))}</div></div>
     <div class="pf-mini">已自动转入待审批，无需手动操作。</div>
   </div></div>`;
@@ -168,39 +201,64 @@ export function capturePrompt(c){
   _captureTimer=setTimeout(()=>{ root.innerHTML=''; _captureTimer=null; },5000);
 }
 
-export function shell(){
+let _shellBuilt = false;
+let _shellUserKey = '';
+export function shell(force=false){
   const rid = currentRoute().page;
   const p = pages.find(x=>x.id===rid) || (rid==='index'?{no:'00',name:'平台导航',group:'run'}:null);
   const connected = state.services.filter(s=>s.status==='connected').length;
+  const integrated = state.services.filter(s=>s.integrated).length;
   const user = state.me||{name:'—',role_label:'—',role:'viewer',location:''};
-  document.getElementById('sidebar').innerHTML = `
-    <a class="brand" href="#/index"><div class="brand-mark">CFD</div><div><div class="brand-name">CFD 网格平台</div><div class="brand-sub">流体仿真智能体平台</div></div></a>
-    <nav class="nav">${groups.map(g=>{
-      const ps=pages.filter(x=>x.group===g.id);
-      return `<div class="nav-label">${g.label}<span class="nl-n">${ps.length}</span></div>`+ps.map(x=>
-        `<a class="nav-item ${x.id===rid?'active':''}" data-nav="${x.id}" href="#/${x.id}"><span class="nav-num">${x.no}</span><span class="nav-txt">${esc(x.name)}<em>${esc(x.desc.split(' · ')[0])}</em></span></a>`).join('');
-    }).join('')}</nav>
-    <div class="side-foot"><div class="sf-brand"><span class="dot live"></span><b>Aero Intelligence</b></div><div class="sf-ver">流体仿真协同引擎</div></div>`;
-  /* v3.19 精简页头：页面大标题直接放顶栏（原「CFD 网格平台 / 运行 / 工作台」
-     面包屑 + 页内 31px 大标题 + kicker + 长说明共占 ~150px，现只留一行）。
-     页内 page-head 由 compactPageHead() 统一剥离标题块，只保留操作 chips/按钮。 */
-  document.getElementById('topbar').innerHTML = `
-    <div class="crumb top-title">${p?.no?`<span class="top-no">${esc(p.no)}</span>`:''}<b>${esc(p?.name||'平台导航')}</b>${p?.desc?`<span class="top-desc">${esc(p.desc)}</span>`:''}</div>
-    <div class="top-actions">
-      <button type="button" class="top-pill copilot-btn" id="open-copilot" title="随时呼出全局 AI 副驾驶 (Ctrl+K)">✦ AI 副驾驶 <kbd>Ctrl K</kbd></button>
-      <a class="top-pill ${connected?'ok':'warn'}" href="#/tools"><span class="dot ${connected?'ok':'warn'}"></span><span>服务 ${connected}/${state.services.filter(s=>s.integrated).length}</span></a>
-      <a class="top-pill approval" href="#/knowledge?tab=pending" title="模块内待审">${icon('alert',13)}<span>待审 <b id="top-pending">${state.pending||0}</b></span></a>
-      <button type="button" class="top-pill theme-btn" id="toggle-theme" title="切换浅色 / 深色工程蓝图主题">${document.documentElement.dataset.theme==='dark'?'☀':'☾'}</button>
-      <div class="user-switch"><span class="us-av">${esc((user.name||'U').slice(0,1))}</span><span class="us-meta"><b>${esc(user.name)}</b><span>${esc(user.role_label)}${user.location?' · '+esc(user.location):''}</span></span>
-        ${user.switch_allowed?`<select id="user-switch" aria-label="切换当前用户">${state.users.map(u=>`<option value="${esc(u.user_id)}" ${u.user_id===user.user_id?'selected':''}>${esc(u.name)} · ${esc(roleLabel(u.role))}</option>`).join('')}</select>`:'<span class="pf-mini" style="margin-left:6px">身份切换需管理员</span>'}</div>
-      <a class="btn tiny nav-home" href="#/index">导航</a>
-    </div>`;
-  const cpBtn=document.getElementById('open-copilot');
-  if(cpBtn) cpBtn.onclick=()=>emit('cfd-copilot-open',{});
-  const thBtn=document.getElementById('toggle-theme');
-  if(thBtn) thBtn.onclick=toggleTheme;
-  const sel=document.getElementById('user-switch');
-  if(sel) sel.onchange=async e=>{ await post('/users/switch',{user_id:e.target.value}); toast('身份已切换，全站权限即时生效','ok'); await bootstrapAuth(); render(); };
+  const userKey = `${user.user_id||''}|${user.role||''}|${state.users.length}|${!!user.switch_allowed}`;
+
+  const sb = document.getElementById('sidebar');
+  const tb = document.getElementById('topbar');
+
+  // 仅首次或用户身份切换时构建侧栏/顶栏骨架；日常点菜单只原地切换高亮与标题，避免整栏 DOM 重建抖动
+  if(!_shellBuilt || force || _shellUserKey !== userKey || !sb.querySelector('.nav')){
+    _shellBuilt = true;
+    _shellUserKey = userKey;
+    sb.innerHTML = `
+      <a class="brand" href="#/index"><div class="brand-mark">CFD</div><div><div class="brand-name">CFD 网格平台</div><div class="brand-sub">流体仿真智能体平台</div></div></a>
+      <nav class="nav">${groups.map(g=>{
+        const ps=pages.filter(x=>x.group===g.id);
+        return `<div class="nav-label">${g.label}<span class="nl-n">${ps.length}</span></div>`+ps.map(x=>
+          `<a class="nav-item ${x.id===rid?'active':''}" data-nav="${x.id}" href="#/${x.id}"><span class="nav-num">${x.no}</span><span class="nav-txt">${esc(x.name)}<em>${esc(x.desc.split(' · ')[0])}</em></span></a>`).join('');
+      }).join('')}</nav>
+      <div class="side-foot"><div class="sf-brand"><span class="dot live"></span><b>Aero Intelligence</b></div><div class="sf-ver">流体仿真协同引擎</div></div>`;
+    tb.innerHTML = `
+      <div class="nav-progress" id="nav-progress"></div>
+      <div class="crumb top-title" id="top-crumb">${p?.no?`<span class="top-no">${esc(p.no)}</span>`:''}<b>${esc(p?.name||'平台导航')}</b></div>
+      <div class="top-actions">
+        <button type="button" class="top-pill copilot-btn" id="open-copilot" title="随时呼出全局 AI 副驾驶 (Ctrl+K)">✦ AI 副驾驶 <kbd>Ctrl K</kbd></button>
+        <a class="top-pill ${connected?'ok':'warn'}" id="top-svc-pill" href="#/tools"><span class="dot ${connected?'ok':'warn'}"></span><span>服务 ${connected}/${integrated}</span></a>
+        <a class="top-pill approval" href="#/knowledge?tab=pending" title="模块内待审">${icon('alert',13)}<span>待审 <b id="top-pending">${state.pending||0}</b></span></a>
+        <button type="button" class="top-pill theme-btn" id="toggle-theme" title="切换浅色 / 深色工程蓝图主题">${document.documentElement.dataset.theme==='dark'?'☀':'☾'}</button>
+        <div class="user-switch"><span class="us-av">${esc((user.name||'U').slice(0,1))}</span><span class="us-meta"><b>${esc(user.name)}</b><span>${esc(user.role_label)}${user.location?' · '+esc(user.location):''}</span></span>
+          ${user.switch_allowed?`<select id="user-switch" aria-label="切换当前用户">${state.users.map(u=>`<option value="${esc(u.user_id)}" ${u.user_id===user.user_id?'selected':''}>${esc(u.name)} · ${esc(roleLabel(u.role))}</option>`).join('')}</select>`:'<span class="pf-mini" style="margin-left:6px">身份切换需管理员</span>'}</div>
+        <a class="btn tiny nav-home" href="#/index">导航</a>
+      </div>`;
+    const cpBtn=document.getElementById('open-copilot');
+    if(cpBtn) cpBtn.onclick=()=>emit('cfd-copilot-open',{});
+    const thBtn=document.getElementById('toggle-theme');
+    if(thBtn) thBtn.onclick=toggleTheme;
+    const sel=document.getElementById('user-switch');
+    if(sel) sel.onchange=async e=>{ await post('/users/switch',{user_id:e.target.value}); toast('身份已切换，全站权限即时生效','ok'); await bootstrapAuth(); shell(true); render(); };
+    return;
+  }
+
+  // 快速增量更新：只改侧栏 active、顶栏标题与服务/待审状态
+  sb.querySelectorAll('.nav-item[data-nav]').forEach(a=>a.classList.toggle('active', a.dataset.nav===rid));
+  const crumb = document.getElementById('top-crumb');
+  if(crumb) crumb.innerHTML = `${p?.no?`<span class="top-no">${esc(p.no)}</span>`:''}<b>${esc(p?.name||'平台导航')}</b>`;
+  const sp = document.getElementById('top-svc-pill');
+  if(sp){
+    sp.classList.toggle('ok', !!connected); sp.classList.toggle('warn', !connected);
+    const dot = sp.querySelector('.dot'); if(dot){ dot.classList.toggle('ok', !!connected); dot.classList.toggle('warn', !connected); }
+    const txt = sp.querySelector('span:last-child'); if(txt) txt.textContent = `服务 ${connected}/${integrated}`;
+  }
+  const pend = document.getElementById('top-pending');
+  if(pend) pend.textContent = state.pending||0;
 }
 export function can(action){ return !!(state.me && state.me.permissions && state.me.permissions[action]); }
 /* 待审项是否「我提交的」。审批权（*_approve）只给管理员/专家，但工程师自己
@@ -244,9 +302,8 @@ let registry={};
 export function registerPage(id,fn){ registry[id]=fn; }
 
 /* 局部重渲染：只重建当前页，保留会话/事件流，避免 location.reload 打断 SSE。 */
-let _rendering=false;
 export async function rerender(){
-  if(_rendering){ _renderPending=true; return; }
+  clearGetCache();
   await render();
 }
 export function go(page, q={}){
@@ -323,6 +380,7 @@ export function initSSE(){
         // 补发可能重复：按 seq 去重
         if(d.seq && state.events.some(x=>x.seq===d.seq)) return;
         state.events.push(d); if(state.events.length>400) state.events.shift();
+        clearGetCache();
         emit('cfd-event',d);
         if(d.event_type==='capture.judged'){
           const p=d.payload||{}; const age=Date.now()-new Date(d.occurred_at||Date.now()).getTime();
@@ -462,40 +520,46 @@ export function mountListPagers(root){
   });
 }
 
-// 渲染期间（页面工厂 await 时）再次导航不能静默丢弃：记一个待渲染标记，
-// 本轮结束后补偿渲染一次，否则地址栏是新页、视图停在旧页。
-let _renderPending=false;
+// 单调递增导航序号：快速连点菜单时立即切到最新目标页、丢弃过期旧页结果，不再被慢请求阻塞排队。
+let _navSeq = 0;
+function setNavLoading(on){
+  const bar = document.getElementById('nav-progress');
+  if(!bar) return;
+  if(on){
+    bar.classList.remove('done');
+    bar.classList.add('loading');
+  }else{
+    bar.classList.remove('loading');
+    bar.classList.add('done');
+    setTimeout(()=>bar.classList.remove('done'), 260);
+  }
+}
+
 export async function render(){
-  if(_rendering){ _renderPending=true; return; }
-  _rendering=true;
+  const seq = ++_navSeq;
   // 离开上一页前执行清理（定时器 / 事件订阅 / 残留弹窗），避免泄漏与遮罩滞留
   _cleanup.forEach(f=>{try{f()}catch{}}); _cleanup=[];
   const modalRoot=document.getElementById('modals'); if(modalRoot) modalRoot.innerHTML='';
-  const targetHash=location.hash;
   const {page,q}=currentRoute();
   shell();
+  setNavLoading(true);
   const view=document.getElementById('view');
-  // v3.49 问题2：不再先清空成「加载中」——保留旧内容直到新页 html 就绪后一次性替换，
-  // 消除切换会话 / 记忆 scope / 流程条步骤时的整页闪烁。仅首次（空视图）显示加载占位。
+  // 首次空白时显示骨架屏；切页时保留旧页但加上轻柔加载态 + 顶部细进度条，给出 0ms 点击反馈
   if(!view.innerHTML.trim() || view.innerHTML.includes('加载中…')) view.innerHTML=skeletonHTML();
+  else view.classList.add('pf-view-loading');
   try{
     const fn=registry[page];
     if(!fn){ view.innerHTML='<div class="pf-empty">页面不存在 · <a href="#/index">返回导航</a></div>'; return; }
     const mod=await fn(q);
-    // await 期间用户可能又导航了（含同页切换不同 query，如 #/chat?session=A→B→A）：
-    // 本结果已过期，丢弃交给补偿渲染，避免旧会话的空白视图覆盖最新选中的会话。
-    if(location.hash!==targetHash) return;
+    if(seq !== _navSeq) return;
     view.innerHTML=mod.html;
+    view.classList.remove('pf-view-loading');
     compactPageHead(view); // v3.19：页内大标题/kicker/说明统一剥离，标题只在顶栏出现一次
     if(mod.mount) await mod.mount(view,q);
+    if(seq !== _navSeq) return;
     mountListPagers(view); // v3.19：声明式分页（data-plist 容器），mount 后统一接管
     if(mod.tab) activateTab(view,mod.tab);
-    await mountFlowBar(view,page,q);
-    /* 页签切换：保留其余 query（task/lib/session），不再丢失上下文。
-       注意必须用 currentRoute() 实时读 URL，而不是闭包里的 q ——
-       页面内动作（如新建任务后 openTask）会用 replaceState 写入新的 task=，
-       若这里仍拿渲染时的旧 q 覆盖，就会把刚写入的上下文抹掉，
-       表现为「提交任务后跳进度页，任务 ID 丢失、进度停在旧任务」。 */
+    /* 页签切换：保留其余 query（task/lib/session），不再丢失上下文。 */
     view.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{
       activateTab(view,b.dataset.tab);
       const live=currentRoute();
@@ -508,12 +572,15 @@ export async function render(){
     view.scrollTop=0;
     const main=document.querySelector('.main'); if(main) main.scrollTop=0;
   }catch(e){
-    view.innerHTML=`<div class="pf-empty" style="border-color:#f1c4be;background:#fff7f6;color:#9b2c20">
+    if(seq !== _navSeq) return;
+    view.innerHTML=`<div class="pf-empty" style="border-color:var(--danger,#f1c4be);background:var(--danger-soft,#fff7f6);color:var(--danger,#b42318)">
       <b>页面加载失败</b><div style="margin-top:6px">${esc(e.message)}</div><div class="pf-mini" style="margin-top:4px">${esc(e.code||'')}</div>
       <div class="pf-actions" style="justify-content:center"><button class="btn tiny" onclick="location.reload()">重新加载</button></div></div>`;
   }finally{
-    _rendering=false;
-    if(_renderPending){ _renderPending=false; render(); }
+    if(seq === _navSeq){
+      view.classList.remove('pf-view-loading');
+      setNavLoading(false);
+    }
   }
 }
 

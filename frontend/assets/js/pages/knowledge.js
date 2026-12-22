@@ -31,7 +31,14 @@ function groupHead(title,sub,btn){
 
 export default async function(q){
   const active=q.tab||'libraries';
-  const [cats,libs,pending,stats]=await Promise.all([get('/knowledge/categories'),get('/knowledge/libraries'),get('/approvals?module=knowledge&status=pending'),get('/approvals/stats')]);
+  const [cats,libs,pending,stats,taxRes,pickerRes]=await Promise.all([
+    get('/knowledge/categories'),
+    get('/knowledge/libraries'),
+    get('/approvals?module=knowledge&status=pending'),
+    get('/approvals/stats'),
+    get('/taxonomy/tags?tree=0').catch(()=>({items:[]})),
+    get('/taxonomy/picker').catch(()=>({facets:[]})),
+  ]);
   /* v3.21：条目不再在进页面时预取 —— 条目已改到「查看详情」弹窗里按需加载，
      进页面只拉库清单，首屏更快。图谱页「从选中库条目抽取」也改成弹窗里现选现取。
      #/knowledge?lib=xxx 深链仍然有效：mount 时直接打开对应库的详情弹窗。 */
@@ -41,12 +48,12 @@ export default async function(q){
   /* 库清单登记到 pageState，供卡片弹窗（openLibDetail）取库名/统计，
      不必把 libs 一路当参数传，弹窗函数与页面渲染解耦。 */
   pageState('kb-libs-all',{items:[]}).items=libs.items;
-  let taxTags=[]; try{ taxTags=(await get('/taxonomy/tags?tree=0')).items; }catch{}
+  const taxTags=taxRes.items||[];
   const taxSel=q.tag||'';
   /* v3.23 #65 对齐原型：知识库卡头右侧三个筛选器（业务领域 / 数模型号 / 作用对象）
      ＋ 原有的「统一分类」全量筛选。三筛选走 /taxonomy/query（同维 OR、跨维 AND），
      与分类体系页的视图口径**同一份后端逻辑**，不另起炉灶。 */
-  let picker={facets:[]}; try{ picker=await get('/taxonomy/picker'); }catch{}
+  const picker=pickerRes||{facets:[]};
   const facetOf=id=>(picker.facets||[]).find(f=>f.facet_id===id)||{tags:[]};
   const flatTags=f=>{const out=[];const walk=a=>(a||[]).forEach(t=>{out.push(t);walk(t.children)});walk(f.tags);return out;};
   const fSel={domain:q.f_domain||'',model:q.f_model||'',object:q.f_object||''};

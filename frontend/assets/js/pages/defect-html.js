@@ -13,14 +13,11 @@ export function pageHTML(ctx) {
       <h1 class="page-title">缺陷识别与处理</h1>
     </div>
   </div>
-  <div class="df-loopbar" id="df-loopbar"></div>
-  <div class="df-loopback" id="df-loopback" hidden></div>
+  <div class="df-loopback df2-loopback" id="df-loopback" hidden></div>
   <div class="pf-tabs df-tabs14">${tabs.map(t =>
     `<div class="pf-tab ${active === t[0] ? 'active' : ''}" data-tab="${t[0]}">${t[1]}<span class="df-tab-badge" id="df-badge-${t[0]}"></span></div>`).join('')}</div>
 
   <div class="pf-pane ${active === 'ident' ? 'active' : ''}" data-pane="ident">
-    <!-- v3.22：识别路选择条整行删除。后台默认按规则+模型统一检测，用户不需要选路。
-         「判据设置 / 识别设置 / 引擎」这些低频项收进一个「检测设置」弹窗。 -->
     <section class="card df-opbar">
       <div class="card-body tight">
         <div class="toolbar" style="align-items:flex-end">
@@ -28,30 +25,31 @@ export function pageHTML(ctx) {
             <div class="flex"><input class="input" id="df-dir" readonly value="${esc(D.dir)}" style="flex:1;min-width:0">
             <button class="btn small" type="button" id="df-pick">导入数模…</button></div></label>
           <span class="grow"></span>
-          <button class="btn small" type="button" id="df-settings-btn">检测设置 ⚙</button>
-          <button class="btn small" type="button" id="df-incr" data-gate="train">增量识别 ↻</button>
-          <button class="btn primary lg" type="button" id="df-run" data-gate="train">开始缺陷检测 →</button>
+          <button class="btn small" type="button" id="df-settings-btn">检测设置</button>
+          <button class="btn small" type="button" id="df-incr" data-gate="train">增量识别</button>
+          <button class="btn primary" type="button" id="df-run" data-gate="train">开始缺陷检测</button>
         </div>
         <div class="mt6" id="df-progress"></div>
       </div>
     </section>
 
-    <!-- v3.22 用户口径：只要「导入了几个模型 → 检测出多少处缺陷」这一条主信息。
-         原来并排的「几何模型 / 命中缺陷 / 覆盖类型 / 待人工判定」四宫格删除，
-         次要读数收进「检测详情」弹窗。每类缺陷用不同颜色区分，一眼看出构成。 -->
     <section class="card df-aggcard mt10" id="df-aggcard">
-      <div class="card-head"><div><h2 class="card-title">缺陷检测结果</h2></div>
-        <div class="flex"><button class="btn small" type="button" id="df-detail-open">明细证据 ⤢</button>
-        <button class="btn small" type="button" id="df-checks-open">检测详情 ⓘ</button></div></div>
-      <div class="card-body">
-        <div class="df-hero" id="df-hero"></div>
-        <div class="df-type-summary" id="df-type-summary"></div>
-        <div class="toolbar mt10">
-          <span id="df-agg"></span>
-          <span class="grow"></span>
-          <button class="btn small" type="button" id="df-anno-tool">缺陷标注 ⚒</button>
-          <button class="btn primary" type="button" id="df-agg-cta">去选方法处理 →</button></div>
+      <div class="card-head">
+        <div class="df2-res-head">
+          <h2 class="card-title">缺陷检测结果</h2>
+          <div class="df2-summary-inline" id="df-hero"></div>
+        </div>
+        <div class="flex">
+          <button class="btn small" type="button" id="df-detail-open">明细证据</button>
+          <button class="btn small" type="button" id="df-checks-open">检测详情</button>
+          <button class="btn small" type="button" id="df-anno-tool">缺陷标注</button>
+          <button class="btn small primary" type="button" id="df-agg-cta">去选方法处理 →</button>
+        </div>
       </div>
+      <div class="card-body flush">
+        <div id="df-type-summary"></div>
+      </div>
+      <span id="df-agg" hidden></span>
     </section>
 
     <!-- 判据读数改为弹窗内容宿主：页面不再常驻（低频，点开才看） -->

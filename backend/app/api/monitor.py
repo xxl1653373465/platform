@@ -6,7 +6,7 @@ from fastapi import APIRouter
 from ..core.config import DATA_DIR
 from ..core.db import query, one, now
 from ..core import events
-from ..services import services_mgr
+from ..services import services_mgr, usage_stats
 
 # 预热非阻塞 CPU 采样：interval=None 首次调用返回 0，之后返回距上次调用的均值。
 # 监控页 10s 轮询一次，正好得到这 10s 的真实平均占用，不再阻塞线程池 0.3s。
@@ -67,6 +67,12 @@ def monitor_events(limit: int = 80):
 @router.get("/monitor/services")
 def svc():
     return {"items": services_mgr.list_services()}
+
+
+@router.get("/monitor/token-usage")
+def token_usage(days: int = 7):
+    """按天与按模型聚合大模型 Token 用量（区分实测与估算）。"""
+    return usage_stats.aggregate(days=days)
 
 
 @router.get("/agents/activity")

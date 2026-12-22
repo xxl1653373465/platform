@@ -82,7 +82,7 @@ export function makeParts({
             <input type="checkbox" data-ms-file="${esc(f.id)}" ${on ? 'checked' : ''} aria-label="选择 ${esc(f.name)}">
             <div class="pm-t"><b class="mono" style="font-size:10px">${esc(f.name)}</b>
               <span>${esc(f.title || '')} · ${esc(m.name || f.model)} · ${(f.parts || []).length || 4} 个部件${f.size ? ' · ' + fmtSize(f.size) : ''}</span>
-              <em class="mono" style="font-size:8.4px;color:#9aa7b4;word-break:break-all" title="${esc(f.src)}">${esc(f.src)}</em></div>
+              <em class="mono" style="font-size:8.4px;color:var(--faint,#9aa7b4);word-break:break-all" title="${esc(f.src)}">${esc(f.src)}</em></div>
             ${f.exists ? chip('真实文件', 'green') : chip('磁盘缺失', 'red')}
             ${f.identified ? chip(judgeLabel(f), judgeCls(f)) : chip('未识别', 'gray')}
             <button class="btn tiny" type="button" data-ms-one="${esc(f.id)}" ${f.exists ? '' : 'title="文件缺失，沙箱模式仍可验证流程"'}>单个数模识别</button></div>`;
@@ -179,7 +179,7 @@ export function makeParts({
                     p.status === 'corrected' ? 'green' : p.status === 'wrong' ? 'amber' : 'gray')}
                   ${bad ? `<button class="btn tiny" type="button" data-ms-one-part="${esc(f.id)}|${esc(p.name)}">在 GridStar 标注此部件</button>` : ''}
                 </div>`).join('')}</div>
-                ${f.note ? `<div class="note" style="padding:6px 11px;border-top:1px dashed #edf1f6">${esc(f.note)}</div>` : ''}
+                ${f.note ? `<div class="note" style="padding:6px 11px;border-top:1px dashed var(--line-2,#edf1f6)">${esc(f.note)}</div>` : ''}
               </div>`;
             }).join('')}</div>`;
         }).join('');
@@ -299,7 +299,7 @@ export function makeParts({
         if (!box) return;
         if (!D.cleanFiles.length) { box.innerHTML = ''; return; }
         const names = D.cleanFiles.map(x => typeof x === 'string' ? x : (x.name || x.file || '')).filter(Boolean);
-        box.innerHTML = `<section class="card" style="border-color:#8ac6c9;background:#f7fdfd;margin-bottom:10px">
+        box.innerHTML = `<section class="card" style="border-color:var(--teal,#8ac6c9);background:var(--teal-soft,#f7fdfd);margin-bottom:10px">
           <div class="card-body tight"><div class="toolbar"><div><b>已接收 02A 干净数模 ${names.length} 个</b>
             <div class="note">水密 / 自由边检查已通过，可跳过重复水密（仍会校验）；列表：${esc(names.join('、'))}</div>
             <div class="note mono">${esc(D.cleanDir || D.part.dir)}</div></div>

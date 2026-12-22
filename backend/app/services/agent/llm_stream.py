@@ -124,6 +124,13 @@ async def stream_chat(
                                 and ("enable_thinking" in low_err or "extra_forbidden" in low_err or "unknown" in low_err or "unrecognized" in low_err)):
                             body.pop("enable_thinking", None)
                             continue
+                        if response.status_code in (400, 422) and ("image_url" in low_err or "multimodal" in low_err or "vision" in low_err or "content" in low_err):
+                            from ..document_loader import flatten_multimodal_messages
+                            flat_msgs, changed = flatten_multimodal_messages(body["messages"])
+                            if changed:
+                                body["messages"] = flat_msgs
+                                yield {"type": "warning", "message": "当前模型不支持视觉图片直读，已自动降级为文本描述继续执行"}
+                                continue
                         if retry_count < max_retries and response.status_code in {429, 500, 502, 503, 504}:
                             retry_count += 1
                             await asyncio.sleep(min(2 ** retry_count, 30))

@@ -1,14 +1,14 @@
 ﻿from __future__ import annotations
 import json, re
-from fastapi import APIRouter, Request
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, File, Request, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
 from ..core.security import current_user
 from ..core.config import GRIDSTAR_AGENT_ROOT
 from ..core.db import query, one, execute, now, uid, transaction
 from ..core.errors import err
 from ..core import events
 from ..repo import chat_repo
-from ..services import llm, capture_judge, mesh_engine, chat_runs
+from ..services import llm, capture_judge, mesh_engine, chat_runs, document_loader
 from ..services.knowledge import retrieve
 from ..services.scene import detect_scene
 
@@ -427,16 +427,21 @@ def _persist_reply(sid: str, s: dict, content: str, agent: str, seq1: int,
             "capture": judged, "llm_error": llm_error}
 
 
-def _accept_user(sid: str, s: dict, body: dict) -> tuple[str, str, int]:
-    """校验入参 + 落用户消息，返回 (content, agent, seq0)。流式/非流式共用。"""
+def _accept_user(sid: str, s: dict, body: dict) -> tuple[str, str, int, list[dict], str, list[dict]]:
+    """校验入参 + 解析多模态附件 + 落用户消息，返回 (content, agent, seq0, pub_atts, doc_block, vision_parts)。"""
     content = (body.get("content") or "").strip()
-    if not content:
+    pub_atts, doc_block, vision_parts = document_loader.resolve_turn_attachments(body.get("attachments"))
+    if not content and not pub_atts:
         raise err("VALIDATION_ERROR", "消息为空")
+    if not content and pub_atts:
+        names = "、".join(a.get("name", "附件") for a in pub_atts[:3])
+        content = f"请查看并分析附件：{names}"
     agent = body.get("agent") or s.get("agent") or "OrchestratorAgent"
+    meta_json = json.dumps({"attachments": pub_atts}, ensure_ascii=False) if pub_atts else "{}"
     # 原子落 user 消息收口于 chat_repo（与 agent_mode 共用单点）。
     # 本路线回复 seq 用 seq0+2，故取「插入前 MAX」= 新 seq - 1。
-    seq0 = chat_repo.insert_user_message(sid, content) - 1
-    return content, agent, seq0
+    seq0 = chat_repo.insert_user_message(sid, content, meta_json=meta_json) - 1
+    return content, agent, seq0, pub_atts, doc_block, vision_parts
 
 
 @router.post("/chat/sessions/{sid}/messages")
@@ -444,15 +449,18 @@ def send(sid: str, body: dict, request: Request):
     """非流式问答（保留原口径，Agent 循环/测试/旧调用方继续用它）。"""
     cu = current_user(request)
     s = _session(sid)
-    content, agent, seq0 = _accept_user(sid, s, body)
+    content, agent, seq0, _pub_atts, doc_block, vision_parts = _accept_user(sid, s, body)
     # v3.22 #68：agent_id 优先（注册表真实智能体）；没传则试着把 agent 名当 id 解析，
     # 解析不到就是旧的拓扑 Agent 名 → ag=None，行为与改动前完全一致。
     ag = _resolve_agent(body.get("agent_id") or agent)
     c = _build_context(content, ag)
     model_id = body.get("model_id") or (ag or {}).get("model_id") or None
+    prompt_text = f"{c['prompt']}\n\n{doc_block}" if doc_block else c["prompt"]
     # v3.26：注入会话历史 + 压缩 + 会话记忆，让多轮对话有状态
     from ..services import chat_memory
-    messages = chat_memory.build_messages(sid, _system_prompt(ag), c["prompt"], model_id=model_id)
+    messages = chat_memory.build_messages(sid, _system_prompt(ag), prompt_text, model_id=model_id)
+    if vision_parts:
+        messages = document_loader.attach_vision_to_last_user(messages, vision_parts)
     try:
         r = llm.chat(messages, model_id=model_id,
                      temperature=0.25, max_tokens=900, timeout=90,
@@ -480,7 +488,7 @@ async def send_stream(sid: str, body: dict, request: Request):
     import asyncio, threading
     cu = current_user(request)
     s = _session(sid)
-    content, agent, seq0 = _accept_user(sid, s, body)
+    content, agent, seq0, _pub_atts, doc_block, vision_parts = _accept_user(sid, s, body)
     # v3.22 #68：与非流式 send() 同一套解析口径（注册表智能体 → 人设 + 挂载裁剪 + 绑定模型）
     ag = _resolve_agent(body.get("agent_id") or agent)
     model_id = body.get("model_id") or (ag or {}).get("model_id") or None
@@ -507,7 +515,10 @@ async def send_stream(sid: str, body: dict, request: Request):
             return
         # v3.26：注入会话历史 + 压缩 + 会话记忆
         from ..services import chat_memory
-        messages = chat_memory.build_messages(sid, sys_prompt, c["prompt"], model_id=model_id)
+        prompt_text = f"{c['prompt']}\n\n{doc_block}" if doc_block else c["prompt"]
+        messages = chat_memory.build_messages(sid, sys_prompt, prompt_text, model_id=model_id)
+        if vision_parts:
+            messages = document_loader.attach_vision_to_last_user(messages, vision_parts)
         sess_mems = chat_memory.get_session_memories(sid)
         history_len = len(messages) - 2  # 减去 system + 当前 user
         # 先把「思考依据」吐给前端：用户能看到检索/记忆/能力命中，而不是干等
@@ -639,6 +650,38 @@ def capture(body: dict, request: Request):
                        submitter=cu["name"], rule=body.get("rule", ""), target=body.get("target_lib") or ("lib-mesh" if module == "knowledge" else "memory"),
                        type_="experience" if module == "memory" else "knowledge")
     return a
+
+
+@router.post("/chat/attachments")
+async def upload_chat_attachments(request: Request, files: list[UploadFile] = File(...)):
+    """上传对话多模态附件（图片自动缩放控预算且只活一轮；PDF/Office/文本自动提取结构化正文）。"""
+    import asyncio
+    current_user(request)
+    if not files:
+        raise err("VALIDATION_ERROR", "未选择附件")
+    if len(files) > document_loader.MAX_ATTACHMENTS_PER_TURN:
+        raise err("VALIDATION_ERROR", f"单轮最多添加 {document_loader.MAX_ATTACHMENTS_PER_TURN} 个附件")
+    items = []
+    for uf in files:
+        raw = await uf.read()
+        meta = await asyncio.to_thread(document_loader.save_attachment, uf.filename or "file", raw)
+        items.append(meta)
+    return {"items": items}
+
+
+@router.get("/chat/attachments/{att_id}/raw")
+def get_chat_attachment_raw(att_id: str):
+    path, mime = document_loader.raw_image_path(att_id)
+    return FileResponse(str(path), media_type=mime)
+
+
+@router.get("/chat/sessions/{sid}/context-usage")
+def get_session_context_usage(sid: str, model_id: str = "", pending_tokens: int = 0):
+    if sid and sid != "new":
+        _session(sid)
+    return document_loader.estimate_session_context(None if sid == "new" else sid,
+                                                    model_id=model_id or None,
+                                                    pending_tokens=pending_tokens)
 
 
 @router.get("/chat/sessions/{sid}/memories")

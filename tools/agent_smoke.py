@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 os.environ.setdefault("MESH_SANDBOX", "1")
 
 from app.core.db import init_db, execute, one, query          # noqa: E402
+from app.repo import chat_repo                                 # noqa: E402
 from app.services.agent import (                               # noqa: E402
     planner, reflection, tool_exec, context, checkpoint, session as sess_mod, loop as loop_mod,
 )
@@ -187,6 +188,11 @@ def test_batches() -> None:
     check("Get 前缀判只读", tool_exec.is_readonly("GetAllObjectByType"))
     check("Check 前缀判只读", tool_exec.is_readonly("CheckGridEdge"))
     check("Gen 前缀判写", not tool_exec.is_readonly("GenSurfaceMesh"))
+    check("Delete 判破坏性", tool_exec.is_destructive("DeleteBlock"))
+    check("Clear 判破坏性", tool_exec.is_destructive("ClearData"))
+    check("Export 判破坏性", tool_exec.is_destructive("ExportMesh"))
+    check("普通只读不判破坏性", not tool_exec.is_destructive("GetAllObjectByType"))
+    check("普通写不判破坏性", not tool_exec.is_destructive("GenSurfaceMesh"))
     calls = [{"id": "1", "name": "GetAllObjectByType"}, {"id": "2", "name": "QueryProject"},
              {"id": "3", "name": "GenSurfaceMesh"}, {"id": "4", "name": "GenVolumeMesh"}]
     batches = tool_exec.split_into_batches(calls)
@@ -199,6 +205,52 @@ def test_batches() -> None:
     check("批内硬依赖二次拆分（接线原死代码）", len(both) == 2)
     schema = tool_exec.to_openai_schema([{"tool_id": "GetX", "description": "查询"}])
     check("无 schema 时给宽松兜底", schema[0]["function"]["parameters"]["type"] == "object")
+
+
+async def test_tool_guards() -> None:
+    print("\n[3a] 工具运行时护栏（去重 / 超时 / 预算）")
+    refl = reflection.ReflectionLoop(enabled=True)
+    ex = tool_exec.ToolExecutor(refl, session_id="", sandbox=False, tool_timeout_seconds=0.1)
+    calls: list[tuple[str, dict]] = []
+
+    async def counted(name, args):
+        calls.append((name, dict(args)))
+        return json.dumps({"status": "success", "result": {"ok": True}}, ensure_ascii=False)
+
+    ex._call_mcp = counted
+    tc1 = {"id": "g1", "name": "GetAllObjectByType", "args": {"type": 6}}
+    r1 = await ex._execute_one(tc1, 1)
+    r2 = await ex._execute_one({**tc1, "id": "g2"}, 1)
+    check("首次同参调用真实执行", len(calls) == 1 and "success" in r1["result"])
+    check("第 2 次同参成功调用被拦截（不执行）", len(calls) == 1 and r2.get("duplicate_call"))
+    r3 = await ex._execute_one({**tc1, "id": "g3"}, 1)
+    check("第 3 次同参调用判失败", len(calls) == 1 and '"error"' in r3["result"]
+          and "DUPLICATE_CALL" in r3["result"])
+    # 失败后放行同参重试
+    ex2 = tool_exec.ToolExecutor(refl, session_id="", sandbox=False)
+    fail_calls = [0]
+
+    async def flaky(name, args):
+        fail_calls[0] += 1
+        if fail_calls[0] == 1:
+            return json.dumps({"status": "error", "message": "timeout"})
+        return json.dumps({"status": "success", "result": {"n": 1}})
+
+    ex2._call_mcp = flaky
+    await ex2._execute_one({"id": "f1", "name": "GetX", "args": {}}, 1)
+    retry = await ex2._execute_one({"id": "f2", "name": "GetX", "args": {}}, 1)
+    check("上次失败时同参重试被放行", fail_calls[0] == 2 and "success" in retry["result"])
+    # per-tool 超时
+    async def hang(name, args):
+        await asyncio.sleep(1.0)
+        return json.dumps({"status": "success", "result": {}})
+
+    ex3 = tool_exec.ToolExecutor(refl, session_id="", sandbox=False, tool_timeout_seconds=0.05)
+    ex3._call_mcp = hang
+    tout = await ex3._execute_one({"id": "t1", "name": "GetX", "args": {}}, 1)
+    check("单工具超时被硬截断并给可读提示",
+          "TOOL_TIMEOUT" in tout["result"] and tout["duration_ms"] < 500,
+          f"duration={tout['duration_ms']}ms")
 
 
 async def test_loop() -> None:
@@ -574,6 +626,251 @@ async def test_agent_registry() -> None:
         execute(sql, (f"{SID}--{aid}",))
 
 
+def test_review_fixes() -> None:
+    print("\n[审查修复] 事件契约/验收回滚/去重/闸门/紧凑解析")
+    from app.services.agent import verifier as ver
+    from app.services.agent.event_schema import AgentEventType, parse_event
+    # H1：4 类新事件可解析
+    for t in ("verification", "acceptance", "note", "memory"):
+        check(f"事件 {t} 已登记且可解析",
+              t in {e.value for e in AgentEventType}
+              and parse_event({"type": t}) is not None)
+    # M1：验收失败可回滚已完成节点
+    px = planner.HierarchicalPlanner(SID + "-rv", max_depth=3)
+    px.create_plan("rv1", "测试", [{"id": "s1", "title": "步骤1"},
+                                    {"id": "s2", "title": "步骤2"}])
+    px.update_node("s1", "done")
+    px.update_node("s2", "done")
+    check("回滚前计划完成", px.is_complete())
+    check("验收回滚成功", px.reopen_completed_for_acceptance() and not px.is_complete())
+    execute("DELETE FROM agent_plan WHERE session_id=?", (SID + "-rv",))
+    # M4：结构化成功判定（非标准 JSON 不误判）
+    check("验收紧凑 false 识别", ver.parse_acceptance('{"pass":false,"missing":[]}')["pass"] is False)
+    check("验收带前后文字的紧凑 false",
+          ver.parse_acceptance("结论：{\"pass\":false} 请修正")["pass"] is False)
+    # M5：错误回执不进闸门
+    check("错误回执闸门跳过",
+          ver.evaluate_gate("DealWatertight", json.dumps(
+              {"status": "error", "message": "failed"})) is None)
+    check("无指标成功回执闸门跳过", ver.evaluate_gate("DealWatertight", json.dumps(
+        {"status": "success", "result": {"note": "done"}})) is None)
+
+
+def test_skill_lint_and_mount_priority() -> None:
+    print("\n[13b] Skill 治理 lint 与挂载优先（P1-6）")
+    from app.services import skill_lint, capability
+    issues = skill_lint.lint_skill('用 enable_tool_group("missile") 开启分组')
+    check("lint 识别废弃 API", any(i["code"] == "deprecated_api" for i in issues))
+    check("lint error 阻断", not skill_lint.lint_ok(issues))
+    check("lint 干净正文通过", skill_lint.lint_ok(skill_lint.lint_skill("正常 Skill 正文")))
+    check("lint 超长正文告警", any(i["code"] == "body_too_long" for i in
+          skill_lint.lint_skill("x" * 13000)))
+    # 挂载优先：未挂载高分 vs 挂载低分，挂载应排前
+    pool = [
+        {"skill_id": "s-normal", "name": "missile", "trigger": "导弹",
+         "description": "导弹", "tags": [], "facet_tags": [], "domain": "",
+         "content": ""},
+        {"skill_id": "s-mounted", "name": "other", "trigger": "", "description": "",
+         "tags": [], "facet_tags": [], "domain": "", "content": ""},
+    ]
+    # 给挂载项一点基础分（通过 boost），即使关键词完全不匹配
+    matched = capability.match_skills("导弹", limit=2, skills=pool,
+                                      boost_ids={"s-mounted"})
+    check("挂载 Skill 被优先返回", any(s["skill_id"] == "s-mounted" for s in matched),
+          str([s["skill_id"] for s in matched]))
+
+
+def test_memory_write_loop() -> None:
+    print("\n[12b] 记忆写入闭环（P1-5）")
+    from app.services.agent import loop_builtin as lb
+    from app.repo import approval_repo as apr
+    stub = type("S", (), {"id": SID, "planner": None, "context": None,
+                          "kb_cache": {}})()
+    out = lb._handle_internal({"name": "propose_memory", "args": {
+        "kind": "param", "key": "弹体直径", "value": "388.5mm",
+        "evidence": "GetMissileDimensions 回执 body_diameter=388.5", "domain": "导弹"}},
+        session=stub, agent=None)
+    check("propose_memory 提交待审", "待审" in out.get("message", ""), out.get("message", ""))
+    pending = apr.list_items(module="memory")
+    hit = [p for p in pending if "弹体直径" in (p.get("title") or "")]
+    check("待审项落库", bool(hit))
+    if hit:
+        check("待审项带依据", "GetMissileDimensions" in (hit[0].get("summary") or ""))
+        apr.delete_item(hit[0]["uid"])
+    bad = lb._handle_internal({"name": "propose_memory", "args": {
+        "kind": "param", "value": "x"}}, session=stub, agent=None)
+    check("无 evidence 被拒", "evidence" in bad.get("message", ""))
+
+
+async def test_subagent_handoff() -> None:
+    print("\n[11b] 子智能体结构化交接（P1-4）")
+    from app.services.agent import loop as lp
+    target = {"agent_id": "test-agent", "name": "测试智能体",
+              "category_label": "测试", "persona": "", "skills": "[]",
+              "tools": "[]", "model_id": "", "memory_enabled": 1}
+    stub_exec = tool_exec.ToolExecutor(reflection.ReflectionLoop(), sandbox=True)
+
+    # 用 monkeypatch 让子循环产出一段带指标与证据 ID 的结论
+    orig = lp.stream_chat
+    def fake_stream(messages, tools=None, system_prompt="", **kw):
+        async def gen():
+            yield {"type": "text_chunk", "delta": "面网格完成\n| 最小角 | 15.2 |\n- object_id=12345 水密通过\n"}
+            yield {"type": "done", "stop_reason": "stop"}
+        return gen()
+    lp.stream_chat = fake_stream
+    try:
+        res = await lp._run_sub_agent(
+            target, "做面网格", SID, stub_exec, 0, call_id="handoff-test")
+    finally:
+        lp.stream_chat = orig
+    ro = res.get("result_object") or {}
+    check("交接含 summary", bool(ro.get("summary")) and "面网格完成" in ro["summary"])
+    check("交接提取 artifacts", any("最小角" in a for a in ro.get("artifacts", [])),
+          str(ro.get("artifacts")))
+    check("交接提取 evidence", any("12345" in e for e in ro.get("evidence", [])),
+          str(ro.get("evidence")))
+    check("交接含置信度与 need_human", "confidence" in ro and "need_human" in ro)
+
+
+def test_context_v2() -> None:
+    print("\n[1c] 上下文引擎 v2（P1-1）")
+    from app.services.agent import context as ctx_mod
+    # token 口径
+    check("token 估算可用", ctx_mod.context_tokens("导弹网格生成") > 0)
+    check("空文本 token=0", ctx_mod.context_tokens("") == 0)
+    # 槽位式压缩保留精确参数
+    hist = ([{"role": "user", "content": f"旧消息{i}"} for i in range(5)]
+            + [{"role": "assistant", "content": "弹体直径 D=388.5mm，根弦长=120.3"}
+               for _ in range(2)]
+            + [{"role": "assistant", "content": "object_id=12345 的水密检查失败，自由边 2 条"}]
+            + [{"role": "user", "content": f"近期{i}"} for i in range(20)])
+    compressed = ctx_mod.compress_history_slots(hist, recent_keep=5)
+    check("长历史触发压缩", len(compressed) < len(hist))
+    check("槽位保留精确参数", "388.5" in compressed[0].get("content", ""))
+    check("槽位保留对象ID", "12345" in compressed[0].get("content", ""))
+    # 草稿纸工具
+    from app.services.agent import loop_builtin as lb
+    stub = type("S", (), {"id": SID + "-note", "planner": None, "context": None,
+                          "kb_cache": {}})()
+    w = lb._handle_internal({"name": "write_note", "args": {"key": "弹径", "value": "388.5mm"}},
+                            session=stub, agent=None)
+    check("write_note 写入成功", "已保存" in w.get("message", ""))
+    r = lb._handle_internal({"name": "read_note", "args": {"key": "弹径"}},
+                            session=stub, agent=None)
+    check("read_note 精确取回", "388.5mm" in r.get("message", ""))
+    lst = lb._handle_internal({"name": "read_note", "args": {}}, session=stub, agent=None)
+    check("read_note 列键", "弹径" in lst.get("message", ""))
+    execute("DELETE FROM agent_note WHERE session_id=?", (SID + "-note",))
+
+
+def test_verifier_and_plan_lifecycle() -> None:
+    print("\n[1b] 结果级验证与计划生命周期（P1-2/P1-3）")
+    from app.services.agent import verifier as ver
+    # 闸门接入：水密自由边 > 0 判失败
+    g = ver.evaluate_gate("DealWatertight", json.dumps(
+        {"status": "success", "result": {"free_edge_count": 2}}))
+    check("水密闸门识别自由边", g is not None and not g["pass"] and g["actual"] == 2,
+          str(g))
+    g0 = ver.evaluate_gate("DealWatertight", json.dumps(
+        {"status": "success", "result": {"free_edge_count": 0}}))
+    check("水密闸门通过（自由边0）", g0 is not None and g0["pass"])
+    check("无映射工具不误判", ver.evaluate_gate("GetX", json.dumps({"status": "success"})) is None)
+    check("验收解析 pass=true", ver.parse_acceptance('{"pass": true, "missing": []}')["pass"] is True)
+    check("验收解析未通过", ver.parse_acceptance("验收未通过：缺少质量检查")["pass"] is False)
+
+    # 父子一致性：父节点不能越过未完成子节点标 done
+    p = planner.HierarchicalPlanner(SID + "-lc", max_depth=3)
+    p.create_plan("lc1", "测试", [{"id": "a", "title": "阶段A", "children": [
+        {"id": "a1", "title": "步骤1"}, {"id": "a2", "title": "步骤2"}]}])
+    msg = p.update_node("a", "done")
+    check("父节点越过子节点标 done 被拒", "Error" in msg, msg)
+    # 完成全部子节点后父节点自动 done
+    p.update_node("a1", "done")
+    p.update_node("a2", "done")
+    check("子节点全完成后父自动 done", p._find_node("a").status == "done")
+    # plan_id 变化 → 新任务重建，不继承旧 done
+    p.create_plan("lc2", "新任务", [{"id": "b", "title": "步骤B"}])
+    check("新 plan_id 触发重建", p.plan.id == "lc2" and len(p.plan.children) == 1)
+    check("重建不继承旧任务节点", p._find_node("a1") is None)
+    # acceptance 字段持久化往返
+    p3 = planner.HierarchicalPlanner(SID + "-acc", max_depth=3)
+    p3.create_plan("ac1", "验收测试", [{"id": "x", "title": "检查",
+                                        "acceptance": "最小角>10°"}])
+    p4 = planner.HierarchicalPlanner(SID + "-acc", max_depth=3)
+    check("acceptance 持久化往返", p4._find_node("x").acceptance == "最小角>10°",
+          p4._find_node("x").acceptance)
+    for sql in ("DELETE FROM agent_plan WHERE session_id=?",):
+        execute(sql, (SID + "-lc",))
+        execute(sql, (SID + "-acc",))
+
+
+async def test_turn_trace() -> None:
+    print("\n[3c] 逐轮 trace 与 stop_reason 拆分（P0-6）")
+    cleanup()
+    execute("DELETE FROM agent_turn_trace WHERE session_id=?", (SID,))
+    s = sess_mod.AgentSession.load_or_create(SID, title="trace")
+    refl = reflection.ReflectionLoop(enabled=True)
+    ex = tool_exec.ToolExecutor(refl, session_id=SID, sandbox=True, run_id="run-trace-test")
+    script = [[txt("完成"), DONE]]
+    fake = FakeLLM(script)
+    orig = loop_mod.stream_chat
+    loop_mod.stream_chat = fake
+    try:
+        events = await collect(loop_mod.run_agent_loop("做个网格", s, ex, refl,
+                                                       max_turns=5, run_id="run-trace-test"))
+    finally:
+        loop_mod.stream_chat = orig
+    rows = query("SELECT * FROM agent_turn_trace WHERE session_id=? ORDER BY turn", (SID,))
+    check("每轮写入一条 trace", len(rows) >= 1, f"实际 {len(rows)}")
+    if rows:
+        r = rows[0]
+        check("trace 记录 run_id", r.get("run_id") == "run-trace-test", str(r.get("run_id")))
+        check("trace 记录 stop_reason", bool(r.get("stop_reason")), str(r.get("stop_reason")))
+        check("trace 记录 prompt 规模", (r.get("sys_chars") or 0) > 0)
+    check("正常收尾仍为 stop", events[-1].get("stop_reason") == "stop")
+    # 时间预算耗尽应报 time_budget_exhausted（而非混淆为 max_turns）
+    s2 = sess_mod.AgentSession.load_or_create(SID, title="budget")
+    fake2 = FakeLLM([[txt("慢"), DONE]])
+    loop_mod.stream_chat = fake2
+    try:
+        ev2 = await collect(loop_mod.run_agent_loop("预算测试", s2, ex, refl,
+                                                    max_turns=5, max_seconds=-1,
+                                                    run_id="run-budget-test"))
+    finally:
+        loop_mod.stream_chat = orig
+    check("时间预算耗尽单独报 time_budget_exhausted",
+          ev2[-1].get("stop_reason") == "time_budget_exhausted",
+          str(ev2[-1].get("stop_reason")))
+    execute("DELETE FROM agent_turn_trace WHERE session_id=?", (SID,))
+
+
+def test_orphan_tool_history() -> None:
+    print("\n[3b] 历史孤儿 tool 消息清洗（P0-1）")
+    h = [
+        {"role": "tool", "tool_call_id": "a", "content": "1"},
+        {"role": "tool", "tool_call_id": "b", "content": "2"},
+        {"role": "user", "content": "问题"},
+        {"role": "tool", "tool_call_id": "c", "content": "3"},
+    ]
+    cleaned = sess_mod.drop_orphan_leading_tools(h)
+    check("头部连续 tool 被清掉", cleaned[0]["role"] == "user" and len(cleaned) == 2,
+          str(cleaned))
+    trimmed = sess_mod.trim_history(h, keep=40)
+    check("trim_history 短历史分支同样清洗", trimmed[0]["role"] == "user")
+    exactly = ([{"role": "tool", "content": str(i)} for i in range(3)]
+               + [{"role": "user", "content": f"u{i}"} for i in range(37)])
+    check("恰好 keep 条时首条非 tool",
+          sess_mod.trim_history(exactly, keep=40)[0]["role"] == "user")
+    # 线上两个真实会话（只读加载，不 persist）
+    for sid in ("muy38e1f2c66d9d", "muy3a052fc8281d"):
+        if not chat_repo.session_exists(sid):
+            print(f"  SKIP  {sid} 不在当前库中")
+            continue
+        s = sess_mod.AgentSession(sid)
+        first_role = s.history[0]["role"] if s.history else "empty"
+        check(f"{sid} 加载后首条非 tool", first_role != "tool", first_role)
+
+
 async def main() -> int:
     init_db()
     print("=" * 60)
@@ -582,6 +879,13 @@ async def main() -> int:
     test_planner()
     test_reflection()
     test_batches()
+    test_review_fixes()
+    test_skill_lint_and_mount_priority()
+    test_memory_write_loop()
+    await test_subagent_handoff()
+    test_context_v2()
+    test_verifier_and_plan_lifecycle()
+    await test_tool_guards()
     await test_loop()
     await test_early_stop()
     await test_failure_limit()
@@ -592,6 +896,8 @@ async def main() -> int:
     test_knowledge_channel()
     test_scene_single_source()
     await test_agent_registry()
+    await test_turn_trace()
+    test_orphan_tool_history()
     cleanup()
     execute("DELETE FROM agent_plan WHERE session_id=?", (SID + "-d4",))
     print("\n" + "=" * 60)

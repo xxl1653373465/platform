@@ -1,0 +1,31 @@
+{
+  "comment": "组名 → 类别 id 映射（顺序敏感：先命中先用，与 SuperFacePointCloudProcessorAerospace.cpp 的匹配优先级同理）。匹配规则：组名转小写后做子串包含判断。",
+  "num_classes": 7,
+  "label_names": [
+    "nose",
+    "fuselage",
+    "vertical_tail",
+    "horizontal_tail",
+    "main_wing",
+    "engine",
+    "tail"
+  ],
+  "rules": [
+    { "contains": "symme",         "id": -1, "note": "半模对称面，非部件，排除" },
+    { "contains": "forebody",      "id": 0 },
+    { "contains": "nose",          "id": 0 },
+    { "contains": "fuselage",      "id": 1 },
+    { "contains": "verticaltail",  "id": 2 },
+    { "contains": "tailfin",       "id": 2, "note": "立尾翼面；须排在 wing 之前" },
+    { "contains": "vertical_tail", "id": 2 },
+    { "contains": "horizontaltail","id": 3 },
+    { "contains": "horizontal_tail","id": 3 },
+    { "contains": "main_wing",     "id": 4 },
+    { "contains": "wing",          "id": 4 },
+    { "contains": "inlet",         "id": 5 },
+    { "contains": "engine",        "id": 5 },
+    { "contains": "nacelle",       "id": 5 },
+    { "contains": "tail",          "id": 6 }
+  ],
+  "unmatched_id": -1
+}

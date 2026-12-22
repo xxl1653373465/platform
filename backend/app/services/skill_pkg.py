@@ -18,7 +18,7 @@ import shutil
 import zipfile
 from pathlib import Path
 
-from ..core.config import DATA_DIR, GRIDSTAR_AGENT_ROOT, GS_ROOT, PLATFORM_ROOT
+from ..core.config import BASE_DIR, DATA_DIR, GRIDSTAR_AGENT_ROOT, GS_ROOT, PLATFORM_ROOT
 from ..core.errors import err
 from ..core.security import safe_segment
 from ..repo import tool_repo
@@ -35,6 +35,7 @@ MAX_SINGLE_FILE_BYTES = 2 * 1024 * 1024
 MAX_TOTAL_PACKAGE_BYTES = 20 * 1024 * 1024
 
 BUILTIN_SKILL_ROOTS = (
+    BASE_DIR / "builtin_skills",
     GRIDSTAR_AGENT_ROOT / "res" / "skills",
     GS_ROOT / "GridStar" / "res" / "skills",
     PLATFORM_ROOT.parent / "DeepAgent" / "skills",

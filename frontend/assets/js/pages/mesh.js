@@ -25,6 +25,7 @@ import {
 } from '../ui.js';
 import { STAGES, STAGE_KEYS, stageIdx, STRATEGY, FARFIELD, DOMAIN_COLOR, dc, domStyle, DEMO_DIR, GEO_CHOICES, fmtSize, num, chip, nowHM, stChip } from './mesh-common.js';
 import { makeParts } from './mesh-parts.js';
+import { openPartStudio, openGridStarDesktop } from './mesh-part-studio.js';
 
 export default async function (q) {
   /* 兼容历史链接：旧页签名 tasks/parts/artifacts → 新页签名 */
@@ -131,8 +132,7 @@ export default async function (q) {
   <div class="pf-pane ${active === 'part' ? 'active' : ''}" data-pane="part">
     <!-- 02 五步闭环（数模就绪→分部件→人工确认→网格执行→产物采纳）：
          属于分部件工作流自身的进度，放在本页签顶部，不再占用页头公共区域 -->
-    <div class="df-loopbar" id="ms-loopbar" style="margin:0 0 10px"></div>
-    <div class="df-loopback" id="ms-loopback" ${D.loopback ? '' : 'hidden'} style="margin:0 0 10px"></div>
+    <div class="df-loopback df2-loopback" id="ms-loopback" ${D.loopback ? '' : 'hidden'} style="margin:0 0 10px"></div>
     <div id="ms-upstream"></div>
 
     <!-- v3.22 页面精简：操作条提到最上方，主流程一眼看到「选目录 → 识别 → 确认」。
@@ -157,6 +157,8 @@ export default async function (q) {
     <section class="card mt10">
       <div class="card-head"><div><h2 class="card-title">分部件识别结果</h2></div>
         <div class="flex">
+          <button class="btn small" type="button" id="ms-gs-focus" title="拉起或将本机 GridStar 主窗口切换到前台">唤起 GridStar ↗</button>
+          <button class="btn small" type="button" id="ms-studio-open" title="前往「04B 小模型管理」训练与启停部件识别模型">小模型管理 ✦</button>
           <button class="btn small" type="button" id="ms-detail-open">识别详情 ⓘ</button>
           <button class="btn small" type="button" id="ms-train-open">训练与版本 ⚒</button>
         </div></div>
@@ -404,10 +406,7 @@ export default async function (q) {
         setText('ms-badge-progress', D.detail?.status === 'running' ? 'SSE' : '');
         setText('ms-badge-result', review().verdict === 'good' ? '已采纳' : review().verdict === 'bad' ? '不满意' : '');
         const rb = $('#ms-badge-result');
-        if (rb) {
-          rb.style.background = review().verdict === 'good' ? '#e6f4ea' : review().verdict === 'bad' ? '#fde8e6' : '';
-          rb.style.color = review().verdict === 'good' ? '#1a7f37' : review().verdict === 'bad' ? '#b42318' : '';
-        }
+        if (rb) rb.dataset.verdict = review().verdict || '';
       }
 
       /* ================= 分部件 part 簇（v3.47 抽至 mesh-parts.js makeParts 工厂） =================
@@ -429,7 +428,7 @@ export default async function (q) {
         setText('ms-task-count', `${list.length} / ${tasks.length} 个`);
         $$('#ms-filter button').forEach(b => b.classList.toggle('on', b.dataset.f === D.filter));
         setHTML('ms-task-table', '<thead><tr><th>任务</th><th>状态</th><th>阶段</th><th>进度</th><th>更新</th></tr></thead><tbody>' +
-          (list.map(t => `<tr style="${t.task_id === D.taskId ? 'background:#f4f9ff' : ''}">
+          (list.map(t => `<tr class="${t.task_id === D.taskId ? 'on' : ''}">
             <td><a href="#/mesh?task=${esc(t.task_id)}" data-ms-open="${esc(t.task_id)}" class="mono">${esc(t.task_id)}</a>
               <div class="note">${esc(t.title)}</div></td>
             <td>${stChip(t.status)}${t.approval === 'pending' ? ' ' + chip('待确认', 'amber') : ''}
@@ -573,7 +572,7 @@ export default async function (q) {
             await reloadTask();
           } catch (e) {
             const det = Array.isArray(e.detail) ? e.detail.map(x => `${x.field}：${x.message}`).join('；') : '';
-            m.el.querySelector('#aj-err').innerHTML = `<span style="color:#8f1c13">${esc(e.message)}${det ? ' · ' + esc(det) : ''}</span>`;
+            m.el.querySelector('#aj-err').innerHTML = `<span style="color:var(--danger,#b42318)">${esc(e.message)}${det ? ' · ' + esc(det) : ''}</span>`;
           }
         };
       }
@@ -1020,7 +1019,7 @@ export default async function (q) {
               } catch (e) {
                 const det = Array.isArray(e.detail) ? e.detail.map(x => `${x.field}：${x.message}`).join('；') : '';
                 const errBox = box.querySelector('#wz-err');
-                if (errBox) errBox.innerHTML = `<span style="color:#8f1c13">${esc(e.message)}${det ? ' · ' + esc(det) : ''}</span>`;
+                if (errBox) errBox.innerHTML = `<span style="color:var(--danger,#b42318)">${esc(e.message)}${det ? ' · ' + esc(det) : ''}</span>`;
                 toast('创建失败：' + esc(e.message), 'err');
               }
             };
@@ -1037,7 +1036,7 @@ export default async function (q) {
                 rng('wz-growth', 1.0, 3.0, '增长率'); rng('wz-yplus', 0.01, 300, '首层 y+'); rng('wz-ma', 0, 30, '马赫数');
                 if (+g('wz-min').value > +g('wz-target').value) probs.push('最小尺寸不能大于目标尺寸');
                 const eb = box.querySelector('#wz-err');
-                if (probs.length) { if (eb) eb.innerHTML = `<span style="color:#8f1c13">${esc(probs.join('；'))}</span>`; return; }
+                if (probs.length) { if (eb) eb.innerHTML = `<span style="color:var(--danger,#b42318)">${esc(probs.join('；'))}</span>`; return; }
                 if (eb) eb.innerHTML = '';
                 orig();
               };
@@ -1055,6 +1054,8 @@ export default async function (q) {
       $('#ms-settings-btn').onclick = parts.openSettings;
       $('#ms-detail-open').onclick = () => parts.openIdentDetail('');
       $('#ms-train-open').onclick = parts.openTrain;
+      $('#ms-studio-open').onclick = () => openPartStudio('models');
+      $('#ms-gs-focus').onclick = () => openGridStarDesktop();
       $('#ms-incr').onclick = parts.runPartIncremental;
       $('#ms-again').onclick = async () => {
         try {

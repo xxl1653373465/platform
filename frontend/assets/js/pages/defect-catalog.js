@@ -36,7 +36,7 @@ export function makeCatalog({ DEFS, CAT, initialGroups, $ }) {
     const cardsHTML = pg.pageItems.map(x => `<div class="card" style="border-left:3px solid ${curCol};padding:12px">
       <div class="flex items-center gap8 mb6">
         <b style="font-size:14px">${esc(x.name)}</b>
-        ${x.covered ? '<span class="chip green" style="font-size:11px">可识别</span>' : '<span class="chip" style="font-size:11px;background:#f3f4f6;color:#6b7280">待接入</span>'}
+        ${x.covered ? '<span class="chip green" style="font-size:11px">可识别</span>' : '<span class="chip" style="font-size:11px;background:var(--line-2,#f3f4f6);color:var(--muted,#6b7280)">待接入</span>'}
         ${x.kind === 'feature' ? '<span class="chip teal" style="font-size:11px">特征</span>' : ''}
         <span style="margin-left:auto;display:flex;gap:4px">
           <button class="btn xs ghost" data-def-edit="${esc(x.key)}" title="编辑">✎</button>
@@ -44,12 +44,12 @@ export function makeCatalog({ DEFS, CAT, initialGroups, $ }) {
         </span>
       </div>
       <div class="muted" style="font-size:12px;line-height:1.5;margin-bottom:6px">${esc(x.definition || '')}</div>
-      ${x.criteria ? `<div style="font-size:12px;margin-bottom:4px"><b>判据：</b><code style="font-size:11px;background:#f8fafc;padding:1px 4px;border-radius:3px">${esc(x.criteria)}</code></div>` : ''}
+      ${x.criteria ? `<div style="font-size:12px;margin-bottom:4px"><b>判据：</b><code style="font-size:11px;background:var(--panel,#f8fafc);padding:1px 4px;border-radius:3px">${esc(x.criteria)}</code></div>` : ''}
       ${x.cause ? `<div style="font-size:12px;margin-bottom:4px"><b>成因：</b>${esc(x.cause)}</div>` : ''}
-      ${x.impact ? `<div style="font-size:12px;margin-bottom:4px;color:#b45309"><b>影响：</b>${esc(x.impact)}</div>` : ''}
+      ${x.impact ? `<div style="font-size:12px;margin-bottom:4px;color:var(--amber,#b45309)"><b>影响：</b>${esc(x.impact)}</div>` : ''}
       <div style="font-size:12px;margin-bottom:4px"><b>处理技术族：</b><span class="chip blue" style="font-size:11px">${esc(x.family)}</span></div>
-      <div style="font-size:11px;color:#6b7280;margin-bottom:4px"><b>工具：</b>${esc(x.tools_text || '')}</div>
-      ${x.covered && x.methods.length ? `<div style="font-size:11px;margin-top:6px;padding-top:6px;border-top:1px solid #e5e7eb">
+      <div style="font-size:11px;color:var(--muted,#6b7280);margin-bottom:4px"><b>工具：</b>${esc(x.tools_text || '')}</div>
+      ${x.covered && x.methods.length ? `<div style="font-size:11px;margin-top:6px;padding-top:6px;border-top:1px solid var(--line,#e5e7eb)">
         <b>平台方法（${x.methods.length}）：</b>${x.methods.map(m => `<span class="chip ${m.default ? 'teal' : ''}" style="font-size:10px;margin:2px">${esc(m.name)}${m.default ? ' ★' : ''}</span>`).join('')}
       </div>` : ''}
     </div>`).join('');

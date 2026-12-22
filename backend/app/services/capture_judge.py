@@ -3,7 +3,7 @@ import json, re
 from ..core.db import uid
 from ..core import events
 from ..repo import approval_repo
-from . import llm
+from . import llm, memory_sanitize
 
 RULES = [
     ("knowledge", r"自由边|水密|分部件|流程|规范|手册|工具参数|默认参数|ImportCADFile|DealWatertight|CGNS", "可泛化的流程 / 工具参数 / 领域知识 → 知识库"),
@@ -44,11 +44,13 @@ def judge(session_id: str, content: str, agent: str = "OrchestratorAgent", reply
     """
     if not content or len(content.strip()) < 8 or PROGRESS_ONLY.search(content):
         return {"skip": True, "reason": "纯进度类或过短内容不触发沉淀判定"}
-    base = judge_rule(content)
-    pair = f"用户：{content.strip()[:1200]}\n\n助手：{(reply or '').strip()[:2000]}"
+    safe_content = memory_sanitize.sanitize_text(content)
+    safe_reply = memory_sanitize.sanitize_text(reply or "")
+    base = judge_rule(safe_content)
+    pair = f"用户：{safe_content.strip()[:1200]}\n\n助手：{safe_reply.strip()[:2000]}"
     out = {"type": base["type"], "rule": base["rule"], "confidence": base["confidence"],
-           "title": (content.strip().splitlines()[0])[:40],
-           "summary": (reply or content).strip()[:400], "tags": [], "scope": "全平台", "judged_by": "rule"}
+           "title": (safe_content.strip().splitlines()[0])[:40],
+           "summary": (safe_reply or safe_content).strip()[:400], "tags": [], "scope": "全平台", "judged_by": "rule"}
     llm_ok = False
     try:
         prompt = ("你是 CFD 平台的知识沉淀判定器。先判断这轮对话**是否值得沉淀**："
@@ -85,6 +87,8 @@ def judge(session_id: str, content: str, agent: str = "OrchestratorAgent", reply
                     "judged_by": "rule:llm-failed"}
     if out["confidence"] < 0.7:
         out["type"] = "ambiguous"
+    out["title"] = memory_sanitize.sanitize_text(out["title"])[:60]
+    out["summary"] = memory_sanitize.sanitize_text(out["summary"])[:800]
     card_id = uid("cc-")
     approval_repo.insert_capture_card(card_id, session_id, out["type"], out["summary"], out["title"],
                                       json.dumps(out["tags"], ensure_ascii=False), source,

@@ -663,7 +663,7 @@ async function loadMatrix(host) {
     box.innerHTML = `<table class="pf-tbl" style="font-size:11px"><thead><tr><th>领域</th>
       ${d.cols.map(c => `<th>${esc(c.name)}</th>`).join('')}</tr></thead><tbody>
       ${d.rows.map(r => `<tr><td><b>${esc(r.name)}</b></td>
-        ${r.cells.map(c => `<td style="text-align:center;${c.count ? '' : 'color:#9aa7b4'}">${c.count || '·'}</td>`).join('')}
+        ${r.cells.map(c => `<td style="text-align:center;${c.count ? '' : 'color:var(--faint,#9aa7b4)'}">${c.count || '·'}</td>`).join('')}
       </tr>`).join('')}</tbody></table>`;
   } catch (e) { box.innerHTML = esc(e.message); }
 }

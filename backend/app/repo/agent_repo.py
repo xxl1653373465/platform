@@ -91,17 +91,47 @@ def delete_agent_row(agent_id: str) -> None:
 # ---------------------------------------------------------------- agent_plan
 
 def get_plan_row(session_id: str) -> dict | None:
-    return one("SELECT plan_json FROM agent_plan WHERE session_id=?", (session_id,))
+    # P1-3：只加载 active 计划；archived 旧任务不注入当前上下文
+    return one("SELECT plan_json,run_id,status,user_text FROM agent_plan "
+               "WHERE session_id=? AND COALESCE(status,'active')='active'", (session_id,))
 
 
-def upsert_plan(session_id: str, plan_json: str | None, title: str, done: int, total: int) -> None:
+def upsert_plan(session_id: str, plan_json: str | None, title: str, done: int, total: int,
+                run_id: str = "", user_text: str = "") -> None:
     execute(
-        """INSERT INTO agent_plan(session_id,plan_json,title,done,total,updated_at)
-           VALUES(?,?,?,?,?,?)
+        """INSERT INTO agent_plan(session_id,plan_json,title,done,total,run_id,user_text,status,updated_at)
+           VALUES(?,?,?,?,?,?,?,?,?)
            ON CONFLICT(session_id) DO UPDATE SET
              plan_json=excluded.plan_json, title=excluded.title,
-             done=excluded.done, total=excluded.total, updated_at=excluded.updated_at""",
-        (session_id, plan_json, title, done, total, now()))
+             done=excluded.done, total=excluded.total,
+             run_id=excluded.run_id, user_text=excluded.user_text,
+             status=excluded.status, updated_at=excluded.updated_at""",
+        (session_id, plan_json, title, done, total, run_id or "", user_text or "", "active", now()))
+
+
+def archive_plan(session_id: str) -> None:
+    """P1-3：归档当前计划（不删除，保留历史），供新任务重建。"""
+    execute("UPDATE agent_plan SET status='archived', updated_at=? WHERE session_id=?",
+            (now(), session_id))
+
+
+# ---------------------------------------------------------------- agent_note（草稿纸）
+
+def put_note(session_id: str, key: str, value: str) -> None:
+    execute("""INSERT INTO agent_note(session_id,key,value,updated_at) VALUES(?,?,?,?)
+               ON CONFLICT(session_id,key) DO UPDATE SET
+                 value=excluded.value, updated_at=excluded.updated_at""",
+            (session_id, key, value, now()))
+
+
+def get_note(session_id: str, key: str) -> str | None:
+    row = one("SELECT value FROM agent_note WHERE session_id=? AND key=?", (session_id, key))
+    return row.get("value") if row else None
+
+
+def list_notes(session_id: str) -> list[dict]:
+    return query("SELECT key,value,updated_at FROM agent_note WHERE session_id=? "
+                 "ORDER BY updated_at DESC LIMIT 50", (session_id,))
 
 
 def delete_plan(session_id: str) -> None:
@@ -143,8 +173,27 @@ def get_checkpoint(ck_id: str) -> dict | None:
 # ---------------------------------------------------------------- agent_tool_call
 
 def insert_tool_call(call_id: str, session_id: str, turn: int, tool_name: str, args_json: str,
-                     result: str, ok: int, verdict: str, duration_ms: int) -> None:
+                     result: str, ok: int, verdict: str, duration_ms: int,
+                     run_id: str = "") -> None:
     execute(
         """INSERT INTO agent_tool_call(call_id,session_id,turn,tool_name,args_json,
-           result,ok,verdict,duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)""",
-        (call_id, session_id, turn, tool_name, args_json, result, ok, verdict, duration_ms, now()))
+           result,ok,verdict,duration_ms,run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+        (call_id, session_id, turn, tool_name, args_json, result, ok, verdict,
+         duration_ms, run_id or "", now()))
+
+
+# ---------------------------------------------------------------- agent_turn_trace
+
+def insert_turn_trace(trace_id: str, run_id: str, session_id: str, turn: int,
+                      model: str, sys_chars: int, msg_chars: int, tool_chars: int,
+                      prompt_tokens: int, completion_tokens: int, stop_reason: str,
+                      tool_calls: int, latency_ms: int) -> None:
+    """P0-6：写一条逐轮 LLM trace。失败不影响主流程（调用方吞异常）。"""
+    execute(
+        """INSERT INTO agent_turn_trace(trace_id,run_id,session_id,turn,model,
+           sys_chars,msg_chars,tool_chars,prompt_tokens,completion_tokens,
+           stop_reason,tool_calls,latency_ms,created_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (trace_id, run_id or "", session_id, turn, model or "", sys_chars, msg_chars,
+         tool_chars, prompt_tokens, completion_tokens, stop_reason or "",
+         tool_calls, latency_ms, now()))

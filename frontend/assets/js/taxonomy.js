@@ -64,7 +64,7 @@ export async function mountPicker(host, opt = {}) {
         <span class="pf-mini">统一分类体系 · 与知识库/记忆/MCP/Skill/智能体共用</span>
         ${allowCreate ? '<button type="button" class="btn tiny" data-tax-new>＋ 新建分类</button>' : ''}
       </div>
-      <div class="tax-box" style="max-height:${opt.compact ? 200 : 300}px;overflow:auto;border:1px solid #e5edf5;border-radius:8px;padding:8px;background:#fbfdff">
+      <div class="tax-box" style="max-height:${opt.compact ? 200 : 300}px;overflow:auto;border:1px solid var(--line,#e5edf5);border-radius:8px;padding:8px;background:var(--panel,#fbfdff)">
         ${fs.map(f => `
           <div style="margin-bottom:7px">
             <div class="pf-mini" style="color:${esc(f.color || '#1f5fbf')};font-weight:600;margin-bottom:3px">
@@ -128,7 +128,7 @@ export function openManager(onChange) {
       <label class="pf-field"><b>说明</b><input class="pf-input" id="tx-fdesc"></label>
     </div>
     <div class="pf-actions"><button class="btn small" data-tax-addf>创建维度</button></div>
-    <hr style="border:none;border-top:1px solid #eef2f7;margin:12px 0">
+    <hr style="border:none;border-top:1px solid var(--line-2,#eef2f7);margin:12px 0">
     <div class="pf-form">
       <label class="pf-field"><b>所属维度</b><select class="pf-select" id="tx-facet"></select></label>
       <label class="pf-field"><b>上级分类（可空）</b><select class="pf-select" id="tx-parent"><option value="">顶层</option></select></label>

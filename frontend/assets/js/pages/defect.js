@@ -117,14 +117,14 @@ export default async function (q) {
         if (br) {
           br.textContent = D.review === 'pass' ? '已通过' : D.review === 'pending' ? '待确认'
             : D.review === 'fail' ? `第 ${D.round} 轮不通过` : '';
-          br.style.background = D.review === 'pass' ? '#e6f4ea' : D.review === 'pending' ? '#fff4e0' : D.review === 'fail' ? '#fde8e6' : '';
-          br.style.color = D.review === 'pass' ? '#1a7f37' : D.review === 'pending' ? '#a15c07' : D.review === 'fail' ? '#b42318' : '';
+          br.style.background = D.review === 'pass' ? 'var(--ok-soft,#e6f4ea)' : D.review === 'pending' ? 'var(--amber-soft,#fff4e0)' : D.review === 'fail' ? 'var(--danger-soft,#fde8e6)' : '';
+          br.style.color = D.review === 'pass' ? 'var(--ok,#1a7f37)' : D.review === 'pending' ? 'var(--amber,#a15c07)' : D.review === 'fail' ? 'var(--danger,#b42318)' : '';
         }
         const bt = $('#df-badge-train');
         if (bt) {
           const n = D.corrections.filter(c => !c.refluxed).length;
           bt.textContent = n ? `待回流 ${n}` : '';
-          bt.style.background = n ? '#fff4e0' : ''; bt.style.color = n ? '#a15c07' : '';
+          bt.style.background = n ? 'var(--amber-soft,#fff4e0)' : ''; bt.style.color = n ? 'var(--amber,#a15c07)' : '';
         }
         setText('df-sel-mini', `已选 ${D.selected.length}/${CAT.length} 模型`);
       }
@@ -142,23 +142,11 @@ export default async function (q) {
       }
 
       function renderLoopbar() {
-        const running = D.batch.status === 'running';
-        const processing = D.process.status === 'running';
-        const done = D.process.status === 'done';
-        const steps = [
-          { n: '1', t: '导入数模', d: D.dir ? `${D.files.filter(f => f.exists).length} 个数模` : '待导入', s: D.dir ? 'done' : 'on' },
-          { n: '2', t: '缺陷识别', d: `${totalQty()} 处 / ${visTypes().length} 类`, s: running ? 'on' : D.batch.status === 'done' ? 'done' : '' },
-          { n: '3', t: '选择方法并处理', d: `第 ${D.round} 轮`, s: processing ? 'on' : done ? 'done' : D.review === 'fail' ? 'fail' : '' },
-          { n: '4', t: '人工确认', d: reviewLabel(), s: D.review === 'pending' ? 'on' : D.review === 'pass' ? 'done' : D.review === 'fail' ? 'fail' : '' },
-          { n: '5', t: '干净数模 → 网格生成', d: `${cleanCount()} 个数模`, s: D.review === 'pass' ? 'done' : '' },
-        ];
-        setHTML('df-loopbar', `<div class="df-loopround">第 <b>${D.round}</b> 轮</div><div class="df-loopsteps">${steps.map(s =>
-          `<div class="df-lstep ${s.s}"><span class="n">${s.n}</span><div><b>${esc(s.t)}</b><em>${esc(s.d)}</em></div></div>`).join('<i class="df-larr">→</i>')}</div><div class="df-loopreturn${D.review === 'fail' ? ' on' : ''}">不通过 ↺ 回到识别 · 换方法再处理</div>`);
         const lb = $('#df-loopback');
         if (lb) {
           if (D.loopback) {
             lb.hidden = false;
-            lb.innerHTML = `<span class="ic">↺</span><div><b>第 ${D.round} 轮：${esc(D.loopReason || '人工确认不通过')}</b><span>已自动回到「识别结果」重新识别；请查看新增缺陷，换用其他处理方法后再处理。处理不通过不会进入增量训练；识别有误才走标注训练。</span></div>`;
+            lb.innerHTML = `<span class="ic">↺</span><b>第 ${D.round} 轮回环：${esc(D.loopReason || '人工确认不通过')}</b><span class="df2-lb-sub">请查看缺陷并调整处理方法</span>`;
           } else { lb.hidden = true; lb.innerHTML = ''; }
         }
       }
@@ -221,33 +209,50 @@ export default async function (q) {
           || '<div class="evt"><span class="t">—</span><span class="ty task">task</span><span class="m">等待批量识别…</span></div>');
       }
 
-      /* v3.22 用户口径：「我这里显示就是我导入模型识别，然后能够识别出多少缺陷就可以了」。
-         只留两个大数字：导入几个数模 → 检测出多少处缺陷。
-         「覆盖类型 / 待人工判定 / 几何命中」等次要读数移到「检测详情」弹窗。 */
       function heroHTML() {
         const nf = D.files.filter(f => f.exists).length;
         const kinds = Object.keys(kindMap()).length;
-        return `<div class="df-hero-nums two">
-          <div class="hn files"><span class="hk">导入数模</span><span class="hv">${nf}<small>个</small></span></div>
-          <div class="hn arrow">→</div>
-          <div class="hn total"><span class="hk">检测出缺陷</span><span class="hv">${totalQty()}<small>处 · ${kinds} 类</small></span></div>
-        </div>`;
+        const qty = totalQty();
+        return `<span class="df2-stat">导入 <b>${nf}</b> 个数模</span>
+          <span class="df2-sep">·</span>
+          <span class="df2-stat">检出 <b>${qty}</b> 处缺陷（${kinds} 类）</span>
+          <span class="df2-sep">·</span>
+          <span class="df2-stat">第 <b>${D.round}</b> 轮</span>`;
       }
       function kindMap() {
         const map = {};
-        visible().forEach(d => { const g = map[d.type] = map[d.type] || { n: 0, qty: 0 }; g.n++; g.qty += d.count || 0; });
+        visible().forEach(d => {
+          const g = map[d.type] = map[d.type] || { n: 0, qty: 0, files: new Set() };
+          g.n++;
+          g.qty += d.count || 0;
+          if (d.file) g.files.add(d.file);
+        });
         return map;
       }
-      /* 每类缺陷一张彩色卡：色条 + 彩色图标 + 彩色大数字，按处数降序（最严重排最前） */
+      /* 紧凑工程表格：按处数降序展示每类缺陷的数量、占比、涉及数模数，点行直接看明细 */
       function typeSummaryHTML() {
         const map = kindMap(), keys = Object.keys(map);
-        if (!keys.length) return '<div class="note">尚未检测：导入数模后点「开始缺陷检测」。</div>';
+        if (!keys.length) return '<div class="pf-empty" style="margin:14px">尚未检测：导入数模后点「开始缺陷检测」。</div>';
         keys.sort((a, b) => map[b].qty - map[a].qty);
         const total = totalQty() || 1;
-        return keys.map(k => `<div class="df-kind" data-kind="${esc(k)}" style="${kindStyle(k)}" title="点击查看该类的明细证据">
-          <span class="dk-ic">${thumb(k)}</span>
-          <span class="dk-t"><b>${esc(typeOf(k).name)}</b><i class="dk-bar"><u style="width:${Math.round(map[k].qty / total * 100)}%"></u></i></span>
-          <span class="dk-n">${map[k].qty}<small>处</small></span></div>`).join('');
+        const rows = keys.map(k => {
+          const item = map[k];
+          const pctVal = Math.round(item.qty / total * 100);
+          const color = kc(k);
+          const meta = typeOf(k);
+          const fileNames = [...item.files].slice(0, 3).join('、') + (item.files.size > 3 ? ` 等 ${item.files.size} 个` : '');
+          return `<tr class="df2-row" data-kind="${esc(k)}">
+            <td><div class="df2-type"><span class="df2-dot" style="background:${color}"></span><b>${esc(meta.name)}</b></div></td>
+            <td class="mono" style="font-weight:700">${item.qty} 处</td>
+            <td style="width:180px"><div class="df2-bar-wrap"><div class="df2-bar"><i style="width:${pctVal}%;background:${color}"></i></div><span class="mono tiny">${pctVal}%</span></div></td>
+            <td class="note">${item.files.size ? esc(fileNames) : `${item.n} 条记录`}</td>
+            <td style="width:92px;text-align:right"><button type="button" class="btn tiny" data-kind="${esc(k)}">查看明细</button></td>
+          </tr>`;
+        }).join('');
+        return `<table class="table-v3 df2-tbl">
+          <thead><tr><th>缺陷类型</th><th style="width:96px">数量</th><th style="width:180px">占比</th><th>涉及数模</th><th style="width:92px;text-align:right">操作</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>`;
       }
 
       function renderAgg() {
@@ -256,7 +261,7 @@ export default async function (q) {
         setHTML('df-type-summary', typeSummaryHTML());
         renderBranchTip();
         // 点某一类 → 直接打开明细弹窗并只看这一类
-        $$('#df-type-summary [data-kind]').forEach(c => c.onclick = () => openDetailModal(c.dataset.kind));
+        $$('#df-type-summary tr[data-kind]').forEach(c => c.onclick = () => openDetailModal(c.dataset.kind));
       }
 
       function methodOptsHTML(d) {

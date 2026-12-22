@@ -59,9 +59,16 @@ def recall(query_text: str = "", domain: str = "", kind: str = "",
     strong, weak = _split_terms(query_text)
     has_query = bool(strong or weak)
 
-    def score(blob: str) -> int:
-        b = (blob or "").lower()
-        return sum(4 for t in strong if t in b) + sum(1 for t in weak if t in b)
+    def field_score(head: str, body: str) -> int:
+        """P1-5：字段加权——键/标题命中比正文命中更能说明相关性。
+
+        原实现对整段 blob 一视同仁，导致「evidence 里提到一次」和「key 就是这个词」
+        得分相同，真正该召回的参数被长正文淹没。
+        """
+        h, b = (head or "").lower(), (body or "").lower()
+        head_hit = sum(6 for t in strong if t in h) + sum(2 for t in weak if t in h)
+        body_hit = sum(3 for t in strong if t in b) + sum(1 for t in weak if t in b)
+        return head_hit + body_hit
 
     def domain_ok(row: dict) -> bool:
         if not domain:
@@ -78,8 +85,9 @@ def recall(query_text: str = "", domain: str = "", kind: str = "",
                     continue
                 if not domain_ok(p):
                     continue
-                s = score(f"{p.get('key', '')} {p.get('value', '')} {p.get('domain', '')} "
-                          f"{p.get('model', '')} {p.get('part', '')}")
+                s = field_score(
+                    f"{p.get('key', '')} {p.get('domain', '')} {p.get('model', '')} {p.get('part', '')}",
+                    f"{p.get('value', '')}")
                 if has_query and s <= 0:
                     continue
                 scored.append((s, p))
@@ -94,7 +102,8 @@ def recall(query_text: str = "", domain: str = "", kind: str = "",
                     continue
                 if not domain_ok(e):
                     continue
-                s = score(f"{e.get('title', '')} {e.get('statement', '')} {e.get('evidence', '')}")
+                s = field_score(e.get("title", ""),
+                                f"{e.get('statement', '')} {e.get('evidence', '')}")
                 if has_query and s <= 0:
                     continue
                 scored.append((s, e))
@@ -107,7 +116,7 @@ def recall(query_text: str = "", domain: str = "", kind: str = "",
                     continue
                 blob = " ".join(str(v) for k, v in row.items()
                                 if k not in ("id", "updated_at") and isinstance(v, str))
-                s = score(blob)
+                s = field_score(row.get("task_id", ""), blob)
                 if has_query and s <= 0:
                     continue
                 scored.append((s, row))

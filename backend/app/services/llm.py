@@ -13,6 +13,13 @@ def _rejects_thinking_param(status_code: int, detail: str) -> bool:
     return "enable_thinking" in low or "extra_forbidden" in low or "unrecognized" in low or "unknown" in low
 
 
+def _rejects_multimodal(status_code: int, detail: str) -> bool:
+    if status_code not in (400, 422):
+        return False
+    low = (detail or "").lower()
+    return any(k in low for k in ("image_url", "multimodal", "vision", "content", "array", "list"))
+
+
 def chat(messages: list[dict], *, model: str | None = None, model_id: str | None = None,
          temperature: float = 0.3, max_tokens: int = 1200, timeout: float = 90.0,
          json_mode: bool = False, enable_thinking: bool | None = False) -> dict:
@@ -43,6 +50,12 @@ def chat(messages: list[dict], *, model: str | None = None, model_id: str | None
         if _rejects_thinking_param(r.status_code, r.text) and "enable_thinking" in body:
             body.pop("enable_thinking", None)
             r = sync_client().post(url, headers=llm_config.auth_headers(cfg), json=body, timeout=timeout)
+        if _rejects_multimodal(r.status_code, r.text):
+            from .document_loader import flatten_multimodal_messages
+            flat_msgs, changed = flatten_multimodal_messages(body["messages"])
+            if changed:
+                body["messages"] = flat_msgs
+                r = sync_client().post(url, headers=llm_config.auth_headers(cfg), json=body, timeout=timeout)
     except Exception as exc:
         raise err("LLM_UNAVAILABLE", f"LLM 请求异常：{type(exc).__name__}: {exc}") from exc
     if r.status_code >= 400:
@@ -108,6 +121,14 @@ def chat_stream(messages: list[dict], *, model_id: str | None = None,
                     if _attempt == 0 and "enable_thinking" in body and _rejects_thinking_param(r.status_code, detail):
                         body.pop("enable_thinking", None)
                         retry_without_thinking = True
+                    elif _attempt == 0 and _rejects_multimodal(r.status_code, detail):
+                        from .document_loader import flatten_multimodal_messages
+                        flat_msgs, changed = flatten_multimodal_messages(body["messages"])
+                        if changed:
+                            body["messages"] = flat_msgs
+                            retry_without_thinking = True
+                        else:
+                            raise err("LLM_UNAVAILABLE", f"LLM HTTP {r.status_code}: {detail}")
                     else:
                         raise err("LLM_UNAVAILABLE", f"LLM HTTP {r.status_code}: {detail}")
                 if not retry_without_thinking:
