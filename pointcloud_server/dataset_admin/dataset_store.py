@@ -369,7 +369,7 @@ def _safe_classification_path(business_id: str, domain_id: str, name: str) -> Pa
     try:
         target.relative_to(root)
     except ValueError:
-        raise DatasetError("分类路径越界")
+        raise DatasetError("分类路径越界") from None
     return target
 
 
@@ -381,7 +381,7 @@ def _safe_dataset_path(business_id: str, domain_id: str, classification: str, na
     try:
         target.relative_to(root)
     except ValueError:
-        raise DatasetError("数据集路径越界")
+        raise DatasetError("数据集路径越界") from None
     return target
 
 

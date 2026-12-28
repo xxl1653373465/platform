@@ -74,6 +74,15 @@ def forget(pid: str, request: Request):
     cu = current_user(request)
     require(cu, "memory_write")
     memory_repo.delete_param(pid)
+    # 若该参数仍在待审批队列中，同步撤回孤儿待审项，防止治理页残留指向不存在参数的卡片
+    try:
+        from ..repo import approval_repo
+        for ap in approval_repo.list_items("memory", "pending"):
+            if ap.get("type") == "param" and ap.get("target") == pid:
+                approval_repo.clear_staged(ap["uid"])
+                approval_repo.delete_item(ap["uid"])
+    except Exception:
+        pass
     try:
         from ..services import taxonomy
         taxonomy.clear_entity("memory_param", pid)

@@ -506,6 +506,10 @@ def init_db() -> None:
     # v3.25：缺陷目录入库（首次从 Python 常量 seed，之后以 DB 为准）
     from ..services.defect_store import seed_if_empty
     seed_if_empty()
+    # 单目录自包含架构：目录移动/跨机解压后自动将库内路径列重定位到当前项目目录
+    with _lock:
+        from .relocate import auto_relocate_if_needed
+        auto_relocate_if_needed(conn())
 
 
 def log(level: str, source: str, message: str) -> None:

@@ -7,15 +7,25 @@ function tabs(a){return `<div class="pf-tabs">${[['params','参数记忆'],['exp
 /* v3.26 卡片化：与知识库 libCard 同结构（pf-sec 白底圆角大卡），不再用表格。
    data-card-click 标记整卡可点击弹详情（按钮区域除外）。 */
 function paramCard(p){
-  return `<div class="pf-sec pf-clickable" data-card-click="p:${p.id}"><div class="pf-between"><b>${esc(p.key)}</b>${chip(p.status||'published',p.status==='pending'?'warn':'ok')}</div>
-    <div class="pf-mono" style="margin:6px 0;font-size:15px;font-weight:600;color:var(--brand,#1d4ed8)">${esc(p.value)}</div>
-    <div class="pf-row" style="flex-wrap:wrap;gap:3px;margin:4px 0">${tagChips(p.facet_tags)}</div>
-    <div class="pf-row" style="gap:6px;margin:4px 0">${chip(p.scope)}${chip('置信 '+p.confidence,'info')}</div>
-    <div class="pf-mini">来源：${esc(p.source_task||'—')} · ${esc(fmtTime(p.updated_at))}</div>
-    <div class="pf-actions">${can('memory_write')?`<button class="btn tiny" data-p-tags="${p.id}">分类</button><button class="btn tiny" data-forget="${p.id}">删除</button>`:''}</div></div>`;
+  return `<div class="pf-sec pf-clickable kb-lib-card" data-card-click="p:${p.id}">
+    <div class="pf-between"><b class="card-h-title">${esc(p.key)}</b>${chip(p.status||'published',p.status==='pending'?'warn':'ok')}</div>
+    <div class="pf-mono" style="margin:6px 0;font-size:15px;font-weight:600;color:var(--brand,#4f9cff)">${esc(p.value)}</div>
+    <div class="kb-lib-meta">${esc(p.scope)} · 置信 ${p.confidence} · ${esc(p.source_task||'—')}</div>
+    ${(p.facet_tags||[]).length?`<div class="pf-row kb-lib-tags">${tagChips(p.facet_tags)}</div>`:''}
+    <div class="pf-between kb-lib-foot">
+      <span class="pf-mini">${esc(fmtTime(p.updated_at))}</span>
+      <div class="pf-actions card-hover-acts">${can('memory_write')?`<button class="btn tiny" data-p-tags="${p.id}">分类</button><button class="btn tiny" data-forget="${p.id}">删除</button>`:''}</div>
+    </div>
+  </div>`;
 }
 function expCard(e){
-  return `<div class="pf-sec pf-clickable" data-card-click="e:${e.id}"><div class="pf-between"><b>${esc(e.title)}</b>${chip(e.scope)}</div><div class="pf-sub" style="margin:6px 0">${esc((e.statement||'').slice(0,150))}${(e.statement||'').length>150?'…':''}</div><div class="pf-row" style="flex-wrap:wrap;gap:3px;margin:4px 0">${tagChips(e.facet_tags)}</div><div class="pf-mini">证据：${esc(e.evidence||'—')} · 复用 ${e.frequency}</div><div class="pf-actions"><button class="btn tiny primary" data-promote="${e.id}">升级为知识</button>${can('memory_write')?`<button class="btn tiny" data-e-tags="${e.id}">分类</button>`:''}<button class="btn tiny" data-reuse="${e.id}">复用</button><button class="btn tiny" data-share="${e.id}">提交共享</button>${can('memory_write')?`<button class="btn tiny" data-del-e="${e.id}">删除</button>`:''}</div></div>`;
+  return `<div class="pf-sec pf-clickable kb-lib-card" data-card-click="e:${e.id}">
+    <div class="pf-between"><b class="card-h-title">${esc(e.title)}</b>${chip(e.scope)}</div>
+    <div class="pf-sub kb-lib-desc">${esc((e.statement||'').slice(0,140))}${(e.statement||'').length>140?'…':''}</div>
+    <div class="kb-lib-meta">证据：${esc(e.evidence||'—')} · 复用 ${e.frequency}</div>
+    ${(e.facet_tags||[]).length?`<div class="pf-row kb-lib-tags">${tagChips(e.facet_tags)}</div>`:''}
+    <div class="pf-actions card-hover-acts" style="margin-top:8px"><button class="btn tiny primary" data-promote="${e.id}">升级为知识</button><button class="btn tiny" data-reuse="${e.id}">复用</button><button class="btn tiny" data-share="${e.id}">共享</button>${can('memory_write')?`<button class="btn tiny" data-e-tags="${e.id}">分类</button><button class="btn tiny" data-del-e="${e.id}">删除</button>`:''}</div>
+  </div>`;
 }
 /* v3.21 分组标题：新建按钮放在**各自页签分组标题最右侧**，
    不再堆在顶部公共工具条（顶部只留筛选/搜索这类全局操作）。 */

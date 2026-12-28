@@ -11,7 +11,7 @@ from typing import cast
 from .core.config import APP_NAME, APP_VERSION, FRONTEND_DIR
 from .core.db import init_db, log
 from .core.errors import ApiError, api_error_handler, generic_error_handler
-from .api import system, users, services, tasks, chat, knowledge, approvals, memory, models, tools, monitor, flow, graph, defect_ops, parts_ops, part_studio, geometry, kb_facets, agent_mode, llm_admin, agent_registry, taxonomy, mcp_gateway
+from .api import system, users, services, tasks, chat, knowledge, approvals, memory, models, tools, monitor, flow, graph, defect_ops, parts_ops, part_studio, geometry, kb_facets, agent_mode, llm_admin, agent_registry, taxonomy, mcp_gateway, multimodal_kb
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -48,7 +48,7 @@ app.add_exception_handler(Exception, generic_error_handler)
 # monitor / agent_registry 必须先于 chat 注册：
 # chat 的 /agents/{agent_id} 会遮蔽 /agents/activity、/agents/registry、/agents/mountable。
 for r in (system.router, users.router, services.router, tasks.router, monitor.router, agent_registry.router,
-          chat.router, knowledge.router,
+          chat.router, knowledge.router, multimodal_kb.router,
           approvals.router, memory.router, models.router, tools.router, mcp_gateway.router, flow.router, graph.router, defect_ops.router, parts_ops.router, part_studio.router, geometry.router,
           kb_facets.router, agent_mode.router, llm_admin.router, taxonomy.router):
     app.include_router(r)

@@ -95,6 +95,37 @@ def first_chunk_text(file_id: str) -> str:
     return (one("SELECT text FROM kb_chunk WHERE file_id=? AND seq=0", (file_id,)) or {}).get("text", "")
 
 
+def sampled_file_text(file_id: str, max_chars: int = 8000) -> str:
+    """抽取文档多段采样正文（首部连续段 + 尾部段），避免长文档仅取 seq=0 漏掉后文实体与标签。"""
+    if not file_id:
+        return ""
+    rows = query("SELECT seq, text FROM kb_chunk WHERE file_id=? ORDER BY seq ASC LIMIT 16", (file_id,))
+    if not rows:
+        return ""
+    parts: list[str] = []
+    total = 0
+    for r in rows:
+        t = (r.get("text") or "").strip()
+        if not t:
+            continue
+        take = t[: max(0, max_chars - total)]
+        if take:
+            parts.append(take)
+            total += len(take)
+        if total >= max_chars:
+            break
+    return "\n\n".join(parts)
+
+
+def chunks_of_file_with_model(file_id: str) -> list[dict]:
+    if not file_id:
+        return []
+    return query(
+        "SELECT chunk_id, COALESCE(embed_model,'local-bge') AS embed_model FROM kb_chunk WHERE file_id=?",
+        (file_id,),
+    )
+
+
 def count_chunks(lid: str) -> int:
     return (one("SELECT COUNT(*) c FROM kb_chunk WHERE library_id=?", (lid,)) or {"c": 0})["c"]
 
@@ -395,6 +426,14 @@ def chunk_with_neighbors(chunk_id: int, window: int = 2) -> list[dict]:
 
 def library_ids_by_domain(domain: str) -> list[dict]:
     return query("SELECT library_id FROM knowledge_library WHERE domain=?", (domain,))
+
+
+def library_ids_by_domains(domains: list[str]) -> list[dict]:
+    vals = [d for d in dict.fromkeys(domains or []) if d]
+    if not vals:
+        return []
+    ph = ",".join("?" for _ in vals)
+    return query(f"SELECT library_id FROM knowledge_library WHERE domain IN ({ph})", vals)
 
 
 def seed_library(lid: str, name: str, desc: str, scope: str, ts: str, color: str,

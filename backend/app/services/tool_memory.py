@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import os
 import threading
-from pathlib import Path
 from typing import Any
 
 from ..core.config import DATA_DIR
@@ -64,8 +63,10 @@ def remember(tool_name: str, args: dict[str, Any] | None) -> dict[str, Any]:
         return {}
     with _LOCK:
         data = _load()
-        entry = data.get(name) if isinstance(data.get(name), dict) else {}
-        prev = entry.get("params") if isinstance(entry.get("params"), dict) else {}
+        raw_entry = data.get(name)
+        entry: dict[str, Any] = raw_entry if isinstance(raw_entry, dict) else {}
+        raw_prev = entry.get("params")
+        prev: dict[str, Any] = raw_prev if isinstance(raw_prev, dict) else {}
         merged = {**prev, **clean}
         data[name] = {"params": merged, "updated_at": now()}
         _save(data)
@@ -82,7 +83,8 @@ def merge_defaults(tool_name: str, args: dict[str, Any] | None) -> dict[str, Any
         entry = _load().get(name)
     if not isinstance(entry, dict):
         return base
-    saved = entry.get("params") if isinstance(entry.get("params"), dict) else {}
+    raw_saved = entry.get("params")
+    saved: dict[str, Any] = raw_saved if isinstance(raw_saved, dict) else {}
     for k, v in saved.items():
         if k not in base or base[k] in (None, ""):
             base[k] = v

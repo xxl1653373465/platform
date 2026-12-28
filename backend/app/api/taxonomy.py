@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Request
 
-from ..core.security import current_user, require, TAXONOMY_ENTITY_PERM
+from ..core.security import current_user, require, can, scope_visible, TAXONOMY_ENTITY_PERM
 from ..core.db import one
 from ..core.errors import err
 from ..core import events
@@ -206,14 +206,42 @@ def suggest_entity(etype: str, eid: str, text: str = "", title: str = ""):
     return {"items": taxonomy.suggest(text, title or taxonomy.entity_name(etype, eid))}
 
 
+def _filter_taxonomy_entities(cu: dict, res: dict) -> dict:
+    """按当前用户 RBAC 与 scope 过滤跨模块反查结果，防止只读访客/外部协作方经分类树越权窥探私有知识或记忆。"""
+    if cu.get("role") in ("admin", "expert"):
+        return res
+    scoped_tables = {
+        "kb_entry": ("knowledge_entry", "entry_id", "knowledge_read"),
+        "kb_library": ("knowledge_library", "library_id", "knowledge_read"),
+        "memory_param": ("memory_param", "id", "memory_read"),
+        "memory_experience": ("memory_experience", "id", "memory_read"),
+    }
+    kept = []
+    for it in (res.get("items") or []):
+        et = it.get("entity_type") or ""
+        spec = scoped_tables.get(et)
+        if not spec:
+            kept.append(it)
+            continue
+        tbl, pk, perm = spec
+        if not can(cu, perm):
+            continue
+        row = one(f"SELECT scope, project FROM {tbl} WHERE {pk}=?", (it.get("entity_id") or "",))
+        if not row or scope_visible(cu, row):
+            kept.append(it)
+    return {**res, "items": kept, "total": len(kept)}
+
+
 # ------------------------------------------------------------------ 反查 / 组合查询
 @router.get("/taxonomy/tag/{tag_id}/entities")
-def tag_entities(tag_id: str, entity_type: str = "", children: int = 1):
-    return taxonomy.entities_of(tag_id, entity_type, bool(children))
+def tag_entities(tag_id: str, request: Request, entity_type: str = "", children: int = 1):
+    cu = current_user(request)
+    return _filter_taxonomy_entities(cu, taxonomy.entities_of(tag_id, entity_type, bool(children)))
 
 
 @router.post("/taxonomy/query")
 def query_entities(body: dict, request: Request):
-    current_user(request)
-    return taxonomy.query_entities(body.get("filters") or {}, body.get("entity_type", ""),
-                                   int(body.get("limit", 200)))
+    cu = current_user(request)
+    res = taxonomy.query_entities(body.get("filters") or {}, body.get("entity_type", ""),
+                                  int(body.get("limit", 200)))
+    return _filter_taxonomy_entities(cu, res)

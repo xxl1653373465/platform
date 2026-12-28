@@ -12,17 +12,38 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 from typing import cast
 
 from fastapi import Request
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+_SMOKE_TMP = tempfile.TemporaryDirectory(prefix="cfd_agent_smoke_")
+_SMOKE_DATA = Path(_SMOKE_TMP.name) / "data"
+_SMOKE_DATA.mkdir(parents=True, exist_ok=True)
+_SMOKE_DB = _SMOKE_DATA / "smoke.db"
 os.environ.setdefault("MESH_SANDBOX", "1")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
-from app.core.db import init_db, execute, one, query          # noqa: E402
+import app.core.config as _cfg_mod                             # noqa: E402
+import app.core.db as _db_mod                                  # noqa: E402
+
+# 若本地存在真实 platform.db，利用 SQLite 在线备份 API 复制隔离快照（只读快照拷贝，绝不写入生产库）；
+# 若不存在则走完整 startup 种子初始化。
+_PROD_DB = _cfg_mod.DB_PATH
+if _PROD_DB.is_file():
+    with sqlite3.connect(f"file:{_PROD_DB.as_posix()}?mode=ro", uri=True) as _src, sqlite3.connect(str(_SMOKE_DB)) as _dst:
+        _src.backup(_dst)
+
+_cfg_mod.DATA_DIR = _SMOKE_DATA
+_cfg_mod.DB_PATH = _SMOKE_DB
+_db_mod.DB_PATH = _SMOKE_DB
+
+from app.core.db import execute, one, query                   # noqa: E402
 from app.repo import chat_repo                                 # noqa: E402
+from app.services.knowledge.fake_vector_store import use_fake_vector_store  # noqa: E402
 from app.services.agent import (                               # noqa: E402
     planner, reflection, tool_exec, context, checkpoint, session as sess_mod, loop as loop_mod,
 )
@@ -222,7 +243,7 @@ async def test_tool_guards() -> None:
     r1 = await ex._execute_one(tc1, 1)
     r2 = await ex._execute_one({**tc1, "id": "g2"}, 1)
     check("首次同参调用真实执行", len(calls) == 1 and "success" in r1["result"])
-    check("第 2 次同参成功调用被拦截（不执行）", len(calls) == 1 and r2.get("duplicate_call"))
+    check("第 2 次同参成功调用被拦截（不执行）", bool(len(calls) == 1 and r2.get("duplicate_call")))
     r3 = await ex._execute_one({**tc1, "id": "g3"}, 1)
     check("第 3 次同参调用判失败", len(calls) == 1 and '"error"' in r3["result"]
           and "DUPLICATE_CALL" in r3["result"])
@@ -686,10 +707,10 @@ def test_memory_write_loop() -> None:
     from app.repo import approval_repo as apr
     stub = type("S", (), {"id": SID, "planner": None, "context": None,
                           "kb_cache": {}})()
-    out = lb._handle_internal({"name": "propose_memory", "args": {
+    out = must(lb._handle_internal({"name": "propose_memory", "args": {
         "kind": "param", "key": "弹体直径", "value": "388.5mm",
         "evidence": "GetMissileDimensions 回执 body_diameter=388.5", "domain": "导弹"}},
-        session=stub, agent=None)
+        session=stub, agent=None))
     check("propose_memory 提交待审", "待审" in out.get("message", ""), out.get("message", ""))
     pending = apr.list_items(module="memory")
     hit = [p for p in pending if "弹体直径" in (p.get("title") or "")]
@@ -697,8 +718,8 @@ def test_memory_write_loop() -> None:
     if hit:
         check("待审项带依据", "GetMissileDimensions" in (hit[0].get("summary") or ""))
         apr.delete_item(hit[0]["uid"])
-    bad = lb._handle_internal({"name": "propose_memory", "args": {
-        "kind": "param", "value": "x"}}, session=stub, agent=None)
+    bad = must(lb._handle_internal({"name": "propose_memory", "args": {
+        "kind": "param", "value": "x"}}, session=stub, agent=None))
     check("无 evidence 被拒", "evidence" in bad.get("message", ""))
 
 
@@ -752,13 +773,13 @@ def test_context_v2() -> None:
     from app.services.agent import loop_builtin as lb
     stub = type("S", (), {"id": SID + "-note", "planner": None, "context": None,
                           "kb_cache": {}})()
-    w = lb._handle_internal({"name": "write_note", "args": {"key": "弹径", "value": "388.5mm"}},
-                            session=stub, agent=None)
+    w = must(lb._handle_internal({"name": "write_note", "args": {"key": "弹径", "value": "388.5mm"}},
+                                 session=stub, agent=None))
     check("write_note 写入成功", "已保存" in w.get("message", ""))
-    r = lb._handle_internal({"name": "read_note", "args": {"key": "弹径"}},
-                            session=stub, agent=None)
+    r = must(lb._handle_internal({"name": "read_note", "args": {"key": "弹径"}},
+                                 session=stub, agent=None))
     check("read_note 精确取回", "388.5mm" in r.get("message", ""))
-    lst = lb._handle_internal({"name": "read_note", "args": {}}, session=stub, agent=None)
+    lst = must(lb._handle_internal({"name": "read_note", "args": {}}, session=stub, agent=None))
     check("read_note 列键", "弹径" in lst.get("message", ""))
     execute("DELETE FROM agent_note WHERE session_id=?", (SID + "-note",))
 
@@ -787,18 +808,19 @@ def test_verifier_and_plan_lifecycle() -> None:
     # 完成全部子节点后父节点自动 done
     p.update_node("a1", "done")
     p.update_node("a2", "done")
-    check("子节点全完成后父自动 done", p._find_node("a").status == "done")
-    # plan_id 变化 → 新任务重建，不继承旧 done
+    check("子节点全完成后父自动 done", must(p._find_node("a")).status == "done")
+    # plan_id 变化且结构为全新任务 → 新任务重建，不继承旧 done
     p.create_plan("lc2", "新任务", [{"id": "b", "title": "步骤B"}])
-    check("新 plan_id 触发重建", p.plan.id == "lc2" and len(p.plan.children) == 1)
+    pl2 = must(p.plan)
+    check("新 plan_id 触发重建", pl2.id == "lc2" and len(pl2.children) == 1)
     check("重建不继承旧任务节点", p._find_node("a1") is None)
     # acceptance 字段持久化往返
     p3 = planner.HierarchicalPlanner(SID + "-acc", max_depth=3)
     p3.create_plan("ac1", "验收测试", [{"id": "x", "title": "检查",
                                         "acceptance": "最小角>10°"}])
     p4 = planner.HierarchicalPlanner(SID + "-acc", max_depth=3)
-    check("acceptance 持久化往返", p4._find_node("x").acceptance == "最小角>10°",
-          p4._find_node("x").acceptance)
+    nx = must(p4._find_node("x"))
+    check("acceptance 持久化往返", nx.acceptance == "最小角>10°", nx.acceptance)
     for sql in ("DELETE FROM agent_plan WHERE session_id=?",):
         execute(sql, (SID + "-lc",))
         execute(sql, (SID + "-acc",))
@@ -872,7 +894,8 @@ def test_orphan_tool_history() -> None:
 
 
 async def main() -> int:
-    init_db()
+    from app.main import startup as _app_startup
+    _app_startup()
     print("=" * 60)
     print("智能体核心回归（DeepAgent 移植验收）")
     print("=" * 60)
@@ -907,4 +930,15 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    try:
+        with use_fake_vector_store():
+            rc = asyncio.run(main())
+    finally:
+        try:
+            if _db_mod._conn is not None:
+                _db_mod._conn.close()
+                _db_mod._conn = None
+            _SMOKE_TMP.cleanup()
+        except Exception:
+            pass
+    sys.exit(rc)

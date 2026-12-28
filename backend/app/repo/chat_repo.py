@@ -35,10 +35,13 @@ def insert_user_message(sid: str, content: str, *, bump_session: bool = False,
 # 事务边界留服务层（session.persist），本层不开事务。
 
 def history_rows(sid: str, limit: int) -> list[dict]:
-    """role/content/seq 按 seq 倒序（服务层 reversed 转正序）。"""
+    """role/content/seq 按 seq 倒序（服务层 reversed 转正序），过滤空正文、内部提示与已被取代片段。"""
     return query(
         "SELECT role, content, seq FROM chat_message "
         "WHERE session_id=? AND role IN ('user','assistant') "
+        "AND TRIM(COALESCE(content,''))<>'' "
+        "AND COALESCE(json_extract(meta,'$.internal'),0)=0 "
+        "AND COALESCE(json_extract(meta,'$.superseded'),0)=0 "
         "ORDER BY seq DESC LIMIT ?", (sid, limit))
 
 
@@ -58,13 +61,19 @@ def update_session_memory_value(mid: str, value: str) -> None:
     execute("UPDATE session_memory SET value=?, updated_at=? WHERE id=?", (value, now(), mid))
 
 
+def update_session_memory_slot(mid: str, title: str, value: str) -> None:
+    execute("UPDATE session_memory SET title=?, value=?, updated_at=? WHERE id=?",
+            (title, value, now(), mid))
+
+
 def insert_session_memory(mid: str, sid: str, kind: str, title: str, value: str) -> None:
     execute("INSERT INTO session_memory(id,session_id,kind,title,value,created_at,updated_at) "
             "VALUES(?,?,?,?,?,?,?)", (mid, sid, kind, title, value, now(), now()))
 
 
 def session_memory_ids_desc(sid: str) -> list[dict]:
-    return query("SELECT id FROM session_memory WHERE session_id=? ORDER BY created_at DESC", (sid,))
+    return query("SELECT id FROM session_memory WHERE session_id=? "
+                 "ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC", (sid,))
 
 
 def delete_session_memory(mid: str) -> None:
@@ -77,7 +86,7 @@ def session_memory_prompt_rows(sid: str) -> list[dict]:
 
 
 def list_session_memories(sid: str) -> list[dict]:
-    return query("SELECT id, kind, title, value, created_at FROM session_memory "
+    return query("SELECT id, kind, title, value, created_at, updated_at FROM session_memory "
                  "WHERE session_id=? ORDER BY created_at", (sid,))
 
 

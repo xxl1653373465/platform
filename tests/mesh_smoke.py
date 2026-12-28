@@ -29,9 +29,10 @@ from pathlib import Path
 import requests
 
 B = "http://127.0.0.1:8010/api/v1"
-OUT = Path(r"E:\气动\智能平台\data\logs\tests")
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "data" / "logs" / "tests"
 OUT.mkdir(parents=True, exist_ok=True)
-DEMO = r"E:\气动\GS_Full-20261118174101\GridStarAgent\res\demo\missile.iges"
+DEMO = str(ROOT / "data" / "demo" / "missile.iges")
 
 results: list[dict] = []
 
@@ -141,7 +142,7 @@ rec("parts-correct-reflux",
     and pmark.get("status") == "corrected" and pmark.get("label") == "尾段",
     {"sample_id": sid, "judge": f01["judge"], "part": pmark})
 
-lb = Path(r"E:\气动\智能平台\data\annotations\parts\labels.jsonl")
+lb = ROOT / "data" / "annotations" / "parts" / "labels.jsonl"
 rec("parts-correct-labels-jsonl",
     lb.exists() and any(sid in ln for ln in lb.read_text(encoding="utf-8").splitlines()),
     {"path": str(lb)})

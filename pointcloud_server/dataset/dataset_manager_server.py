@@ -331,7 +331,7 @@ def main():
             print(f"[server] dataset root created: {root}", flush=True)
         except OSError as exc:
             raise SystemExit(
-                f"[server] dataset root not found and cannot create: {root} ({exc})")
+                f"[server] dataset root not found and cannot create: {root} ({exc})") from exc
 
     print(f"[server] dataset root = {root}", flush=True)
     print(f"[server] classifications = {list_classifications(root)}", flush=True)

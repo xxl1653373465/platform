@@ -296,7 +296,7 @@ function bindTree(host) {
     let usage = null;
     try { usage = await get('/taxonomy/tag/' + encodeURIComponent(tid) + '/entities'); } catch (e) { }
     const byType = {};
-    (usage?.items || []).forEach(x => { byType[x.entity_type_label || x.entity_type] = (byType[x.entity_type_label || x.entity_type] || 0) + 1; });
+    (usage?.items || []).forEach(x => { const k = x.type_label || x.entity_type_label || x.entity_type; byType[k] = (byType[k] || 0) + 1; });
     const lines = Object.entries(byType).map(([k, n]) => `${k} ${n} 个`).join(' · ');
     const body = `会连带删除其子章节，并解除<b>所有模块</b>对该分类的标记。<br>
       跨模块影响：<b>${usage?.total ?? '—'}</b> 个对象${lines ? '（' + esc(lines) + '）' : ''}。<br>
@@ -338,7 +338,7 @@ async function renderCatDetail(host, t, view) {
   let usage = null;
   try { usage = await get('/taxonomy/tag/' + encodeURIComponent(t.tag_id) + '/entities'); } catch (e) { }
   const byType = {};
-  (usage?.items || []).forEach(x => { const k = x.entity_type_label || x.entity_type; byType[k] = (byType[k] || 0) + 1; });
+  (usage?.items || []).forEach(x => { const k = x.type_label || x.entity_type_label || x.entity_type; byType[k] = (byType[k] || 0) + 1; });
   let kids = [];
   try {
     const all = await get('/kb/tags?facet_id=' + encodeURIComponent(curFacet) + '&tree=0');

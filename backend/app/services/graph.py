@@ -57,33 +57,57 @@ def _neo4j():
     return _driver
 
 
+def _mark_neo4j_error(exc: Exception) -> None:
+    """运行期 Neo4j 断连时立即重置缓存句柄并进入退避重连，防止死连接永久驻留。"""
+    global _driver, _next_try
+    with _neo4j_lock:
+        old = _driver
+        _driver = None
+        _status["connected"] = False
+        _status["error"] = f"{type(exc).__name__}: {exc}"
+        _next_try = time.monotonic() + 30.0
+    if old is not None:
+        try:
+            old.close()
+        except Exception:
+            pass
+
+
 def status() -> dict:
     _neo4j()
     return {**_status, "uri": NEO4J_URI, "cache_nodes": graph_repo.count_nodes(),
             "cache_edges": graph_repo.count_edges()}
 
 
-def _upsert_node(node_id: str, typ: str, label: str, props: dict, doc_id: str, refs: list[str] | None = None, fresh: bool = True):
-    graph_repo.upsert_node_row(node_id, typ, label, props, refs or [], doc_id, fresh)
+def _upsert_node(node_id: str, typ: str, label: str, props: dict, doc_id: str,
+                 refs: list[str] | None = None, fresh: bool = True, schema_version: int = 1):
+    graph_repo.upsert_node_row(node_id, typ, label, props, refs or [], doc_id, fresh, schema_version=schema_version)
     d = _neo4j()
     if d:
         try:
-            d.execute_query("MERGE (n:Entity {node_id:$id}) SET n.type=$type,n.label=$label,n.props=$props,n.doc_id=$doc,n.fresh=$fresh,n.created_at=$ts",
-                            id=node_id, type=typ, label=label, props=json.dumps(props, ensure_ascii=False),
-                            doc=doc_id, fresh=fresh, ts=now())
-        except Exception:
-            pass
+            d.execute_query(
+                "MERGE (n:Entity {node_id:$id}) SET n.type=$type,n.label=$label,n.props=$props,"
+                "n.doc_id=$doc,n.schema_version=$sv,n.fresh=$fresh,n.created_at=$ts",
+                id=node_id, type=typ, label=label, props=json.dumps(props, ensure_ascii=False),
+                doc=doc_id, sv=int(schema_version or 1), fresh=fresh, ts=now(),
+            )
+        except Exception as exc:
+            _mark_neo4j_error(exc)
 
 
-def _upsert_edge(eid: str, src: str, tgt: str, rel: str, conf: float, doc_id: str):
-    graph_repo.upsert_edge_row(eid, src, tgt, rel, conf, doc_id)
+def _upsert_edge(eid: str, src: str, tgt: str, rel: str, conf: float, doc_id: str, schema_version: int = 1):
+    graph_repo.upsert_edge_row(eid, src, tgt, rel, conf, doc_id, schema_version=schema_version)
     d = _neo4j()
     if d:
         try:
-            d.execute_query("MATCH (a:Entity {node_id:$s}),(b:Entity {node_id:$t}) MERGE (a)-[r:REL {relation:$rel}]->(b) SET r.confidence=$c,r.doc_id=$doc,r.fresh=true",
-                            s=src, t=tgt, rel=rel, c=conf, doc=doc_id)
-        except Exception:
-            pass
+            d.execute_query(
+                "MATCH (a:Entity {node_id:$s}),(b:Entity {node_id:$t}) "
+                "MERGE (a)-[r:REL {relation:$rel}]->(b) "
+                "SET r.confidence=$c,r.doc_id=$doc,r.schema_version=$sv,r.fresh=true",
+                s=src, t=tgt, rel=rel, c=conf, doc=doc_id, sv=int(schema_version or 1),
+            )
+        except Exception as exc:
+            _mark_neo4j_error(exc)
 
 
 def _schema_words() -> list[tuple[str, str]]:
@@ -114,21 +138,22 @@ def _schema_words() -> list[tuple[str, str]]:
         return []
 
 
-def extract(doc_id: str, text: str, entry_id: str | None = None, schema_version: int = 1) -> dict:
+def extract(doc_id: str, text: str, entry_id: str | None = None, schema_version: int | None = None) -> dict:
+    sv = int(schema_version) if schema_version is not None else graph_repo.get_schema_version()
     text = text or ""
     found = []
     for label, typ in list(ENTITIES) + _schema_words():
         if label.lower() in text.lower():
             nid = f"n-{uuid.uuid5(uuid.NAMESPACE_URL, typ + ':' + label).hex[:12]}"
             _upsert_node(nid, typ, label, {"source": "rule-extract"}, doc_id,
-                         [x for x in [entry_id] if x], True)
+                         [x for x in [entry_id] if x], True, schema_version=sv)
             found.append((nid, label, typ))
     by_label = {f[1]: f[0] for f in found}
     edges = []
     for pattern, a, rel, b in REL_PATTERNS:
         if a in by_label and b in by_label and re.search(pattern, text):
             eid = f"e-{uuid.uuid5(uuid.NAMESPACE_URL, a + rel + b).hex[:12]}"
-            _upsert_edge(eid, by_label[a], by_label[b], rel, 0.82, doc_id)
+            _upsert_edge(eid, by_label[a], by_label[b], rel, 0.82, doc_id, schema_version=sv)
             edges.append({"source": a, "relation": rel, "target": b, "confidence": 0.82})
     candidates = []
     for m in re.finditer(r"([A-Za-z_]{4,}(?:File|Mesh|Grid|Watertight|Domain|Block|Aniso)[A-Za-z]*)", text):
@@ -136,7 +161,7 @@ def extract(doc_id: str, text: str, entry_id: str | None = None, schema_version:
         if name not in by_label:
             candidates.append({"proposed_type": "Tool", "label": name, "sample": text[max(0, m.start() - 30):m.start() + 60]})
     return {"doc_id": doc_id, "nodes_added": len(found), "edges_added": len(edges),
-            "candidates": candidates[:8], "dropped": [], "schema_version": schema_version}
+            "candidates": candidates[:8], "dropped": [], "schema_version": sv}
 
 
 def _node_id(typ: str, label: str) -> str:
@@ -162,7 +187,8 @@ def add_node(label: str, typ: str = "Rule", props: dict | None = None, doc_id: s
     p.setdefault("source", "manual")
     if by:
         p["created_by"] = by
-    _upsert_node(nid, typ, label, p, doc_id or "", refs or [], True)
+    _upsert_node(nid, typ, label, p, doc_id or "", refs or [], True,
+                 schema_version=graph_repo.get_schema_version())
     return {"node_id": nid, "label": label, "type": typ, "merged": existed,
             "properties": p, "doc_id": doc_id or ""}
 
@@ -181,7 +207,8 @@ def add_edge(source_id: str, target_id: str, relation: str, confidence: float = 
     eid = f"e-{uuid.uuid5(uuid.NAMESPACE_URL, source_id + relation + target_id).hex[:12]}"
     conf = max(0.0, min(1.0, float(confidence)))
     eff_doc = doc_id or by or ""
-    _upsert_edge(eid, source_id, target_id, relation, conf, eff_doc)
+    _upsert_edge(eid, source_id, target_id, relation, conf, eff_doc,
+                 schema_version=graph_repo.get_schema_version())
     return {"edge_id": eid, "source_id": source_id, "target_id": target_id,
             "relation": relation, "confidence": conf}
 
@@ -198,8 +225,8 @@ def delete_node(node_id: str) -> dict:
     if d:
         try:
             d.execute_query("MATCH (n:Entity {node_id:$id}) DETACH DELETE n", id=node_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            _mark_neo4j_error(exc)
     return {"ok": True, "node_id": node_id, "label": n["label"], "deleted_edges": len(edges)}
 
 
@@ -215,8 +242,8 @@ def delete_edge(edge_id: str) -> dict:
                 "MATCH (a:Entity {node_id:$s})-[r:REL {relation:$rel}]->(b:Entity {node_id:$t}) DELETE r",
                 s=row["source_id"], t=row["target_id"], rel=row["relation"],
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            _mark_neo4j_error(exc)
     return {"ok": True, "edge_id": edge_id}
 
 

@@ -86,9 +86,10 @@ def count_edges() -> int:
     return (one("SELECT COUNT(*) c FROM graph_edge_cache") or {"c": 0})["c"]
 
 
-def upsert_edge_row(eid: str, src: str, tgt: str, rel: str, conf: float, doc_id: str) -> None:
+def upsert_edge_row(eid: str, src: str, tgt: str, rel: str, conf: float, doc_id: str,
+                    schema_version: int = 1) -> None:
     execute("""INSERT OR REPLACE INTO graph_edge_cache(edge_id,source_id,target_id,relation,confidence,doc_id,schema_version,fresh,created_at)
-               VALUES(?,?,?,?,?,?,1,1,?)""", (eid, src, tgt, rel, conf, doc_id, now()))
+               VALUES(?,?,?,?,?,?,?,1,?)""", (eid, src, tgt, rel, conf, doc_id, int(schema_version or 1), now()))
 
 
 def set_edge_doc(eid: str, doc_id: str) -> None:
@@ -140,3 +141,24 @@ def edges_of_node_limited(nid: str) -> list[dict]:
 def get_schema_payload() -> str | None:
     row = one("SELECT payload FROM graph_schema WHERE id=1")
     return row.get("payload") if row else None
+
+
+def get_schema_version() -> int:
+    row = one("SELECT version FROM graph_schema WHERE id=1")
+    return int((row or {}).get("version") or 1)
+
+
+def remove_entry_ref(entry_id: str) -> None:
+    """删除知识条目时同步剥离图谱节点 refs 中的悬空 entry_id。"""
+    if not entry_id:
+        return
+    rows = query("SELECT node_id, refs FROM graph_node_cache WHERE refs LIKE ?", (f"%{entry_id}%",))
+    for r in rows:
+        try:
+            refs = json.loads(r.get("refs") or "[]")
+        except Exception:
+            continue
+        if isinstance(refs, list) and entry_id in refs:
+            new_refs = [x for x in refs if x != entry_id]
+            execute("UPDATE graph_node_cache SET refs=? WHERE node_id=?",
+                    (json.dumps(new_refs, ensure_ascii=False), r["node_id"]))

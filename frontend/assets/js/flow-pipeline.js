@@ -69,6 +69,12 @@ const TOOL_LABELS = {
   read_knowledge_entry: '详读知识条目',
   read_knowledge_chunk: '详读文档原文',
   recall_memory: '召回长期记忆',
+  propose_memory: '沉淀经验记忆',
+  write_note: '写入共享草稿',
+  read_note: '读取共享草稿',
+  search_multimodal_kb: '多模态视觉检索',
+  verify_gridstar_defect: '缺陷多模态核验',
+  classify_gridstar_model: '三维机型识别',
   read_skill: '加载 Skill 规范',
   read_skill_resource: '读取 Skill 资源',
   load_tools: '按需加载工具',
@@ -524,17 +530,47 @@ export function mountPipeline(host, opts = {}) {
    * 回放一个子智能体：与实时 agent_call→sub_event→agent_result 三帧同构
    * （主管道委派节点 + 该智能体自己的子画布），同一智能体复用同一条泳道。
    */
+  function formatSubHandoffDetail(ans, ro) {
+    const base = String(ans || (ro && ro.summary) || '').trim();
+    if (!ro || typeof ro !== 'object') return base;
+    const lines = [];
+    if (base) lines.push(base);
+    const tools = Array.isArray(ro.executed_tools) ? ro.executed_tools : [];
+    if (tools.length) {
+      lines.push('\n── 实际已执行工具 ──');
+      tools.slice(0, 10).forEach(t => {
+        const mark = t.ok === false ? '✗' : '✓';
+        const ab = t.args_brief ? `(${t.args_brief})` : '';
+        const sm = t.summary ? ` → ${t.summary}` : '';
+        lines.push(`${mark} ${friendlyName(t.name)}${ab}${sm}`);
+      });
+    }
+    const notes = Array.isArray(ro.notes_written) ? ro.notes_written : [];
+    if (notes.length) lines.push('\n写入共享草稿纸：' + notes.join('、'));
+    if (ro.ask_user && ro.ask_user.question) {
+      const optsTxt = (ro.ask_user.options || []).length ? `（选项：${ro.ask_user.options.join(' / ')}）` : '';
+      lines.push(`\n待用户确认：${ro.ask_user.question}${optsTxt}`);
+    }
+    return lines.join('\n').trim();
+  }
+
   function addSubReplay(s) {
     if (!s) return;
     const cid = s.call_id || ('ag-rp-' + cols.length);
+    const ro = s.result_object || null;
+    const waiting = ro && ro.status === 'waiting_user';
     const okv = s.ok !== false;
     const name = s.name || s.agent_id || '子智能体';
     const entry = beginCall(cid, s.agent_id || name, name, s.task || '', s.turn || 0);
     const n = entry.node;
-    n.state = okv ? 'done' : 'fail';
-    n.answer = s.answer || ''; n.result = s.answer || '';
+    n.state = waiting ? 'plan' : (okv ? 'done' : 'fail');
+    const fullDetail = formatSubHandoffDetail(s.answer || '', ro);
+    n.answer = fullDetail; n.result = fullDetail;
     n.duration = s.duration_ms;
-    n.statusText = okv ? `已完成（${s.turns || 0} 轮）` : '失败';
+    const toolCnt = ro && Array.isArray(ro.executed_tools) ? ro.executed_tools.length : 0;
+    n.statusText = waiting
+      ? '待确认参数'
+      : (okv ? `已完成（${s.turns || 0} 轮${toolCnt ? ' · ' + toolCnt + ' 工具' : ''}）` : '失败');
     log(`委派子智能体「${name}」：${String(s.task || '').replace(/\s+/g, ' ').slice(0, 80) || '（无任务描述）'}`);
     const kn = s.knowledge || {};
     const skills = (s.skills || []).map(sk => (typeof sk === 'string' ? { name: sk } : sk));
@@ -544,9 +580,9 @@ export function mountPipeline(host, opts = {}) {
       knowledge: kn, skills, collapsed: false,
     });
     countStep(entry, (s.calls || []).length + skills.length + (Object.keys(kn).length ? 1 : 0));
-    entry.rec.statusEl.textContent = okv ? '已完成' : '失败';
-    entry.rec.statusEl.className = 'pipe-sub-st ' + (okv ? 'ok' : 'bad');
-    if (s.answer) log(`└ ${name} 完成（${s.turns || 0} 轮）：${String(s.answer).replace(/\s+/g, ' ').slice(0, 160)}`);
+    entry.rec.statusEl.textContent = waiting ? '待确认' : (okv ? '已完成' : '失败');
+    entry.rec.statusEl.className = 'pipe-sub-st ' + (waiting ? '' : (okv ? 'ok' : 'bad'));
+    if (s.answer) log(`└ ${name} ${waiting ? '待确认' : '完成'}（${s.turns || 0} 轮）：${String(s.answer).replace(/\s+/g, ' ').slice(0, 160)}`);
     render();
   }
 
@@ -838,10 +874,12 @@ export function mountPipeline(host, opts = {}) {
       case 'knowledge': {
         const g = ev.groups || {};
         const total = Object.values(g).reduce((a, b) => a + (Number(b) || 0), 0);
+        if (!total) break;
         // v3.50：分组中文化；recall_memory 复用本事件类型，靠 source 区分；
         // 命中库名一并显示，用户能看出「路由到了哪个库」。
         const GL = { param: '参数', gate: '判据', method: '方法', experience: '经验',
-                     reference: '参考', chunk: '原文', ledger: '台账' };
+                     reference: '参考', chunk: '原文', ledger: '台账',
+                     multimodal: '视觉样本', multimodal_verify: '缺陷核验', multimodal_classify: '机型识别' };
         const isMem = ev.source === 'memory';
         const libs = (ev.libs || []).join('、');
         const detail = Object.entries(g).map(([k, v]) => `${GL[k] || k}: ${v} 条`).join('\n')
@@ -855,6 +893,28 @@ export function mountPipeline(host, opts = {}) {
         });
         log((isMem ? '召回长期记忆：命中 ' : '检索知识库：命中 ') + total + ' 条'
           + (libs ? '（' + libs + '）' : ''));
+        break;
+      }
+      case 'memory': {
+        const sc = Number(ev.session_count) || 0;
+        const lc = Number(ev.long_term_count) || 0;
+        const nc = Number(ev.note_count) || 0;
+        const total = sc + lc + nc;
+        if (total > 0) {
+          let mb = badgesEl.querySelector('.pipe-badge.mem');
+          if (!mb) { mb = document.createElement('span'); mb.className = 'pipe-badge mem'; badgesEl.appendChild(mb); }
+          const parts = [];
+          if (sc) parts.push(`会话 ${sc}`);
+          if (lc) parts.push(`长期 ${lc}`);
+          if (nc) parts.push(`草稿 ${nc}`);
+          mb.textContent = `记忆 ${parts.join('/')}`;
+          mb.title = ev.message || '本轮已注入记忆上下文';
+        }
+        if (ev.message) log(ev.message);
+        break;
+      }
+      case 'note': {
+        if (ev.message) log('共享草稿：' + String(ev.message).replace(/\s+/g, ' ').slice(0, 120));
         break;
       }
       case 'skill': {
@@ -884,10 +944,9 @@ export function mountPipeline(host, opts = {}) {
         // 同一轮的多个调用视为并行批次 → 并列同一列
         const sameCol = turn === curTurn && curCol && curCol.nodes.some(n => n.kind === 'tool');
         curTurn = turn;
-        // ask_user 是人工介入，随后由 ask_user 事件出「需要你决定」暂停卡。
-        // 这里既不计工具数、也不建工具节点，否则同一件事在管道里出现两次，
-        // 且与 replay() 的口径不一致（刷新前后工具数会差 1）。
-        if (ev.name === 'ask_user') break;
+        // ask_user 由 ask_user 事件出暂停卡；call_agent 由 agent_call 出专属橙色子智能体委派卡与子画布。
+        // 这里跳过避免同一调用画出两张重复节点且遗留 active 态。
+        if (ev.name === 'ask_user' || ev.name === 'call_agent') break;
         stats.tools++;
         addNode({
           id: ev.id, kind: 'tool', name: ev.name, state: 'active', turn,
@@ -897,6 +956,7 @@ export function mountPipeline(host, opts = {}) {
         break;
       }
       case 'tool_result': {
+        if (ev.name === 'ask_user' || ev.name === 'call_agent') break;
         const n = byId.get(ev.id);
         stats.turns = Math.max(stats.turns, ev.turn || curTurn || 0);
         const okv = (ev.verdict || 'success') === 'success' && !ev.error;
@@ -953,9 +1013,17 @@ export function mountPipeline(host, opts = {}) {
         }
         const rec = entry.rec;
         const it = inner.type;
-        // 人工确认统一在父级弹一次卡片（子画布再弹一次就重复了）
-        if (it === 'ask_user') { feed(inner); break; }
-        if (it === 'tool_call' || it === 'knowledge' || it === 'skill') countStep(entry);
+        // 子智能体内部触发 ask_user：仅在子画布落地非弹窗的「请求参数确认」节点，
+        // 统一交由总调度汇总（若并行兄弟智能体已查到参数可自动续跑，否则由总调度发顶层 ask_user 弹单次确认卡）。
+        if (it === 'ask_user') {
+          countStep(entry);
+          rec.pipe.feed({ ...inner, _silentModal: true });
+          log(`└ ${rec.name} 请求用户确认：${inner.question || ''}`);
+          break;
+        }
+        if (it === 'tool_call' && inner.name !== 'ask_user' && inner.name !== 'call_agent') countStep(entry);
+        else if (it === 'knowledge' && Object.values(inner.groups || {}).some(v => Number(v) > 0)) countStep(entry);
+        else if (it === 'skill') countStep(entry);
         rec.pipe.feed(inner);
         if (it === 'tool_call') {
           log(`└ ${rec.name} 调用工具 ${shortName(inner.name)}`);
@@ -990,22 +1058,28 @@ export function mountPipeline(host, opts = {}) {
         const entry = callMap.get(cid);
         const n = (entry && entry.node) || byId.get(cid) ||
           [...byId.values()].reverse().find(x => x.kind === 'agent' && x.state === 'active');
+        const ro = ev.result_object || null;
+        const waiting = ro && ro.status === 'waiting_user';
         const okv = ev.ok !== false;
+        const toolCnt = ro && Array.isArray(ro.executed_tools) ? ro.executed_tools.length : 0;
+        const fullDetail = formatSubHandoffDetail(ev.answer || '', ro);
         if (n) {
-          setState(n, okv ? 'done' : 'fail', {
-            answer: ev.answer || '', result: ev.answer || '',
+          setState(n, waiting ? 'plan' : (okv ? 'done' : 'fail'), {
+            answer: fullDetail, result: fullDetail,
             duration: ev.duration_ms != null ? ev.duration_ms : n.duration,
-            statusText: okv ? `已完成（${ev.turns || 0} 轮）` : '失败',
+            statusText: waiting
+              ? '待确认参数'
+              : (okv ? `已完成（${ev.turns || 0} 轮${toolCnt ? ' · ' + toolCnt + ' 工具' : ''}）` : '失败'),
           });
         }
         if (entry) {
-          entry.rec.statusEl.textContent = okv ? '已完成' : '失败';
-          entry.rec.statusEl.className = 'pipe-sub-st ' + (okv ? 'ok' : 'bad');
+          entry.rec.statusEl.textContent = waiting ? '待确认' : (okv ? '已完成' : '失败');
+          entry.rec.statusEl.className = 'pipe-sub-st ' + (waiting ? '' : (okv ? 'ok' : 'bad'));
         }
         const nm = n ? shortName(n.name) : (entry ? entry.rec.name : '子智能体');
         const ans = String(ev.answer || '').replace(/\s+/g, ' ');
-        // 把实时输出行定稿为「完成 + 答复摘要」；全文点委派节点可看，不另起答复块
-        logLive('sub-' + cid, `└ ${nm} ${okv ? '完成' : '失败'}（${ev.turns || 0} 轮，${entry ? entry.steps : 0} 步子过程）：` +
+        // 把实时输出行定稿为「完成 + 答复摘要」；全文与结构化工具回执点委派节点可看
+        logLive('sub-' + cid, `└ ${nm} ${waiting ? '待确认' : (okv ? '完成' : '失败')}（${ev.turns || 0} 轮，${entry ? entry.steps : 0} 步子过程）：` +
                 (ans.slice(0, 200) || '（无正文）'));
         break;
       }
@@ -1013,13 +1087,15 @@ export function mountPipeline(host, opts = {}) {
         // 人工确认改为「弹出卡片」（用户口径），不再埋在管道里的小横条。
         // 关掉弹窗后点管道里的「需要你决定」节点可重新打开，不会丢失这次确认。
         const choices = Array.isArray(ev.options) ? ev.options : [];
+        const silent = !!ev._silentModal;
         const n = addNode({
-          id: 'ask-' + cols.length, kind: 'ask', name: '需要你决定', state: 'plan',
-          statusText: '等待选择', turn: curTurn,
+          id: 'ask-' + cols.length, kind: 'ask', name: silent ? '请求参数确认' : '需要你决定', state: 'plan',
+          statusText: silent ? '已上报总调度' : '等待选择', turn: curTurn,
           args: { question: ev.question, options: ev.options },
           result: ev.question || '', duration: null,
         });
         log('等待人工确认：' + (ev.question || ''));
+        if (silent) break;
         const openAsk = () => {
           if (askModal) { try { askModal.close(); } catch { } }
           // 预置选项之外必须能自己输入（用户口径）：给定的几个选项常常都不贴合，
@@ -1166,6 +1242,7 @@ export function mountPipeline(host, opts = {}) {
       const sameCol = turn === lastTurn;
       lastTurn = turn;
       const name = c.name || c.tool_name;
+      if (name === 'call_agent' && (meta.sub_agents || []).length) return;
       // ask_user 是「人工介入」而非工具：实时走 ask_user 事件出暂停卡、
       // 且不计入工具数。回放必须同口径，否则刷新后节点数与工具数都对不上。
       if (name === 'ask_user' || c.verdict === 'waiting_user') {

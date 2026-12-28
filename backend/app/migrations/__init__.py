@@ -44,13 +44,15 @@ def _registry():
                    m006_hot_query_indexes, m007_entry_file_and_indexes,
                    m008_agent_mount_modes, m009_tool_gs_function,
                    m010_app_setting, m011_mcp_service_protocol,
-                   m012_agent_turn_trace, m013_plan_lifecycle, m014_agent_note)
+                   m012_agent_turn_trace, m013_plan_lifecycle, m014_agent_note,
+                   m015_multimodal_kb)
     return [m001_baseline, m002_legacy_repair, m003_incremental_columns,
             m004_facet_tombstone, m005_agent_knowledge_config,
             m006_hot_query_indexes, m007_entry_file_and_indexes,
             m008_agent_mount_modes, m009_tool_gs_function,
             m010_app_setting, m011_mcp_service_protocol,
-            m012_agent_turn_trace, m013_plan_lifecycle, m014_agent_note]
+            m012_agent_turn_trace, m013_plan_lifecycle, m014_agent_note,
+            m015_multimodal_kb]
 
 
 def run_migrations(c: sqlite3.Connection) -> int:

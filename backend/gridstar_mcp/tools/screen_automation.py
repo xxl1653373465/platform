@@ -1530,7 +1530,7 @@ def _resolve_point(x: float, y: float, coord_space: str, rect: dict) -> tuple:
         fx = float(x)
         fy = float(y)
     except (TypeError, ValueError):
-        raise ValueError("坐标必须是数字，收到 x=%r y=%r" % (x, y))
+        raise ValueError("坐标必须是数字，收到 x=%r y=%r" % (x, y)) from None
     left = int(rect["left"])
     top = int(rect["top"])
     width = int(rect["width"])

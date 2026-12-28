@@ -17,7 +17,7 @@ import json
 import logging
 from typing import Any
 
-from ..mesh_gates import find_key, min_angle_gate, watertight_gate
+from ..mesh_gates import min_angle_gate, watertight_gate
 
 logger = logging.getLogger(__name__)
 

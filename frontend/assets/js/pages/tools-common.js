@@ -193,12 +193,17 @@ export function providerCard(p,models){
       <button class="btn tiny" type="button" data-gate="config" data-lp-del="${esc(p.provider_id)}">删除</button></div></div>`;
 }
 /* 模型卡片（原型 lm-list 的 tool-row）：显示名+默认标+可用态 / 服务商侧模型名·类型·维度·服务商 */
+const MODEL_KIND_SHORT={chat:'对话',embedding:'向量',mm_embedding:'多模态向量',reranker:'精排'};
+const MODEL_KIND_FULL={chat:'对话模型',embedding:'向量模型',mm_embedding:'多模态向量模型',reranker:'精排模型'};
 export function modelCard(m){
   const usable=m.enabled&&m.p_enabled;
+  const kShort=MODEL_KIND_SHORT[m.kind]||'对话';
+  const kFull=MODEL_KIND_FULL[m.kind]||'对话模型';
+  const showDim=m.kind==='embedding'||m.kind==='mm_embedding';
   return `<div class="tool-row ${usable?'':'locked'}" data-card-click="lm:${esc(m.model_id)}">
-    <div><div class="tr-name">${esc(m.label||m.api_model)}${m.is_default?chip('默认'+(m.kind==='embedding'?'向量':'对话'),'teal'):''}
+    <div><div class="tr-name">${esc(m.label||m.api_model)}${m.is_default?chip('默认'+kShort,'teal'):''}
       <span class="tr-state ${usable?'ok':'off'}">${usable?'可用':(m.enabled?'服务商停用':'已停用')}</span></div>
-      <div class="tr-d"><span class="pf-mono">${esc(m.api_model)}</span> · ${m.kind==='embedding'?'向量模型':'对话模型'}${m.kind==='embedding'?' · '+(m.dimension?m.dimension+' 维':'维度待探测'):''} · ${esc(m.provider_name||m.provider_id)}</div></div>
+      <div class="tr-d"><span class="pf-mono">${esc(m.api_model)}</span> · ${kFull}${showDim?' · '+(m.dimension?m.dimension+' 维':'维度待探测'):''} · ${esc(m.provider_name||m.provider_id)}</div></div>
     <div class="tr-r">
       <button class="btn tiny" type="button" data-gate="config" data-lm-test="${esc(m.model_id)}">测试</button>
       <button class="btn tiny" type="button" data-gate="config" data-lm-edit="${esc(m.model_id)}">编辑</button>

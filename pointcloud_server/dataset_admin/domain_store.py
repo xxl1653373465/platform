@@ -9,7 +9,7 @@ import logging
 import re
 import threading
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 from paths import DOMAINS_PATH
 from utility import atomic_write
@@ -190,7 +190,7 @@ def update_domain(domain_id: str, payload: dict) -> dict:
             try:
                 entry["order"] = int(payload.get("order"))
             except (TypeError, ValueError):
-                raise DomainError("排序必须是数字")
+                raise DomainError("排序必须是数字") from None
         domains = [entry if item["id"] == target else item for item in state["domains"]]
         revision = _write_state(state["revision"] + 1, domains)
         logger.info("领域已更新: %s (%s)", entry["name"], target)

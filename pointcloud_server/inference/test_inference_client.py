@@ -46,7 +46,7 @@ def load_points(args):
         try:
             import numpy as np
         except ImportError:
-            raise SystemExit("--npz 需要 numpy（在 infer 环境里跑即可）")
+            raise SystemExit("--npz 需要 numpy（在 infer 环境里跑即可）") from None
         data = np.load(args.npz)
         coord = data["coord"] if "coord" in data else data["points"]
         normal = data["normal"] if "normal" in data else None

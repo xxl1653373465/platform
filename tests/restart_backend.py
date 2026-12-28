@@ -13,9 +13,9 @@ import time
 import psutil
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PY = os.path.join(ROOT, "环境", "03-Python运行时", "runtime", "python.exe")
+PY = os.path.join(ROOT, "runtime", "python", "python.exe")
 if not os.path.exists(PY):
-    PY = r"E:\气动\智能平台\环境\03-Python运行时\runtime\python.exe"
+    PY = sys.executable
 
 
 def kill_8010():
@@ -37,18 +37,20 @@ def kill_8010():
 def main():
     print("killed:", kill_8010())
     time.sleep(1.5)
-    log = open(os.path.join(ROOT, "data", "logs", "backend_v321.log"), "ab")
-    proc = subprocess.Popen(
-        [PY, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8010"],
-        cwd=os.path.join(ROOT, "backend"), stdout=log, stderr=log,
-        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-    )
+    log_dir = os.path.join(ROOT, "data", "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    with open(os.path.join(log_dir, "backend_v321.log"), "ab") as log:
+        proc = subprocess.Popen(
+            [PY, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8010"],
+            cwd=os.path.join(ROOT, "backend"), stdout=log, stderr=log,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
     print("started pid:", proc.pid)
     import httpx
     for i in range(40):
         time.sleep(0.5)
         try:
-            r = httpx.get("http://127.0.0.1:8010/api/v1/services", timeout=2)
+            r = httpx.Client(trust_env=False).get("http://127.0.0.1:8010/api/v1/services", timeout=2)
             if r.status_code == 200:
                 print("ready after", (i + 1) * 0.5, "s")
                 return 0

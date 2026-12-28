@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Request
 
-from ..core.security import current_user, require
+from ..core.security import current_user, require, filter_scope
 from ..core.db import one, query
 from ..core.errors import err
 from ..core import events
@@ -224,19 +224,24 @@ def del_view(vid: str, request: Request):
 
 
 @router.get("/kb/views/{vid}/entries")
-def view_items(vid: str, search: str = "", limit: int = 200):
-    return facets.view_entries(vid, search, limit)
+def view_items(vid: str, request: Request, search: str = "", limit: int = 200):
+    cu = current_user(request)
+    require(cu, "knowledge_read")
+    res = facets.view_entries(vid, search, limit)
+    vis = filter_scope(cu, res.get("items") or [])
+    return {**res, "items": vis, "total": len(vis)}
 
 
 @router.post("/kb/query")
 def query_by_facets(body: dict, request: Request):
     """按任意维度组合查条目（同维 OR、跨维 AND），不依赖预建视图。"""
-    current_user(request)
+    cu = current_user(request)
+    require(cu, "knowledge_read")
     ids = facets._view_entry_ids(body.get("filters") or {}, limit=int(body.get("limit", 200)))
     if not ids:
         return {"items": [], "total": 0}
     ph = ",".join("?" * len(ids))
-    items = query(f"SELECT * FROM knowledge_entry WHERE entry_id IN ({ph}) ORDER BY updated_at DESC", ids)
+    items = filter_scope(cu, query(f"SELECT * FROM knowledge_entry WHERE entry_id IN ({ph}) ORDER BY updated_at DESC", ids))
     for e in items:
         e["facets"] = facets.entry_tags(e["entry_id"])
     return {"items": items, "total": len(items)}
@@ -256,7 +261,22 @@ def resolve(body: dict, request: Request):
     02A 处理单子、02 数模流程、编排的「知识注入」节点统一调这个接口，
     执行层不需要理解标签体系。
     """
-    current_user(request)
-    return facets.resolve_for(body.get("domain", ""), body.get("model", ""), body.get("part", ""),
-                              body.get("defect", ""), body.get("stage", ""),
-                              body.get("nature"), int(body.get("limit", 8)))
+    cu = current_user(request)
+    require(cu, "knowledge_read")
+    q_txt = body.get("query_text") or body.get("query") or ""
+    lib_ids = body.get("library_ids") or None
+    res = facets.resolve_for(
+        body.get("domain", ""),
+        body.get("model", ""),
+        body.get("part", ""),
+        body.get("defect", ""),
+        body.get("stage", ""),
+        body.get("nature"),
+        int(body.get("limit", 8)),
+        query_text=q_txt,
+        library_ids=lib_ids,
+    )
+    if cu.get("role") not in ("admin", "expert"):
+        groups = {k: filter_scope(cu, v) for k, v in (res.get("groups") or {}).items()}
+        res = {**res, "groups": groups, "total": sum(len(v) for v in groups.values())}
+    return res

@@ -193,7 +193,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             data = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
-            raise BadRequest("请求体不是合法 JSON")
+            raise BadRequest("请求体不是合法 JSON") from None
         return data if isinstance(data, dict) else None
 
     # --- 分发 ---

@@ -1,7 +1,7 @@
 ﻿from __future__ import annotations
-import os, socket, subprocess, threading, time
+import os, socket, subprocess, sys, threading, time
 from pathlib import Path
-from ..core.config import GRIDSTAR_MCP_DIR, ENV_DIR, DATA_DIR
+from ..core.config import GRIDSTAR_MCP_DIR, DATA_DIR, PYTHON_EXE
 from ..core.db import now
 from ..core import events
 from ..core.errors import err
@@ -10,7 +10,7 @@ from . import runtime_cfg
 
 _procs: dict[str, subprocess.Popen] = {}
 _svc_lock = threading.RLock()
-PY = ENV_DIR / "03-Python运行时" / "runtime" / "python.exe"
+PY = PYTHON_EXE if PYTHON_EXE.exists() else Path(sys.executable)
 
 
 _port_cache: dict[tuple[str, int], tuple[float, bool]] = {}

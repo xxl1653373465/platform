@@ -104,11 +104,22 @@ def decide(content: str, agent: dict | None = None) -> dict:
 
 
 def _scope_by_scene(scene: dict) -> list[str] | None:
-    """按场景领域定位知识库。命中则精准检索，未命中退全库。"""
-    domain = scene.get("domain")
+    """按场景领域定位知识库：同时纳入对应领域库（含中英文短码）与「通用/general」公共规范库，未命中退全库。"""
+    domain = (scene.get("domain") or "").strip()
     if not domain:
         return None
-    rows = knowledge_repo.library_ids_by_domain(domain)
+    candidates = [domain, "通用", "general"]
+    try:
+        from .facets import _norm_domain, BUILTIN_TAGS
+        code = _norm_domain(domain)
+        if code:
+            candidates.append(code)
+            for fid, c, zh_name, _, _ in BUILTIN_TAGS:
+                if fid == "domain" and c == code:
+                    candidates.append(zh_name)
+    except Exception:
+        pass
+    rows = knowledge_repo.library_ids_by_domains(candidates)
     ids = [r["library_id"] for r in rows]
     return ids or None  # 没有匹配的库 → 全库兜底
 

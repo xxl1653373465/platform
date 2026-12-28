@@ -111,7 +111,7 @@ def GetModelParameters():
         try:
             parsed = json.loads(raw["result"])
             return json.dumps(parsed, indent=2, ensure_ascii=False)
-        except:
+        except Exception:
             return raw["result"]
     return raw
 

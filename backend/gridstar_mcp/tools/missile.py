@@ -7,7 +7,6 @@
 对齐需求文件 7 模块工作流。
 """
 
-import json
 
 from client import send_post_request
 

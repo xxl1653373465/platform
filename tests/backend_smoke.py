@@ -1,7 +1,8 @@
 ﻿import json, time, requests
 from pathlib import Path
 B='http://127.0.0.1:8010/api/v1'
-OUT=Path(r'E:\气动\智能平台\data\logs\tests'); OUT.mkdir(parents=True, exist_ok=True)
+ROOT=Path(__file__).resolve().parents[1]
+OUT=ROOT/'data'/'logs'/'tests'; OUT.mkdir(parents=True, exist_ok=True)
 results=[]
 def rec(name, ok, detail):
     # ok 传字符串 'SKIP' 表示「环境原因主动跳过」，既不算通过也不算失败，
@@ -83,7 +84,7 @@ else:
         ca=post('/approvals',{'module':'memory' if cap['type']=='memory' else 'knowledge','title':cap.get('title'),'summary':cap.get('summary'),'tags':cap.get('tags'),'scope':cap.get('scope'),'rule':cap.get('rule'),'card_id':cap.get('card_id')},timeout=20)
         rec('capture-to-approval', ca.status_code==200, ca.json())
 # 5 mesh sandbox success
-t=post('/tasks',{'title':'自测任务·沙箱全流程','pipeline':'missile','model_path':r'E:\气动\GS_Full-20261118174101\GridStarAgent\res\demo\missile.iges','sandbox':True},timeout=20).json()
+t=post('/tasks',{'title':'自测任务·沙箱全流程','pipeline':'missile','model_path':str(ROOT/'data'/'demo'/'missile.iges'),'sandbox':True},timeout=20).json()
 tid=t['task_id']; s.post(B+f'/tasks/{tid}/approve',timeout=20)
 d=poll(f'/tasks/{tid}','status',['completed','failed'],timeout=120,interval=0.5)
 rec('mesh-8stage-sandbox', d.get('status')=='completed' and len(d.get('stages',[]))==8 and all(x['status']=='success' for x in d.get('stages',[])), {'task':tid,'status':d.get('status'),'stages':[(x['stage_key'],x['status']) for x in d.get('stages',[])],'quality':[(g['gate'],g['pass']) for g in d.get('quality_rows',[])]})
@@ -116,7 +117,7 @@ if trn.get('status')=='completed':
     else:
         rec('inference-job','SKIP', '未找到训练模型目录')
 # 8 flow + graph
-f=post('/flow/context/handover',{'cleanFiles':['clean-missile.step'],'cleanDir':r'E:\气动\智能平台\data\projects\demo','skip_stages':['watertight']},timeout=20).json(); rec('flow-handover', f.get('ok') and f.get('cleanFiles'), f)
+f=post('/flow/context/handover',{'cleanFiles':['clean-missile.step'],'cleanDir':str(ROOT/'data'/'projects'/'demo'),'skip_stages':['watertight']},timeout=20).json(); rec('flow-handover', f.get('ok') and f.get('cleanFiles'), f)
 ge=post('/graph/extract',{'doc_id':'selftest-doc','text':'导弹 Ma6 水密自由边必须清零；各向异性先弹身后弹翼；CGNS 导出依赖质量闸门。'},timeout=20).json(); rec('graph-extract', ge.get('nodes_added',0)>0, ge)
 ent=get('/graph/entities').json(); rec('graph-entities', len(ent.get('items',[]))>0, {'count':len(ent.get('items',[]))})
 # 9 monitor + tools

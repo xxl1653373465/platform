@@ -52,9 +52,10 @@ class WorkerClient:
     # ------------------------------------------------------------ 内部
 
     def _read_loop(self) -> None:
+        out = self._proc.stdout
         try:
-            assert self._proc.stdout is not None  # worker 以 stdout=PIPE 启动
-            for line in self._proc.stdout:
+            assert out is not None  # worker 以 stdout=PIPE 启动
+            for line in out:
                 if line.startswith(MARK):
                     try:
                         self._q.put(json.loads(line[len(MARK):]))
@@ -62,8 +63,14 @@ class WorkerClient:
                         pass
         except Exception:
             pass
-        self._dead = True
-        self._q.put({"__eof__": True})
+        finally:
+            self._dead = True
+            self._q.put({"__eof__": True})
+            if out is not None:
+                try:
+                    out.close()
+                except Exception:
+                    pass
 
     def _kill(self) -> None:
         self._dead = True
@@ -73,12 +80,12 @@ class WorkerClient:
                 self._proc.wait(timeout=3.0)
         except Exception:
             pass
-        for stream in (self._proc.stdin, self._proc.stdout):
-            if stream is not None:
-                try:
-                    stream.close()
-                except Exception:
-                    pass
+        # 仅在调用侧关 stdin；stdout 由 _read_loop 退出时自行关闭，避免跨线程关闭 TextIOWrapper 竞态
+        if self._proc.stdin is not None:
+            try:
+                self._proc.stdin.close()
+            except Exception:
+                pass
 
     def _call(self, op: str, timeout: float | None = None, **args):
         with self._lock:

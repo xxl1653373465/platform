@@ -146,19 +146,30 @@ def set_tags(entity_type: str, entity_id: str, tag_ids: list[str], origin: str =
 
 
 def add_tags(entity_type: str, entity_id: str, tag_ids: list[str], origin: str = "auto") -> dict:
-    """增量挂分类（自动建议采纳用），不覆盖已有。"""
+    """增量挂分类（自动建议采纳用），不覆盖多选维已有分类；单选维度（multi=0）自动替换同维旧分类。"""
     if entity_type not in ENTITY_TYPES:
         return {"ok": False, "reason": "BAD_ENTITY_TYPE"}
     ts = now()
     n = 0
+    existing_by_facet: dict[str, list[str]] = {}
+    for et in tags_of(entity_type, entity_id):
+        existing_by_facet.setdefault(et["facet_id"], []).append(et["tag_id"])
+    valid_added: list[str] = []
     with transaction():
         for tid in dict.fromkeys(tag_ids or []):
-            if not facet_repo.tag_exists(tid):
+            g = facet_repo.get_tag_with_multi(tid)
+            if not g:
                 continue
+            if not g["multi"]:
+                for old_tid in existing_by_facet.get(g["facet_id"], []):
+                    if old_tid != tid:
+                        taxonomy_repo.delete_link(entity_type, entity_id, old_tid)
+                existing_by_facet[g["facet_id"]] = [tid]
             taxonomy_repo.insert_link(entity_type, entity_id, tid, origin, ts)
+            valid_added.append(tid)
             n += 1
-        if entity_type == "kb_entry":
-            facets.add_entry_tags(entity_id, list(tag_ids or []), origin=origin)
+        if entity_type == "kb_entry" and valid_added:
+            facets.add_entry_tags(entity_id, valid_added, origin=origin)
     sync_legacy(entity_type, entity_id)
     return {"ok": True, "added": n}
 

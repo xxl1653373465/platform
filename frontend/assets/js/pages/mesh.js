@@ -110,23 +110,11 @@ export default async function (q) {
   const tabs = [['status', '任务与状态'], ['part', '分部件识别'], ['progress', '进度'],
     ['result', '产物与质量'], ['models', '数据与模型']];
   const html = `
-  <div class="page-head">
-    <div>
-      <div class="page-kicker"><i></i>02 · 运行 · 网格生成</div>
-      <h1 class="page-title">网格生成</h1>
-      <p class="page-sub">分部件确认 → 建网格任务 → 8 阶段执行 → 质量闸门 → 人工采纳</p>
-    </div>
-    <div class="head-tags">
-      <button class="btn primary lg" type="button" id="ms-new" data-gate="approve">＋ 新建网格任务</button>
-    </div>
+  <div class="pf-tabs ms-tabs-bar">${tabs.map(t =>
+    `<div class="pf-tab ${active === t[0] ? 'active' : ''}" data-tab="${t[0]}">${t[1]}<span class="df-tab-badge" id="ms-badge-${t[0]}"></span></div>`).join('')}
+    <span class="grow"></span>
+    <button class="btn small primary" type="button" id="ms-new" data-gate="approve" style="margin-bottom:4px">＋ 新建网格任务</button>
   </div>
-
-  <!-- 与原型 02 对齐：页头 → 全站流程条（core.js 挂载）→ 页签 → 内容。
-       页级 5 步闭环条与全站流程条重复，已并入「分部件识别」页签内部；
-       回环警示条也移入该页签（仅存在回环时显示），页头公共区不再堆叠横条。 -->
-
-  <div class="pf-tabs">${tabs.map(t =>
-    `<div class="pf-tab ${active === t[0] ? 'active' : ''}" data-tab="${t[0]}">${t[1]}<span class="df-tab-badge" id="ms-badge-${t[0]}"></span></div>`).join('')}</div>
 
   <!-- ============ 分部件识别 ============ -->
   <div class="pf-pane ${active === 'part' ? 'active' : ''}" data-pane="part">
@@ -141,13 +129,18 @@ export default async function (q) {
     <section class="card">
       <div class="card-body tight">
         <div class="toolbar" style="align-items:flex-end">
-          <label class="field" style="flex:1 1 320px;min-width:280px"><span>数模目录</span>
+          <label class="field" style="flex:1 1 320px;min-width:260px"><span>数模目录</span>
             <div class="flex" style="gap:6px"><input class="input" id="ms-dir" readonly value="${esc(D.part.dir)}" style="flex:1;min-width:0">
               <button class="btn small" type="button" id="ms-pick-dir">选择目录…</button></div></label>
           <span class="grow"></span>
-          <button class="btn small" type="button" id="ms-settings-btn">识别设置 ⚙</button>
-          <button class="btn small" type="button" id="ms-incr" data-gate="train">增量识别 ↻</button>
-          <button class="btn primary lg" type="button" id="ms-run">开始分部件识别 →</button>
+          <details class="more-menu">
+            <summary class="btn small" title="更多识别选项">⋯</summary>
+            <div class="more-menu-pop">
+              <button class="more-item" type="button" id="ms-settings-btn">识别设置 ⚙</button>
+              <button class="more-item" type="button" id="ms-incr" data-gate="train">增量识别 ↻</button>
+            </div>
+          </details>
+          <button class="btn primary" type="button" id="ms-run">开始分部件识别 →</button>
         </div>
         <div class="df-set-kinds mt8" id="ms-models" style="max-height:none"></div>
         <div class="mt6" id="ms-progress"></div>
@@ -157,10 +150,15 @@ export default async function (q) {
     <section class="card mt10">
       <div class="card-head"><div><h2 class="card-title">分部件识别结果</h2></div>
         <div class="flex">
-          <button class="btn small" type="button" id="ms-gs-focus" title="拉起或将本机 GridStar 主窗口切换到前台">唤起 GridStar ↗</button>
-          <button class="btn small" type="button" id="ms-studio-open" title="前往「04B 小模型管理」训练与启停部件识别模型">小模型管理 ✦</button>
-          <button class="btn small" type="button" id="ms-detail-open">识别详情 ⓘ</button>
-          <button class="btn small" type="button" id="ms-train-open">训练与版本 ⚒</button>
+          <details class="more-menu">
+            <summary class="btn small" title="工具与模型管理">⋯ 工具</summary>
+            <div class="more-menu-pop">
+              <button class="more-item" type="button" id="ms-gs-focus" title="拉起或将本机 GridStar 主窗口切换到前台">唤起 GridStar ↗</button>
+              <button class="more-item" type="button" id="ms-studio-open" title="前往「04B 小模型管理」训练与启停部件识别模型">小模型管理 ✦</button>
+              <button class="more-item" type="button" id="ms-detail-open">识别详情 ⓘ</button>
+              <button class="more-item" type="button" id="ms-train-open">训练与版本 ⚒</button>
+            </div>
+          </details>
         </div></div>
       <div class="card-body">
         <div class="df-hero" id="ms-hero"></div>
@@ -227,8 +225,7 @@ export default async function (q) {
          避免通用 pf-split 的「左宽右窄」在任务池页产生右侧大片空白 -->
     <div class="pf-split" style="grid-template-columns:minmax(280px,352px) minmax(0,1fr)">
       <section class="card">
-        <div class="card-head"><div><h2 class="card-title">网格任务池</h2>
-          <div class="card-sub">任务级摘要；点击进入详情，进度页看 SSE 直播</div></div>
+        <div class="card-head"><h2 class="card-title">网格任务池</h2>
           <span class="chip gray" id="ms-task-count">—</span></div>
         <div class="pool-toolbar-v3"><div class="pool-filter" id="ms-filter">
           ${[['all', '全部'], ['running', '运行'], ['queued', '排队'], ['completed', '完成'], ['failed', '失败']]
@@ -252,11 +249,9 @@ export default async function (q) {
       <div class="card-body" id="ms-prog-body"></div>
     </section>
     <div class="pf-grid g2 mt10">
-      <section class="card"><div class="card-head"><div><h2 class="card-title">阶段时间轴</h2>
-        <div class="card-sub">固定顺序：SEG → SURF → ANISO → VOL → SPACE</div></div></div>
+      <section class="card"><div class="card-head"><h2 class="card-title">阶段时间轴</h2></div>
         <div class="card-body"><div class="timeline" id="ms-timeline"></div></div></section>
-      <section class="card"><div class="card-head"><div><h2 class="card-title">SSE 事件流</h2>
-        <div class="card-sub">真实 domain_event，按任务 ID 过滤</div></div>
+      <section class="card"><div class="card-head"><h2 class="card-title">事件流</h2>
         <span class="chip teal" id="ms-evt-count">0 条</span></div>
         <div class="card-body tight"><div class="evt-feed-v3" id="ms-evt-feed" style="max-height:330px"></div></div></section>
     </div>
@@ -267,33 +262,29 @@ export default async function (q) {
     <div id="ms-result-body"></div>
   </div>
 
-  <!-- ============ 数据与模型（平台增强） ============ -->
+  <!-- ============ 数据与模型 ============ -->
   <div class="pf-pane ${active === 'models' ? 'active' : ''}" data-pane="models">
     <div class="pf-grid g2">
-      <section class="card"><div class="card-head"><div><h2 class="card-title">基础模型库</h2>
-        <div class="card-sub">全部已登记模型与版本（含 11 类缺陷模型与 4 个领域分割模型）</div></div></div>
+      <section class="card"><div class="card-head"><h2 class="card-title">基础模型库</h2></div>
         <div class="card-body tight" id="ms-bases"></div></section>
-      <section class="card"><div class="card-head"><div><h2 class="card-title">批量推理（先选模型文件夹）</h2>
-        <div class="card-sub">真实轻量 softmax 基线；未安装 torch/ultralytics（非 YOLO）</div></div></div>
+      <section class="card"><div class="card-head"><h2 class="card-title">批量推理</h2></div>
         <div class="card-body">
           <div class="form-grid-3">
-            <label class="field span2"><span>模型所在文件夹</span><select class="select" id="ms-inf-model">
-              ${(dirs.items || []).map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('') || '<option value="">暂无训练模型，请先训练</option>'}</select></label>
+            <label class="field span2"><span>模型目录</span><select class="select" id="ms-inf-model">
+              ${(dirs.items || []).map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('') || '<option value="">暂无训练模型</option>'}</select></label>
             <label class="field span2"><span>数据集目录</span><input class="input" id="ms-inf-dataset" value="${esc(defaultPath('datasets_dir', 'data/datasets/missile'))}"></label>
             <label class="field"><span>范围</span><select class="select" id="ms-inf-scope"><option>全部图片</option><option>当前子目录</option></select></label>
           </div>
-          <div class="toolbar mt8"><button class="btn small primary" type="button" id="ms-inf-run" data-gate="train">开始批量推理</button>
-            <button class="btn small" type="button" id="ms-demo-ds">生成演示数据集</button></div>
+          <div class="toolbar mt8"><button class="btn small primary" type="button" id="ms-inf-run" data-gate="train">开始推理</button>
+            <button class="btn small" type="button" id="ms-demo-ds">生成示例集</button></div>
           <div class="note mt6" id="ms-inf-result">—</div>
-          <div class="table-scroll mt8" style="max-height:190px"><table class="table-v3" id="ms-jobs"></table></div>
+          <div class="table-scroll mt8" style="max-height:170px"><table class="table-v3" id="ms-jobs"></table></div>
         </div></section>
-      <section class="card"><div class="card-head"><div><h2 class="card-title">部件识别标注样本</h2>
-        <div class="card-sub">parts 域数据集（标注工具为 GridStar）；与缺陷识别的 defect 数据集完全独立</div></div></div>
-        <div class="card-body tight table-scroll" style="max-height:260px"><table class="table-v3" id="ms-ann"></table></div></section>
-      <section class="card"><div class="card-head"><div><h2 class="card-title">精度趋势</h2>
-        <div class="card-sub">来自 model_version，体现越用越准</div></div></div>
-        <div class="card-body tight" id="ms-trends"></div></section>
     </div>
+    <details class="df-fold card mt10"><summary><b>部件识别标注样本</b></summary>
+      <div class="card-body tight table-scroll" style="max-height:240px"><table class="table-v3" id="ms-ann"></table></div></details>
+    <details class="df-fold card mt10"><summary><b>模型精度趋势</b></summary>
+      <div class="card-body tight" id="ms-trends"></div></details>
   </div>`;
 
   return {
@@ -427,18 +418,26 @@ export default async function (q) {
         const list = filteredTasks();
         setText('ms-task-count', `${list.length} / ${tasks.length} 个`);
         $$('#ms-filter button').forEach(b => b.classList.toggle('on', b.dataset.f === D.filter));
-        setHTML('ms-task-table', '<thead><tr><th>任务</th><th>状态</th><th>阶段</th><th>进度</th><th>更新</th></tr></thead><tbody>' +
-          (list.map(t => `<tr class="${t.task_id === D.taskId ? 'on' : ''}">
-            <td><a href="#/mesh?task=${esc(t.task_id)}" data-ms-open="${esc(t.task_id)}" class="mono">${esc(t.task_id)}</a>
-              <div class="note">${esc(t.title)}</div></td>
-            <td>${stChip(t.status)}${t.approval === 'pending' ? ' ' + chip('待确认', 'amber') : ''}
-              <div style="margin-top:3px"><span class="prio ${esc(t.priority)}">${esc(t.priority)}</span></div></td>
-            <td class="note">${esc(STAGES[stageIdx(t.stage)]?.name || (t.stage === 'done' ? '全部完成' : t.stage || '—'))}</td>
-            <td style="width:110px"><div class="pbar thin"><i style="width:${Number(t.progress || 0)}%"></i></div>
-              <span class="mono tiny">${Math.round(Number(t.progress || 0))}%</span></td>
-            <td class="mono tiny">${esc(fmtTime(t.updated_at))}</td></tr>`).join('')
-            || `<tr><td colspan="5">${empty('该筛选下暂无任务', '<button class="btn tiny primary" type="button" id="ms-empty-new">新建网格任务</button>')}</td></tr>`) + '</tbody>');
-        $$('[data-ms-open]').forEach(a => a.onclick = e => { e.preventDefault(); openTask(a.dataset.msOpen); });
+        setHTML('ms-task-table', '<tbody>' +
+          (list.map(t => `<tr class="ms-task-row ${t.task_id === D.taskId ? 'on' : ''}" data-ms-row="${esc(t.task_id)}">
+            <td style="padding:9px 12px">
+              <div class="ms-tr-top">
+                <a href="#/mesh?task=${esc(t.task_id)}" data-ms-open="${esc(t.task_id)}" class="ms-tr-title">${esc(t.title)}</a>
+                ${stChip(t.status)}
+              </div>
+              <div class="ms-tr-sub">
+                <span class="mono">${esc(t.task_id)}</span>
+                <span class="ms-tr-dot">·</span>
+                <span class="prio ${esc(t.priority)}">${esc(t.priority)}</span>
+                ${t.approval === 'pending' ? chip('待确认', 'amber') : ''}
+                <span class="ms-tr-pct mono">${Math.round(Number(t.progress || 0))}%</span>
+                <span class="ms-tr-time mono">${esc(fmtTime(t.updated_at))}</span>
+              </div>
+              <div class="pbar thin" style="margin-top:5px;height:3px"><i style="width:${Number(t.progress || 0)}%"></i></div>
+            </td></tr>`).join('')
+            || `<tr><td>${empty('该筛选下暂无任务', '<button class="btn tiny primary" type="button" id="ms-empty-new">新建网格任务</button>')}</td></tr>`) + '</tbody>');
+        $$('[data-ms-open]').forEach(a => a.onclick = e => { e.preventDefault(); e.stopPropagation(); openTask(a.dataset.msOpen); });
+        $$('[data-ms-row]').forEach(tr => tr.onclick = () => openTask(tr.dataset.msRow));
         const en = $('#ms-empty-new'); if (en) en.onclick = () => openWizard();
         /* v3.19 任务表分页：重绘后重新接管（筛选变化在调用处 resetPager） */
         mountListPagers(root);
@@ -456,43 +455,43 @@ export default async function (q) {
         const p = d.params || {};
         const gates = d.quality_rows || [];
         const passed = gates.filter(g => g.pass).length;
+        const modelName = (d.model_path || '—').split(/[\\/]/).pop() || d.model_path || '—';
         setHTML('ms-detail', `<section class="card">
-          <div class="card-head"><div><h2 class="card-title">${esc(d.title)}</h2>
-            <div class="card-sub mono">${esc(d.task_id)} · ${esc(d.project_id)}</div></div>${stChip(d.status)}</div>
+          <div class="card-head">
+            <div style="min-width:0"><h2 class="card-title">${esc(d.title)}</h2>
+              <div class="card-sub mono">${esc(d.task_id)} · ${esc(d.project_id)}</div></div>
+            <div class="flex" style="gap:6px">${p.sandbox ? chip('沙箱', 'amber') : chip('GridStar', 'teal')}${stChip(d.status)}</div>
+          </div>
           <div class="card-body">
-            <div class="kv-list">
-              <div class="k">优先级</div><div class="v"><span class="prio ${esc(d.priority)}">${esc(d.priority)}</span></div>
-              <div class="k">负责人</div><div class="v">${esc(d.owner)}</div>
-              <div class="k">执行模式</div><div class="v">${p.sandbox ? chip('沙箱（真实工具未执行）', 'amber') : chip('GridStar MCP', 'teal')}</div>
-              <div class="k">网格策略</div><div class="v">${esc(p.strategy_label || '—')} · Ma ${esc(p.mach ?? '—')}</div>
-              <div class="k">数模</div><div class="v mono" style="word-break:break-all">${esc(d.model_path || '—')}</div>
-              <div class="k">产物版本</div><div class="v mono">${esc(d.current_version || '—')}${d.versions?.length > 1 ? ` （共 ${d.versions.length} 版）` : ''}</div>
+            <div class="ms-meta-grid">
+              <div class="ms-mg-it"><span>优先级</span><b><span class="prio ${esc(d.priority)}">${esc(d.priority)}</span></b></div>
+              <div class="ms-mg-it"><span>负责人</span><b>${esc(d.owner)}</b></div>
+              <div class="ms-mg-it"><span>策略</span><b>${esc(p.strategy_label || '—')} · Ma ${esc(p.mach ?? '—')}</b></div>
+              <div class="ms-mg-it"><span>产物版本</span><b class="mono">${esc(d.current_version || '—')}${d.versions?.length > 1 ? ` (${d.versions.length})` : ''}</b></div>
+              <div class="ms-mg-it ms-mg-wide"><span>数模</span><b class="mono" title="${esc(d.model_path || '')}">${esc(modelName)}</b></div>
             </div>
             ${D.failure ? '<div class="mt10">' + failureCardHTML(D.failure, d.task_id) + '</div>' : ''}
-            <div class="pf-dag mt10">${(d.stages || []).map(s => `<div class="pf-node ${esc(s.status)}">
-              <span class="nn">${s.seq}. ${esc(s.name)}</span><span class="na">${esc(s.agent || '')}</span>
-              <div class="note" style="margin-top:3px">${s.duration_ms ? Math.round(s.duration_ms) + 'ms' : ''}</div></div>`).join('')}</div>
-            <div class="soft-divider"></div>
-            <div class="card-sub" style="margin-bottom:6px">阶段时间轴（工具与摘要）</div>
-            <div class="table-scroll" style="max-height:230px"><table class="table-v3">
-              <thead><tr><th>阶段</th><th>工具</th><th>状态</th><th>耗时</th><th>摘要</th></tr></thead><tbody>
-              ${(d.stages || []).map(s => `<tr><td>${esc(s.name)}</td><td class="mono tiny">${esc(s.tools || '')}</td>
-                <td>${stChip(s.status === 'success' ? 'completed' : s.status)}</td><td class="num">${s.duration_ms || 0}ms</td>
+            <div class="ms-stepper mt10">${(d.stages || []).map(s => `<div class="ms-step ${esc(s.status)}" title="${esc(s.agent || '')}">
+              <span class="ms-step-n">${s.seq}</span><span class="ms-step-t">${esc(s.name)}</span>
+              ${s.duration_ms ? `<span class="ms-step-ms mono">${Math.round(s.duration_ms)}ms</span>` : ''}</div>`).join('')}</div>
+            <div class="table-scroll mt10" style="max-height:240px"><table class="table-v3 ms-tl-tbl">
+              <thead><tr><th style="width:110px">阶段</th><th style="width:200px">工具</th><th style="width:68px">状态</th><th style="width:60px">耗时</th><th>摘要</th></tr></thead><tbody>
+              ${(d.stages || []).map(s => `<tr><td><b>${esc(s.name)}</b></td><td class="mono tiny ms-tool-col" title="${esc(s.tools || '')}">${esc(s.tools || '')}</td>
+                <td><span class="ms-st-dot ${esc(s.status)}">${s.status === 'success' ? '完成' : esc(s.status)}</span></td><td class="num mono tiny">${s.duration_ms || 0}ms</td>
                 <td class="note">${esc(s.summary || '')}</td></tr>`).join('')}</tbody></table></div>
-            ${gates.length ? `<div class="soft-divider"></div>
-              <div class="toolbar" style="margin-bottom:6px"><b style="font-size:12px">质量闸门</b>
-                ${chip(`${passed}/${gates.length} 通过`, passed === gates.length ? 'green' : 'red')}</div>
+            ${gates.length ? `<details class="df-fold mt10" ${passed < gates.length ? 'open' : ''}>
+              <summary style="padding:7px 2px"><b>质量闸门</b><span class="chip ${passed === gates.length ? 'green' : 'red'}" style="margin-left:8px">${passed}/${gates.length} 通过</span></summary>
               <div class="table-scroll" style="max-height:200px"><table class="table-v3">
                 <thead><tr><th>闸门</th><th>期望</th><th>实际</th><th>结果</th></tr></thead><tbody>
                 ${gates.map(g => `<tr><td>${esc(g.gate)}</td><td class="note">${esc(g.expect)}</td>
                   <td class="mono">${esc(g.actual ?? '—')}</td>
                   <td>${g.pass ? chip(g.warning ? '通过（警告）' : '通过', g.warning ? 'amber' : 'green') : chip('未过', 'red')}</td></tr>`).join('')}
-              </tbody></table></div>` : ''}
+              </tbody></table></div></details>` : ''}
             <div class="toolbar mt10">
               ${d.approval === 'pending' && d.status === 'draft' ? `<button class="btn small primary" type="button" id="ms-approve" data-gate="approve">人工确认并入队</button>` : ''}
               ${d.status === 'failed' ? `<button class="btn small primary" type="button" id="ms-retry">从失败阶段重试</button>
                 <button class="btn small" type="button" id="ms-adjust">调参重试</button>` : ''}
-              ${['completed', 'cancelled'].includes(d.status) ? `<button class="btn small" type="button" id="ms-rerun">调参重跑（产新版本）</button>` : ''}
+              ${['completed', 'cancelled'].includes(d.status) ? `<button class="btn small" type="button" id="ms-rerun">调参重跑</button>` : ''}
               ${['queued', 'running', 'draft'].includes(d.status) ? `<button class="btn small" type="button" id="ms-cancel">取消任务</button>` : ''}
               <span class="grow"></span>
               <button class="btn small" type="button" id="ms-go-progress">看进度</button>

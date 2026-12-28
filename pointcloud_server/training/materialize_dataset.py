@@ -539,7 +539,7 @@ def _parse_dataset_arg(raw: str):
         try:
             return json.loads(text)
         except ValueError as exc:
-            raise SystemExit("--dataset 不是合法 JSON: %s" % exc)
+            raise SystemExit("--dataset 不是合法 JSON: %s" % exc) from exc
     return text
 
 

@@ -166,7 +166,7 @@ export async function uploadWithProgress(root,libId){
 /* v3.19 分页：条目数据源存 pageState，初始/搜索/上传完成三条路径统一走 paintEntries，
    翻页只重绘表格不重发请求；数据源变化时 resetPager 回第 1 页。 */
 export function entryTable(items){
-  return `<table class="pf-tbl"><thead><tr><th>条目</th><th>scope</th><th>标签</th><th>操作</th></tr></thead><tbody>${items.map(e=>`<tr><td><b>${esc(e.title)}</b><div class="pf-mini">${esc((e.summary||'').slice(0,140))}</div></td><td>${scopeChip(e.scope)}</td><td>${parseTags(e.tags).map(t=>`<span class="pf-tag">${esc(t)}</span>`).join('')}</td><td><button class="btn tiny" data-demote="${e.entry_id}">降级为记忆</button></td></tr>`).join('')||'<tr><td colspan="4"><div class="pf-empty">暂无条目</div></td></tr>'}</tbody></table>`;
+  return `<table class="pf-tbl"><thead><tr><th>条目</th><th>scope</th><th>标签</th><th>操作</th></tr></thead><tbody>${items.map(e=>`<tr><td><b>${esc(e.title)}</b><div class="pf-mini">${esc((e.summary||'').slice(0,140))}</div></td><td>${scopeChip(e.scope)}</td><td>${parseTags(e.tags).map(t=>`<span class="pf-tag">${esc(t)}</span>`).join('')}</td><td><div class="pf-row" style="gap:4px"><button class="btn tiny" data-demote="${e.entry_id}">降级为记忆</button>${can('knowledge_write')?`<button class="btn tiny danger" data-del-entry="${e.entry_id}" data-lib="${e.library_id||''}">删除</button>`:''}</div></td></tr>`).join('')||'<tr><td colspan="4"><div class="pf-empty">暂无条目</div></td></tr>'}</tbody></table>`;
 }
 export function paintEntries(root){
   const st=pageState('kb-entries-data',{items:[]});
@@ -178,4 +178,22 @@ export function paintEntries(root){
 }
 export function bindEntries(root){
   root.querySelectorAll('[data-demote]').forEach(b=>b.onclick=async()=>{ if(!await confirmBox('降级为记忆','将在 06 记忆创建待审经验；批准后才从知识库移除源条目。')) return; try{ const d=await post(`/knowledge/entries/${b.dataset.demote}/demote`,{}); toast('已创建记忆待审：'+d.uid,'ok'); }catch(e){ if(e.code==='DUPLICATE_FOUND'){ if(await confirmBox('发现相似记忆',esc((e.detail&&Object.keys(e.detail).length)?JSON.stringify(e.detail):'检测到标题或摘要相似；确认后将强制创建，并保留原条目。'),'仍然降级')){ await post(`/knowledge/entries/${b.dataset.demote}/demote`,{force:true}); toast('已强制创建待审','ok'); } } else toast(esc(e.message),'err'); } });
+  root.querySelectorAll('[data-del-entry]').forEach(b=>b.onclick=async()=>{
+    if(!await confirmBox('删除知识条目','将同时清理该条目关联的分块、FTS 索引、Milvus 向量与源文件，此操作不可撤销。','确认删除')) return;
+    try{
+      const eid=b.dataset.delEntry, lid=b.dataset.lib;
+      const r=await del(`/knowledge/entries/${eid}`);
+      const st=pageState('kb-entries-data',{items:[]});
+      st.items=(st.items||[]).filter(x=>x.entry_id!==eid);
+      paintEntries(root);
+      const c=root.querySelector('#ld-count'); if(c) c.textContent=st.items.length+' 条';
+      if(lid){
+        const libs=pageState('kb-libs-all',{items:[]}).items||[];
+        const lib=libs.find(x=>x.library_id===lid);
+        if(lib){ lib.docs=st.items.length; lib.vectors=Math.max(0,(lib.vectors||0)-(r.deleted_chunks||0)); }
+        emit('kb-lib-stats-changed',{library_id:lid});
+      }
+      toast('已删除条目','ok');
+    }catch(e){ toast(esc(e.message),'err'); }
+  });
 }

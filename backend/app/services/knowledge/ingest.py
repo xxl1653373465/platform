@@ -101,6 +101,8 @@ def _parse_pptx(path: Path) -> str:
 
 def parse_file(path: Path) -> str:
     suffix = path.suffix.lower()
+    if suffix in (".xls", ".doc", ".zip", ".rar", ".7z", ".tar", ".gz", ".exe", ".dll"):
+        raise ValueError(f"暂不支持直接解析 {suffix} 格式，请转换为 .pdf / .docx / .xlsx / .pptx / .md / .txt 后上传")
     if suffix == ".pdf":
         from pypdf import PdfReader
         reader = PdfReader(str(path))
@@ -115,7 +117,13 @@ def parse_file(path: Path) -> str:
     if suffix == ".pptx":
         return _parse_pptx(path)
     raw = path.read_bytes()
-    # 拒绝二进制文件落入 latin-1 乱码切块（如未支持的 .xls/.doc/压缩包）
+    # 先识别合法 UTF-16/UTF-32 BOM 文本（它们天然含 \x00 字节），再拦截未知二进制载荷
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        for enc in ("utf-16", "utf-16-le", "utf-16-be"):
+            try:
+                return raw.decode(enc)
+            except Exception:
+                continue
     if b"\x00" in raw[:4096]:
         raise ValueError(f"不支持的二进制文件格式（{suffix or '无扩展名'}），请转为 .pdf / .docx / .xlsx / .pptx / .md / .txt 后上传")
     for enc in ("utf-8", "utf-8-sig", "gb18030", "gbk"):
@@ -178,7 +186,8 @@ def chunk_text(text: str, chunk_size: int = 512, strategy: str = "semantic",
 
 
 def ingest_file(library_id: str, filename: str, raw: bytes, scope: str, chunk_size: int,
-                tags: list[str] | None = None, file_id: str | None = None) -> dict:
+                tags: list[str] | None = None, file_id: str | None = None,
+                owner: str = "当前用户", team: str = "气动组", project: str = "") -> dict:
     """入库。file_id 可由调用方预先指定（流式上传要按 file_id 过滤进度事件）；
     不传则内部生成，老调用方行为完全不变。"""
     lib = knowledge_repo.get_library(library_id)
@@ -214,22 +223,31 @@ def ingest_file(library_id: str, filename: str, raw: bytes, scope: str, chunk_si
                 ids.append(cid)
                 knowledge_repo.insert_fts_row((cid, library_id, ch))
         _emit(library_id, fid, "chunked", 55)
+        # 批量嵌入与向量写入（每批 32 段，大幅降低远程 HTTP 与 Milvus IPC 往返）
         ok = 0
-        for i, (cid, ch) in enumerate(zip(ids, chunks)):
-            if vector_store.upsert(cid, library_id, tags or [], ch, model_id=embed_model):
-                ok += 1
-                vec_ok_ids.append(cid)
-            if (i + 1) % 8 == 0 or i == len(chunks) - 1:
-                _emit(library_id, fid, "vectorized", round(55 + 40 * (i + 1) / len(chunks), 1))
+        batch_items = [
+            {"chunk_id": cid, "library_id": library_id, "tags": tags or [], "text": ch}
+            for cid, ch in zip(ids, chunks)
+        ]
+        step_size = 32
+        for start in range(0, len(batch_items), step_size):
+            sub = batch_items[start:start + step_size]
+            written = vector_store.upsert_many(sub, model_id=embed_model)
+            ok += written
+            if written > 0:
+                vec_ok_ids.extend(int(it["chunk_id"]) for it in sub[:written])
+            done_n = min(len(batch_items), start + step_size)
+            _emit(library_id, fid, "vectorized", round(55 + 40 * done_n / len(batch_items), 1))
         summary = re.sub(r"\s+", " ", text[:500])
         entry_id = uid("ke-")
         with transaction():
             knowledge_repo.insert_uploaded_entry(entry_id, library_id, Path(filename).stem, summary,
                                                  json.dumps(tags or [], ensure_ascii=False),
-                                                 f"上传文件：{filename}", scope, "当前用户", "气动组", "",
+                                                 f"上传文件：{filename}", scope, owner, team, project,
                                                  lib.get("domain") or "知识库", "", "", file_id=fid)
             docs = knowledge_repo.count_entries(library_id)
-            vectors = knowledge_repo.count_chunks(library_id)
+            prev_vecs = int(lib.get("vectors") or 0)
+            vectors = knowledge_repo.count_chunks(library_id) if (ok > 0 or prev_vecs > 0) else 0
             knowledge_repo.set_library_counts(library_id, docs, vectors)
         _emit(library_id, fid, "ready", 100)
         if ok == 0:
@@ -255,3 +273,184 @@ def ingest_file(library_id: str, filename: str, raw: bytes, scope: str, chunk_si
             pass
         _emit(library_id, fid, "error", 0, str(exc))
         raise err("VECTOR_INGEST_FAILED", f"入库失败：{exc}") from exc
+
+
+def index_entry_text(
+    entry_id: str,
+    library_id: str,
+    title: str,
+    summary: str,
+    tags: list[str] | None = None,
+) -> dict:
+    """将审批沉淀/升级生成的纯条目索引进 kb_chunk + kb_fts + vector_store。
+
+    使新批准的知识不仅能被分面检索命中，也能立即被 /vector/query、/knowledge/qa 与 query_knowledge 向量/全文双通道命中。
+    采用确定性合成 file_id = `ef-{entry_id}`，删除或降级条目时由 purge_entry 一并原子回收。
+    """
+    full_text = f"{(title or '').strip()}\n{(summary or '').strip()}".strip()
+    if not full_text:
+        return {"chunks": 0, "vectors": 0}
+    lib = knowledge_repo.get_library(library_id) or {}
+    embed_model = lib.get("embed_model") or "local-bge"
+    synth_fid = f"ef-{entry_id}"
+    chunks = chunk_text(
+        full_text,
+        int(lib.get("chunk_size") or 512),
+        lib.get("chunk_strategy") or "semantic",
+        int(lib["chunk_overlap"]) if lib.get("chunk_overlap") is not None else None,
+    ) or [full_text]
+    cids: list[int] = []
+    with transaction():
+        old_cids = knowledge_repo.delete_chunks_of_file(synth_fid)
+        for idx, ch in enumerate(chunks):
+            cid = knowledge_repo.insert_chunk(synth_fid, idx, ch, max(1, len(ch) // 2), library_id, embed_model)
+            cids.append(cid)
+            knowledge_repo.insert_fts_row((cid, library_id, ch))
+        knowledge_repo.update_entry(entry_id, {"file_id": synth_fid})
+    if old_cids:
+        try:
+            vector_store.delete(old_cids, model_id=None if embed_model == "local-bge" else embed_model)
+        except Exception:
+            pass
+    written = vector_store.upsert_many(
+        [{"chunk_id": cid, "library_id": library_id, "tags": tags or [], "text": ch} for cid, ch in zip(cids, chunks)],
+        model_id=embed_model,
+    )
+    if knowledge_repo.get_library(library_id):
+        with transaction():
+            docs = knowledge_repo.count_entries(library_id)
+            prev_vecs = int(lib.get("vectors") or 0)
+            vectors = knowledge_repo.count_chunks(library_id) if (written > 0 or prev_vecs > 0) else 0
+            knowledge_repo.set_library_counts(library_id, docs, vectors)
+    return {"file_id": synth_fid, "chunks": len(cids), "vectors": written}
+
+
+def purge_entry(entry_id: str) -> dict:
+    """统一级联删除单条知识条目（API 删除与知识降级批准共用，彻底杜绝残留分块、向量与图谱悬空引用）。"""
+    e = knowledge_repo.get_entry(entry_id)
+    if not e:
+        raise err("NOT_FOUND", "条目不存在")
+    lid = e["library_id"]
+    fid = (e.get("file_id") or "").strip()
+    frec = knowledge_repo.get_file(fid) if (fid and not fid.startswith("ef-")) else None
+    if not frec and not fid:
+        src = (e.get("source") or "").strip()
+        if src.startswith("上传文件："):
+            frec = knowledge_repo.find_file_by_name(lid, src[len("上传文件："):].strip())
+            if frec:
+                fid = frec["file_id"]
+    target_fids = [x for x in dict.fromkeys([fid, f"ef-{entry_id}"]) if x]
+    by_model: dict[str, list[int]] = {}
+    for tf in target_fids:
+        for row in knowledge_repo.chunks_of_file_with_model(tf):
+            by_model.setdefault(row["embed_model"], []).append(int(row["chunk_id"]))
+    deleted_chunk_ids: list[int] = []
+    with transaction():
+        knowledge_repo.delete_entry(entry_id)
+        knowledge_repo.delete_entry_tags(entry_id)
+        for tf in target_fids:
+            deleted_chunk_ids.extend(knowledge_repo.delete_chunks_of_file(tf))
+            if not tf.startswith("ef-"):
+                knowledge_repo.delete_file(tf)
+        if knowledge_repo.get_library(lid):
+            docs = knowledge_repo.count_entries(lid)
+            vectors = knowledge_repo.count_chunks(lid)
+            knowledge_repo.set_library_counts(lid, docs, vectors)
+    try:
+        from .. import taxonomy
+        taxonomy.clear_entity("kb_entry", entry_id)
+    except Exception:
+        pass
+    try:
+        from ...repo import graph_repo
+        graph_repo.remove_entry_ref(entry_id)
+    except Exception:
+        pass
+    for mid, ids in by_model.items():
+        try:
+            vector_store.delete(ids, model_id=None if mid == "local-bge" else mid)
+        except Exception:
+            pass
+    try:
+        from . import multimodal
+        multimodal.purge_by_entry(entry_id)
+    except Exception:
+        pass
+    if frec and frec.get("raw_path"):
+        try:
+            rp = Path(frec["raw_path"])
+            if rp.exists() and rp.is_file():
+                rp.unlink()
+        except Exception:
+            pass
+    try:
+        from . import catalog
+        catalog.invalidate()
+    except Exception:
+        pass
+    return {"ok": True, "entry_id": entry_id, "deleted_chunks": len(deleted_chunk_ids)}
+
+
+def purge_library(library_id: str) -> dict:
+    """统一原子删除整个知识库：级联清理条目、分块、FTS、文本向量、多模态样本向量、图谱引用、分类标签与磁盘目录。"""
+    import shutil
+    lib = knowledge_repo.get_library(library_id)
+    if not lib:
+        raise err("NOT_FOUND", "知识库不存在")
+    chunks = knowledge_repo.chunks_of_library(library_id)
+    by_model: dict[str, list[int]] = {}
+    for c in chunks:
+        by_model.setdefault(c["embed_model"], []).append(int(c["chunk_id"]))
+    ids = [int(c["chunk_id"]) for c in chunks]
+    entry_ids = [r["entry_id"] for r in knowledge_repo.list_entries(library_id)]
+    files = knowledge_repo.files_of_library(library_id)
+    # 先在事务外清理多模态样本（内部会删 Milvus 多模态向量与无引用图片）
+    mm_deleted = 0
+    try:
+        from . import multimodal
+        mm_deleted = multimodal.purge_by_library(library_id)
+    except Exception:
+        pass
+    with transaction():
+        knowledge_repo.delete_chunks(ids)
+        knowledge_repo.delete_entry_tags_of_library(library_id)
+        knowledge_repo.delete_entries_of_library(library_id)
+        knowledge_repo.delete_files_of_library(library_id)
+        try:
+            from .. import taxonomy
+            knowledge_repo.purge_orphan_entry_links()
+            taxonomy.clear_entity("kb_library", library_id)
+        except Exception:
+            pass
+        try:
+            from ...repo import graph_repo
+            for eid in entry_ids:
+                graph_repo.remove_entry_ref(eid)
+        except Exception:
+            pass
+        knowledge_repo.delete_library(library_id)
+    for model_id, cids in by_model.items():
+        try:
+            vector_store.delete(cids, model_id=None if model_id == "local-bge" else model_id)
+        except Exception:
+            pass
+    for f in files:
+        try:
+            if f.get("raw_path"):
+                Path(f["raw_path"]).unlink(missing_ok=True)
+        except Exception:
+            pass
+    try:
+        d = DATA_DIR / "knowledge" / library_id
+        if d.exists():
+            shutil.rmtree(d, ignore_errors=True)
+    except Exception:
+        pass
+    events.publish("knowledge.library.deleted", {"library_id": library_id, "name": lib.get("name")},
+                   producer="KnowledgeService")
+    try:
+        from . import catalog
+        catalog.invalidate()
+    except Exception:
+        pass
+    return {"ok": True, "deleted_chunks": len(ids), "deleted_multimodal": mm_deleted}

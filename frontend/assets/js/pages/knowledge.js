@@ -16,13 +16,25 @@ import {loadGraph,highlightNodes,renderGraph,selectNode,paintGraphTable,showNode
         runGraphQuery,runGraphRag,newNodeDialog,newEdgeDialog,graphUploadDialog,graphExtractDialog} from './kb-graph-ops.js';
 import {loadSchema,schemaTypeDialog,schemaImpact,loadInstances,paintInstances,openSchemaJSON} from './kb-schema.js';
 import {newLibDialog} from './kb-newlib.js';
+import {mountMultimodal} from './kb-multimodal.js';
 
-function tabs(a){return `<div class="pf-tabs">${[['categories','分类体系'],['libraries','知识库'],['graph','知识图谱'],['schema','Schema 管理'],['pending','待审卡片']].map(x=>`<div class="pf-tab ${a===x[0]?'active':''}" data-tab="${x[0]}">${x[1]}</div>`).join('')}</div>`}
+function tabs(a){return `<div class="pf-tabs">${[['categories','分类体系'],['libraries','知识库'],['multimodal','多模态视觉'],['graph','知识图谱'],['schema','Schema 管理'],['pending','待审卡片']].map(x=>`<div class="pf-tab ${a===x[0]?'active':''}" data-tab="${x[0]}">${x[1]}</div>`).join('')}</div>`}
 /* 库卡片 HTML（初始渲染与翻页重绘共用同一份，避免两处漂移）
    v3.21：「查看条目」改为「查看详情」（弹窗内含条目/上传/问答三页签），
    卡片内直接给「上传文件」，并补「删除」。原来条目常驻页面要一直往下滑。 */
 function libCard(l){
-  return `<div class="pf-sec pf-clickable" data-card-click="lib:${l.library_id}"><div class="pf-between"><b>${esc(l.name)}</b>${scopeChip(l.scope)}</div><div class="pf-mini" style="margin:5px 0">${esc(l.description)}</div><div class="pf-row" style="flex-wrap:wrap;gap:3px">${tagChips(l.facet_tags)}</div><div class="pf-row" style="flex-wrap:wrap;margin-top:4px">${chip(l.docs+' 文档')}${chip(l.vectors+' 向量','info')}${chip(l.mode==='direct'?'大模型直读':'向量化','ok')}${chip((l.embed_model||'local-bge')==='local-bge'?'本地 bge':l.embed_model)}</div><div class="pf-mini" style="margin-top:4px">${esc(fmtTime(l.updated_at))}</div><div class="pf-actions">${can('knowledge_write')?`<button class="btn tiny" data-lib-upload="${l.library_id}">上传文件</button><button class="btn tiny" data-lib-tags="${l.library_id}">分类</button><button class="btn tiny" data-lib-del="${l.library_id}">删除</button>`:''}</div></div>`;
+  const modelTxt=(l.embed_model||'local-bge')==='local-bge'?'本地 bge':l.embed_model;
+  const modeTxt=l.mode==='direct'?'直读':'向量';
+  return `<div class="pf-sec pf-clickable kb-lib-card" data-card-click="lib:${l.library_id}">
+    <div class="pf-between"><b class="card-h-title">${esc(l.name)}</b>${scopeChip(l.scope)}</div>
+    <div class="pf-mini kb-lib-desc">${esc(l.description||'—')}</div>
+    <div class="kb-lib-meta">${l.docs} 文档 · ${l.vectors} 向量 · ${modeTxt} · ${esc(modelTxt)}</div>
+    ${(l.facet_tags||[]).length?`<div class="pf-row kb-lib-tags">${tagChips(l.facet_tags)}</div>`:''}
+    <div class="pf-between kb-lib-foot">
+      <span class="pf-mini">${esc(fmtTime(l.updated_at))}</span>
+      <div class="pf-actions card-hover-acts">${can('knowledge_write')?`<button class="btn tiny" data-lib-upload="${l.library_id}">上传</button><button class="btn tiny" data-lib-tags="${l.library_id}">分类</button><button class="btn tiny" data-lib-del="${l.library_id}">删除</button>`:''}</div>
+    </div>
+  </div>`;
 }
 /* v3.21 分组标题：新建按钮放在各自分组标题最右侧（与记忆/工具页同一处理） */
 function groupHead(title,sub,btn){
@@ -82,17 +94,24 @@ export default async function(q){
   <div class="stat-grid" style="margin-bottom:12px">${[['知识库',libs.items.length,'自定义库','blue'],['条目',libs.items.reduce((n,l)=>n+(l.docs||0),0),'文档条目','teal'],['向量',libs.items.reduce((n,l)=>n+(l.vectors||0),0),'向量索引','green'],['待审',stats.knowledge?.pending||0,'待人工确认',(stats.knowledge?.pending||0)?'amber':'']].map(x=>`<div class="stat-tile ${x[3]}"><div class="st-k">${x[0]}</div><div class="st-v">${x[1]}</div><div class="st-s">${esc(x[2])}</div></div>`).join('')}</div>
   ${tabs(active)}
   <div class="pf-pane ${active==='categories'?'active':''}" data-pane="categories">
-    <div class="pf-sec" style="margin-bottom:10px"><b>多维分类体系</b>
-      <div class="pf-sub">按应用领域、学科方向、知识性质、作用对象、数模型号多维归类，一份文件可跨多视图检索。</div></div>
     <div id="facet-host"></div>
-    <div class="pf-sec" style="margin-top:12px"><b>可见范围（Scope）</b>
-      <div class="pf-sub" style="margin-top:4px">全平台 / 团队 / 项目 / 个人四级权限控制；外部协作方仅可见匹配项目。</div></div></div>
+  </div>
+  <div class="pf-pane ${active==='multimodal'?'active':''}" data-pane="multimodal">
+    <div id="mm-host"></div>
+  </div>
   <div class="pf-pane ${active==='schema'?'active':''}" data-pane="schema">
-    ${groupHead('Schema 与实体管理','维护图谱实体/关系类型定义及具体实例。',
-      `<span class="pf-pill info" id="schema-ver">v—</span><button class="btn small" id="schema-reload" data-gate="knowledge_approve">重载配置</button>${can('knowledge_write')?'<button class="btn small primary" id="gm-new-node">＋ 新建实体</button><button class="btn small primary" id="gm-new-edge">＋ 新建关系</button>':''}`)}
     <section class="pf-sec">
-      <div class="pf-between"><div><h3 style="margin:0">Schema 定义</h3><div class="pf-mini" style="margin-top:3px" id="schema-sub">实体与关系类型定义</div></div>
-        <div class="pf-row"><button class="btn tiny" id="schema-add-entity" data-gate="knowledge_approve">＋ 实体类型</button><button class="btn tiny" id="schema-add-relation" data-gate="knowledge_approve">＋ 关系类型</button><button class="btn tiny" id="schema-refresh">刷新</button><button class="btn tiny ghost" id="schema-json-open">JSON</button></div></div>
+      <div class="pf-between">
+        <div class="pf-row" style="gap:6px"><h3 style="margin:0">Schema 定义</h3><span class="pf-pill info" id="schema-ver">v—</span><span class="pf-mini" id="schema-sub"></span></div>
+        <div class="pf-row" style="gap:6px">
+          <button class="btn tiny" id="schema-add-entity" data-gate="knowledge_approve">＋ 实体类型</button>
+          <button class="btn tiny" id="schema-add-relation" data-gate="knowledge_approve">＋ 关系类型</button>
+          ${can('knowledge_write')?'<button class="btn tiny primary" id="gm-new-node">＋ 实体</button><button class="btn tiny primary" id="gm-new-edge">＋ 关系</button>':''}
+          <button class="btn tiny" id="schema-reload" data-gate="knowledge_approve">重载</button>
+          <button class="btn tiny" id="schema-refresh">刷新</button>
+          <button class="btn tiny ghost" id="schema-json-open">JSON</button>
+        </div>
+      </div>
       <div class="kb-gsh" style="margin-top:10px">实体类型 <span class="pf-pill" id="schema-ent-count">—</span></div>
       <div class="kb-schema-table" id="schema-entities">加载中…</div>
       <div class="kb-gsh" style="margin-top:12px">关系类型 <span class="pf-pill" id="schema-rel-count">—</span></div>
@@ -100,14 +119,13 @@ export default async function(q){
       <div id="schema-impact" style="margin-top:10px"></div>
       <div id="schema-box" hidden></div><div id="schema-types" hidden></div>
     </section>
-    <section class="pf-sec" style="margin-top:10px"><div class="pf-between"><h3>已建实体与关系</h3><span class="pf-mini" id="gm-count">加载中…</span></div>
-      <div id="gm-list" style="margin-top:8px">加载中…</div></section></div>
+    <details class="df-fold card mt10"><summary><b>已建实体与关系</b><span class="pf-mini" id="gm-count" style="margin-left:8px">加载中…</span></summary>
+      <div class="card-body"><div id="gm-list">加载中…</div></div></details></div>
   <div class="pf-pane ${active==='libraries'?'active':''}" data-pane="libraries">
-    <div class="pf-between" style="margin-bottom:8px;flex-wrap:wrap;gap:8px"><div style="flex:1 1 200px;min-width:0"><h3 style="margin:0">知识库</h3><div class="pf-mini" style="margin-top:3px">点击卡片查看条目、上传文档或测试问答</div></div>
+    <div class="pf-between" style="margin-bottom:8px;flex-wrap:wrap;gap:8px"><div class="pf-mini">共 ${libsShown.length} / ${libs.items.length} 个库${taxLibIds?'（已筛选）':''}</div>
     <div class="pf-row" style="flex-wrap:wrap;gap:6px">${fSelect('kb-f-domain','domain','全部领域')}${fSelect('kb-f-model','model','全部型号')}${fSelect('kb-f-object','object','全部对象')}<select class="pf-select" id="kb-tax" style="max-width:136px" title="按全平台共用分类筛选知识库"><option value="">全部分类</option>${taxTags.map(t=>`<option value="${esc(t.tag_id)}" ${t.tag_id===taxSel?'selected':''}>${esc(t.name)}</option>`).join('')}</select>${can('knowledge_write')?'<button class="btn small primary" id="new-lib" style="white-space:nowrap">＋ 新建知识库</button>':''}</div></div>
-    <div class="pf-mini" style="margin-bottom:6px">共 ${libsShown.length} / ${libs.items.length} 个库${taxLibIds?'（已筛选）':''}</div>
     <div id="kb-lib-grid"><div class="pf-card-grid" style="margin-bottom:4px">${libPg.pageItems.map(libCard).join('')||'<div class="pf-empty">该分类下暂无知识库</div>'}</div>${pagerHTML(libPg,'kb-libs')}</div>
-    <section class="pf-sec" style="margin-top:10px"><div class="pf-between"><h3>检索与向量状态</h3><button class="btn tiny" id="vec-refresh">刷新状态</button></div><div id="vec-status" class="pf-sub" style="margin-top:6px">加载中…</div></section></div>
+    <details class="df-fold card mt10"><summary><b>检索与向量状态</b><button class="btn tiny" id="vec-refresh" style="margin-left:auto" type="button">刷新</button></summary><div class="card-body"><div id="vec-status" class="pf-sub">加载中…</div></div></details></div>
   <div class="pf-pane ${active==='pending'?'active':''}" data-pane="pending">
     ${groupHead('待审知识卡片','在卡片内直接批准、编辑、驳回或转入记忆。','<button class="btn small" id="kb-rule-open">判定规则</button>')}
     ${can('knowledge_approve')?`<div id="kb-pending-box"><div class="pf-card-grid">${pendPg.pageItems.map(a=>approvalCard(a)).join('')||'<div class="pf-empty">暂无待审知识</div>'}</div>${pagerHTML(pendPg,'kb-pending')}</div>`:'<div class="pf-empty">当前角色无知识库审批权限。</div>'}</div>
@@ -147,11 +165,12 @@ export default async function(q){
     </section></div>`;
   /* 页签切到图谱/Schema/分类体系时才加载：既保证「切过去就有视图」，
      又不给别的页签添无谓请求。必须定义在 return 之前（对象字面量里引用）。 */
-  const onTab=(tab,root)=>{ if(tab==='graph') loadGraph(root); if(tab==='schema'){loadSchema(root);loadInstances(root);} if(tab==='categories') mountFacets(root); };
+  const onTab=(tab,root)=>{ if(tab==='graph') loadGraph(root); if(tab==='schema'){loadSchema(root);loadInstances(root);} if(tab==='categories') mountFacets(root); if(tab==='multimodal') mountMultimodal(root,libs.items); };
   return {html, mount(root){
     root.querySelector('#new-lib')?.addEventListener('click',()=>newLibDialog());
-    /* 分类体系页签交给独立模块挂载；其他页签不加载，避免无谓请求 */
+    /* 分类体系与多模态页签交给独立模块挂载；其他页签不加载，避免无谓请求 */
     if(active==='categories') mountFacets(root);
+    if(active==='multimodal') mountMultimodal(root,libs.items);
     /* v3.21 库卡片操作：查看详情（弹窗，含条目/上传/问答）、上传文件、分类、删除。
        条目与上传不再常驻页面 —— 原来要一直往下滑才能看到处理入口。 */
     const bindLibCards=()=>{

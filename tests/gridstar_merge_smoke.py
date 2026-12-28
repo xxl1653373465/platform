@@ -12,9 +12,7 @@
 """
 from __future__ import annotations
 
-import asyncio
 import io
-import os
 import shutil
 import struct
 import sys
@@ -35,7 +33,6 @@ def rec(name: str, ok: bool, detail: str = "") -> None:
 
 def _make_fake_pgd_v3() -> bytes:
     """构造最小合法的 .pgd v3 二进制文件（4 点、2 超面，带嵌入式 faceLabels）。"""
-    import numpy as np
     buf = io.BytesIO()
     # header: magic(4B "PGD\0" or similar), version=3
     # 先借助真实转换器源码检查格式；如格式复杂则由 pgd_to_training_sample.read_pgd 验证
@@ -52,7 +49,7 @@ def main() -> None:
         mcp_dir = str(ROOT / "backend" / "gridstar_mcp")
         sys.path.insert(0, mcp_dir)
         try:
-            import registry as mcp_reg
+            import registry as mcp_reg  # type: ignore[import-not-found]
             gids = {g["id"] for g in mcp_reg.TOOL_GROUPS}
             tool_names = {t.__name__ for t in mcp_reg.TOOLS}
             rec("M1: MCP model 分组注册", "model" in gids and {"GetActiveModels", "RecognizePartsWithModel"} <= tool_names)

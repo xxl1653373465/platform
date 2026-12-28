@@ -31,7 +31,8 @@ from urllib.parse import quote
 import requests
 
 B = "http://127.0.0.1:8010/api/v1"
-OUT = Path(r"E:\气动\智能平台\data\logs\tests")
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "data" / "logs" / "tests"
 OUT.mkdir(parents=True, exist_ok=True)
 
 results: list[dict] = []
@@ -219,7 +220,7 @@ rec("defect-correct-reflux",
     {"sample_id": sid, "judge": st3["judge"].get(cf), "corrected_mark": marked,
      "model": cr.get("model")})
 
-lb = Path(r"E:\气动\智能平台\data\annotations\defect\labels.jsonl")
+lb = ROOT / "data" / "annotations" / "defect" / "labels.jsonl"
 has_jsonl = lb.exists() and any(sid in ln for ln in lb.read_text(encoding="utf-8").splitlines())
 rec("defect-correct-labels-jsonl", has_jsonl, {"path": str(lb), "hit": has_jsonl})
 

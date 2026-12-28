@@ -32,7 +32,7 @@ for module_name in MODULES:
         failed.append(module_name)
         print("MISS", module_name, f"{type(exc).__name__}: {exc}")
 
-import torch
+torch = importlib.import_module("torch")
 
 print("torch_cuda", torch.version.cuda)
 print("cuda_available", torch.cuda.is_available())

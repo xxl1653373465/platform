@@ -81,19 +81,19 @@ def main():
     mesh_repo.patch_part_session({"judge": "ok", "confirmed": 1})
     rec("M4: 动态 patch", must(mesh_repo.get_part_session())["judge"] == "ok"
         and must(mesh_repo.get_part_session())["confirmed"] == 1)
-    # 原 SQL 列错位口径锁定：judge 位收 raw_count、raw_count 位收 degraded、degraded 位收 note
+    # v3.42 已修复列错位：judge 初始化为 ''、confirmed=0，raw_count/degraded/note 各归其位
     db.execute("DELETE FROM part_session WHERE id=1")   # 清空以走 INSERT 分支
     mesh_repo.upsert_parts("E:/m.stp", "missile", '[{"part":"nose"}]', 7, 1, "N")
     p = mesh_repo.get_part_session()
     assert p is not None
-    # judge 为 TEXT 列，整数 7 经亲和转为 '7'——仍锁定「judge 位收到 raw_count」的错位口径
-    rec("M4: upsert 插入分支（原错位口径）", p["judge"] == "7" and p["raw_count"] == 1
-        and p["degraded"] == "N" and p["confirmed"] == 0, f"实际 {dict(p)}")
+    rec("M4: upsert 插入分支列对齐", p["judge"] == "" and p["raw_count"] == 7
+        and p["degraded"] == 1 and p["note"] == "N" and p["confirmed"] == 0, f"实际 {dict(p)}")
+    mesh_repo.set_part_judge("bad")
     mesh_repo.upsert_parts("E:/m2.stp", "aircraft", "[]", 9, 0, "M")
     p = mesh_repo.get_part_session()
     assert p is not None
     rec("M4: upsert 冲突分支 judge 清空", p["judge"] == "" and p["model_path"] == "E:/m2.stp"
-        and p["raw_count"] == 0 and p["degraded"] == "M")
+        and p["raw_count"] == 9 and p["degraded"] == 0 and p["note"] == "M")
     mesh_repo.set_part_judge("bad")
     rec("M4: 判定", must(mesh_repo.get_part_session())["judge"] == "bad")
     mesh_repo.set_part_confirmed()
@@ -178,7 +178,7 @@ def main():
     rec("R1: mesh_parts_samples", [r["sample_id"] for r in model_repo.mesh_parts_samples()] == ["s-2"])
 
     # ---- L1 分层约束 ----
-    for mod in ("mesh_ops", "flow"):
+    for mod in ("defect_ops", "parts_ops", "flow"):
         src = (ROOT / f"backend/app/api/{mod}.py").read_text(encoding="utf-8")
         rec(f"L1: api/{mod}.py 无直写 SQL", "SELECT " not in src and "INSERT " not in src
             and "UPDATE " not in src and "DELETE FROM" not in src)

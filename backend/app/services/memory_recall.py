@@ -25,6 +25,8 @@ _SYNONYMS: dict[str, tuple[str, ...]] = {
     "边界层": ("y_plus", "y+", "第一层", "首层", "增长率", "各向异性", "aniso"),
     "附面层": ("y_plus", "y+", "第一层", "首层", "增长率", "边界层"),
     "各向异性": ("边界层", "第一层", "首层", "增长率", "y_plus"),
+    "首层": ("第一层", "y_plus", "y+", "边界层"),
+    "第一层": ("首层", "y_plus", "y+", "边界层"),
     "水密": ("自由边", "公差", "补洞", "缝合", "watertight"),
     "自由边": ("水密", "公差", "缝合", "watertight"),
     "面网格": ("最小角", "长宽比", "网格尺寸", "surface"),
@@ -32,13 +34,66 @@ _SYNONYMS: dict[str, tuple[str, ...]] = {
     "质量": ("最小角", "长宽比", "偏斜", "闸门", "判据"),
 }
 
+# 中英文领域等价映射：避免 agent.domain="missile" 与记忆表 domain="导弹" 失配
+_DOMAIN_EQUIV: dict[str, tuple[str, ...]] = {
+    "导弹": ("导弹", "missile"),
+    "missile": ("导弹", "missile"),
+    "飞机": ("飞机", "aircraft", "plane"),
+    "aircraft": ("飞机", "aircraft", "plane"),
+    "空天飞机": ("空天飞机", "spaceplane", "aerospace"),
+    "spaceplane": ("空天飞机", "spaceplane", "aerospace"),
+    "aerospace": ("空天飞机", "spaceplane", "aerospace"),
+    "火箭": ("火箭", "运载火箭", "rocket"),
+    "运载火箭": ("火箭", "运载火箭", "rocket"),
+    "rocket": ("火箭", "运载火箭", "rocket"),
+}
 
-def _split_terms(query_text: str) -> tuple[list[str], list[str]]:
+# 泛指「调取记忆/上次参数」的元词：用户在追问「用上次记忆里的参数继续」时并不包含具体参数名，
+# 若把这些元词当作硬匹配词会导致所有参数得 0 分被过滤。
+_GENERIC_RECALL_TRIGGERS: tuple[str, ...] = (
+    "记忆", "上次", "之前", "以前", "历史", "老参数", "默认参数", "历史参数", "基线参数", "经验库", "台账",
+)
+_META_STOPWORDS: frozenset[str] = frozenset({
+    "记忆", "上次", "之前", "以前", "历史", "经验", "参数", "继续", "沿用", "默认",
+    "按照", "采用", "使用", "帮我", "一下", "里的", "里面", "刚才", "设置", "配置",
+})
+
+
+def _domain_variants(domain: str) -> tuple[str, ...]:
+    d = (domain or "").strip().lower()
+    if not d:
+        return ()
+    for k, vals in _DOMAIN_EQUIV.items():
+        if k in d or d in k:
+            return tuple(v.lower() for v in vals)
+    return (d,)
+
+
+def _clean_meta_noise(raw: str) -> str:
+    """剥离『按上次记忆里的参数继续』等口头调取记忆外壳，避免中文连续切词产生『忆里/的参/数继』噪声词。"""
+    import re
+    s = re.sub(
+        r"(?:请|帮我|直接|继续|沿用|按照|按|采用|使用|调取|参考|读取|用)*"
+        r"(?:上次|之前|以前|刚才|历史|默认|已有|平台|库里|记忆库|记忆|经验库|台账)+"
+        r"(?:里|中|内|面|的)*"
+        r"(?:记忆|历史参数|默认参数|基线参数|参数|经验|设置|配置|方案|数据)*"
+        r"(?:里|中|内|面|的)*",
+        " ",
+        raw,
+    )
+    s = re.sub(r"(?:继续|接着|下一步|执行|生成|处理|一下|吧|呢)+", " ", s)
+    return s.strip()
+
+
+def _split_terms(query_text: str) -> tuple[list[str], list[str], bool]:
     from .knowledge.retrieve import _terms
     raw = (query_text or "").lower()
-    terms = [t.lower() for t in _terms(query_text or "")]
-    strong = [t for t in terms if len(t) >= 3]
-    weak = [t for t in terms if len(t) == 2]
+    is_generic_intent = any(w in raw for w in _GENERIC_RECALL_TRIGGERS)
+    cleaned = _clean_meta_noise(raw) if is_generic_intent else raw
+    terms = [t.lower() for t in _terms(cleaned)] if cleaned else []
+    content_terms = [t for t in terms if t not in _META_STOPWORDS]
+    strong = [t for t in content_terms if len(t) >= 3]
+    weak = [t for t in content_terms if len(t) == 2]
     for k, exps in _SYNONYMS.items():
         if k in raw:
             for e in exps:
@@ -46,7 +101,7 @@ def _split_terms(query_text: str) -> tuple[list[str], list[str]]:
                     strong.append(e)
                 elif len(e) == 2 and e not in weak:
                     weak.append(e)
-    return strong, weak
+    return strong, weak, is_generic_intent
 
 
 def recall(query_text: str = "", domain: str = "", kind: str = "",
@@ -56,25 +111,27 @@ def recall(query_text: str = "", domain: str = "", kind: str = "",
     published_only=True 时仅召回已发布（已审批）的参数与经验，供自动预注入防污染；
     显式调 recall_memory 工具时默认 False，同时展示 published 与 pending（标注 status）。
     """
-    strong, weak = _split_terms(query_text)
+    strong, weak, is_generic_intent = _split_terms(query_text)
+    dom_vars = _domain_variants(domain)
+    # 若查询仅含「用上次记忆里的参数继续」这类泛指元词，转入按领域基线召回（若有领域或显式触发记忆词）
+    allow_zero_score = (not strong and not weak) and (bool(dom_vars) or is_generic_intent or not (query_text or "").strip())
     has_query = bool(strong or weak)
 
     def field_score(head: str, body: str) -> int:
-        """P1-5：字段加权——键/标题命中比正文命中更能说明相关性。
-
-        原实现对整段 blob 一视同仁，导致「evidence 里提到一次」和「key 就是这个词」
-        得分相同，真正该召回的参数被长正文淹没。
-        """
+        """P1-5：字段加权——键/标题命中比正文命中更能说明相关性。"""
         h, b = (head or "").lower(), (body or "").lower()
         head_hit = sum(6 for t in strong if t in h) + sum(2 for t in weak if t in h)
         body_hit = sum(3 for t in strong if t in b) + sum(1 for t in weak if t in b)
-        return head_hit + body_hit
+        dom_bonus = 2 if (dom_vars and any(dv in h for dv in dom_vars)) else 0
+        return head_hit + body_hit + (dom_bonus if (head_hit or body_hit or allow_zero_score) else 0)
 
     def domain_ok(row: dict) -> bool:
-        if not domain:
+        if not dom_vars:
             return True
-        d = (row.get("domain") or "").strip()
-        return (not d) or (domain in d) or (d in domain)
+        d = (row.get("domain") or "").strip().lower()
+        if not d or d in ("通用", "general", "all", "全平台"):
+            return True
+        return any((dv in d) or (d in dv) for dv in dom_vars)
 
     out: dict = {"param": [], "experience": [], "ledger": []}
     try:
@@ -89,6 +146,8 @@ def recall(query_text: str = "", domain: str = "", kind: str = "",
                     f"{p.get('key', '')} {p.get('domain', '')} {p.get('model', '')} {p.get('part', '')}",
                     f"{p.get('value', '')}")
                 if has_query and s <= 0:
+                    continue
+                if not has_query and not allow_zero_score:
                     continue
                 scored.append((s, p))
             # published 优先，其次相关度，其次置信度
@@ -106,6 +165,8 @@ def recall(query_text: str = "", domain: str = "", kind: str = "",
                                 f"{e.get('statement', '')} {e.get('evidence', '')}")
                 if has_query and s <= 0:
                     continue
+                if not has_query and not allow_zero_score:
+                    continue
                 scored.append((s, e))
             scored.sort(key=lambda x: (x[1].get("status") != "published", -x[0]))
             out["experience"] = [e for _, e in scored[:limit]]
@@ -118,6 +179,8 @@ def recall(query_text: str = "", domain: str = "", kind: str = "",
                                 if k not in ("id", "updated_at") and isinstance(v, str))
                 s = field_score(row.get("task_id", ""), blob)
                 if has_query and s <= 0:
+                    continue
+                if not has_query and not allow_zero_score:
                     continue
                 scored.append((s, row))
             scored.sort(key=lambda x: -x[0])

@@ -45,7 +45,10 @@ def sse(path: str, body: dict, timeout: int = 240):
     return evs
 
 
-DB = r"E:\气动\智能平台\data\platform.db"
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DB = str(ROOT / "data" / "platform.db")
 
 
 def cleanup_sessions(sids: list[str]):

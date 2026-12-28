@@ -250,8 +250,15 @@ def remember(path: Path) -> None:
 
 
 def _search_roots() -> list:
-    """程序自身所在目录，往上三层。整包被放在工业软件旁边时靠这个命中。"""
-    roots, current = [], Path(APP_ROOT)
+    """优先查找项目内 runtime/gridstar 与 gridstar 目录，再向父级目录探索。"""
+    base = Path(APP_ROOT)
+    roots = [
+        base / "runtime" / "gridstar" / "GridStar",
+        base / "runtime" / "gridstar",
+        base / "gridstar" / "GridStar",
+        base / "gridstar",
+    ]
+    current = base
     for _ in range(_SEARCH_DEPTH):
         if current.parent == current:
             break

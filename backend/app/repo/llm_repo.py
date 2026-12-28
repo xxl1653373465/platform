@@ -154,3 +154,7 @@ def model_used_by_library_rerank(mid: str) -> dict | None:
 
 def model_used_by_agent(mid: str) -> dict | None:
     return one("SELECT agent_id FROM agent_def WHERE model_id=? LIMIT 1", (mid,))
+
+
+def model_used_by_mm_kb(mid: str) -> dict | None:
+    return one("SELECT item_id FROM kb_image_item WHERE embed_model=? LIMIT 1", (mid,))

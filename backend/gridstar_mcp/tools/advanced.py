@@ -254,11 +254,11 @@ def ProcessAllTrailingEdges(halfSpan: float, localChord: float,
                             bodySpacing: float, rootSpacing: float,
                             params: str):
     """全自动处理所有后缘面：自动获取分组 → 判定类型 → 批量处理。
-    
+
     一次性处理 wingTrailingEdge 分组中的所有网格面，无需预先调用
     ClassifyTrailingEdgeDomains / IdentifyType2Roles。
     失败时自动报告每个后缘面的处理结果，LLM 回退到分步流程。
-    
+
     Args:
         halfSpan: 半展长，默认 586.10。
         localChord: 当地弦长，默认 144.74。

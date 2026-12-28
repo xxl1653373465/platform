@@ -24,7 +24,6 @@ import json
 import re
 import zipfile
 from pathlib import Path
-from typing import Any
 from xml.etree import ElementTree as ET
 
 from ..core.config import DATA_DIR
@@ -232,7 +231,7 @@ def save_attachment(filename: str, raw: bytes) -> dict:
         except Exception as exc:
             if hasattr(exc, "code"):
                 raise
-            raise err("VALIDATION_ERROR", f"解析附件 {clean_name} 失败：{exc}")
+            raise err("VALIDATION_ERROR", f"解析附件 {clean_name} 失败：{exc}") from exc
         text = smart_truncate_text(text.strip(), MAX_TEXT_CHARS_PER_FILE, label=clean_name)
         txt_path = CHAT_UPLOADS_DIR / f"{att_id}.txt"
         txt_path.write_text(text, encoding="utf-8")

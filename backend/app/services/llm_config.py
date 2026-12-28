@@ -231,6 +231,12 @@ def test_model(model_id: str) -> dict:
             dim = len(vec)
             llm_repo.set_dimension(model_id, dim)
             return {"ok": True, "kind": kind, "dimension": dim, "latency_ms": int((time.time() - t0) * 1000)}
+        if kind == "mm_embedding":
+            from .knowledge import mm_embed
+            vec = mm_embed.embed_text("连通性测试", model_id=model_id)
+            dim = len(vec)
+            llm_repo.set_dimension(model_id, dim)
+            return {"ok": True, "kind": kind, "dimension": dim, "latency_ms": int((time.time() - t0) * 1000)}
         if kind == "reranker":
             scores = rerank_via_api(cfg, "连通性测试", ["测试文档A", "测试文档B"])
             return {"ok": True, "kind": kind, "scores": scores, "latency_ms": int((time.time() - t0) * 1000)}
@@ -437,8 +443,8 @@ def save_model(body: dict, model_id: str | None = None) -> str:
     if not body.get("api_model"):
         raise err("VALIDATION_ERROR", "api_model（服务商侧模型名）必填")
     kind = body.get("kind", "chat")
-    if kind not in ("chat", "embedding", "reranker"):
-        raise err("VALIDATION_ERROR", "kind 只能是 chat / embedding / reranker")
+    if kind not in ("chat", "embedding", "reranker", "mm_embedding"):
+        raise err("VALIDATION_ERROR", "kind 只能是 chat / embedding / reranker / mm_embedding")
     mid = model_id or uid("lm-")
     old = llm_repo.get_model_row(mid) if model_id else None
     if model_id and not old:
@@ -472,6 +478,9 @@ def delete_model(model_id: str) -> None:
     used_agent = llm_repo.model_used_by_agent(model_id)
     if used_agent:
         raise err("VALIDATION_ERROR", f"该模型正被智能体 {used_agent['agent_id']} 绑定，先解绑再删")
+    used_mm = llm_repo.model_used_by_mm_kb(model_id)
+    if used_mm:
+        raise err("VALIDATION_ERROR", f"该多模态向量模型已被多模态样本 #{used_mm['item_id']} 使用，先清理相关样本再删")
     llm_repo.delete_model_row(model_id)
 
 

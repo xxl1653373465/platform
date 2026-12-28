@@ -4,7 +4,7 @@
   "exclude": ["**/__pycache__", "**/node_modules", "data", "frontend"],
   "extraPaths": ["backend"],
   "pythonVersion": "3.12",
-  "pythonPath": "E:/气动/智能平台/环境/03-Python运行时/runtime/python.exe",
+  "pythonPath": "runtime/python/python.exe",
   "typeCheckingMode": "basic",
   "reportMissingTypeStubs": false,
   "reportUnknownMemberType": false,

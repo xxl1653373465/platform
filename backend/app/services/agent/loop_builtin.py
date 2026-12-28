@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import re
-from typing import Callable
+from typing import Any, Callable
 
 from ...repo import tool_repo
 from .. import capability
@@ -194,6 +194,42 @@ INTERNAL_TOOLS = [
             "limit": {"type": "integer", "description": "每类返回条数，默认 6，最大 12"}},
             "required": []}}},
     {"type": "function", "function": {
+        "name": "search_multimodal_kb",
+        "description": ("多模态知识库检索（以文搜图 / 以图搜图）：检索历史 GridStar 几何缺陷截图、合格基准图或飞行器三维外形图。"
+                        "可传 query 自然语言检索，或设 capture_gridstar=true 直接抓拍当前 GridStar 视口做视觉相似检索。"),
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "检索描述，如『导弹尾翼根部破面孔洞』『空天飞机三角翼外形』"},
+            "capture_gridstar": {"type": "boolean", "description": "是否抓拍当前 GridStar 窗口做以图搜图/图文混合检索，默认 false"},
+            "asset_type": {"type": "string", "enum": ["defect", "normal", "model_geometry", "document"],
+                           "description": "（可选）过滤资产类型"},
+            "vehicle_category": {"type": "string", "description": "（可选）过滤飞行器类别：aircraft/missile/spaceplane/rocket/uav/helicopter"},
+            "defect_type": {"type": "string", "description": "（可选）过滤缺陷类型，如 hole/badface/overlap/curvegap"},
+            "top_k": {"type": "integer", "description": "返回条数，默认 5，最大 10"}},
+            "required": []}}},
+    {"type": "function", "function": {
+        "name": "verify_gridstar_defect",
+        "description": ("缺陷识别交叉验证：抓拍当前 GridStar 视口（或指定已入库样本 item_id），"
+                        "在多模态知识库中检索相似历史案例并与检测结果对比验证准确率，识别疑似误报/错分/新缺陷并写入核验台账。"),
+        "parameters": {"type": "object", "properties": {
+            "predicted_label": {"type": "string", "description": "检测器报出的缺陷类别，如 hole / overlap / badface / normal"},
+            "confidence": {"type": "number", "description": "检测器置信度（0~1），默认 0.75"},
+            "capture_gridstar": {"type": "boolean", "description": "是否现场抓拍 GridStar 窗口，默认 true"},
+            "item_id": {"type": "integer", "description": "（可选）使用已入库的多模态样本 item_id 替代现场抓拍"},
+            "file_name": {"type": "string", "description": "（可选）关联数模文件名"},
+            "vehicle_category": {"type": "string", "description": "（可选）飞行器类别"},
+            "hint_text": {"type": "string", "description": "（可选）部位或视觉现象补充说明"}},
+            "required": ["predicted_label"]}}},
+    {"type": "function", "function": {
+        "name": "classify_gridstar_model",
+        "description": ("网格生成前飞行器模型识别：通过抓拍当前 GridStar 视口（或指定多模态样本 item_id）"
+                        "用多模态向量模型识别当前三维几何是飞机(aircraft)、导弹(missile)、空天飞机(spaceplane)、"
+                        "运载火箭(rocket)、无人机(uav)还是直升机(helicopter)，并自动推荐匹配的网格生成工作流 Skill 与参数预设。"),
+        "parameters": {"type": "object", "properties": {
+            "capture_gridstar": {"type": "boolean", "description": "是否现场抓拍当前 GridStar 窗口，默认 true"},
+            "item_id": {"type": "integer", "description": "（可选）指定已入库样本 item_id 替代现场抓拍"},
+            "hint_text": {"type": "string", "description": "（可选）文件名或几何特征提示"}},
+            "required": []}}},
+    {"type": "function", "function": {
         "name": "ask_user",
         "description": "向用户提问。需要用户确认或补充信息时调用，调用后本轮暂停等待回复。",
         "parameters": {"type": "object", "properties": {
@@ -207,11 +243,14 @@ INTERNAL_TOOLS = [
 CALL_AGENT_TOOL = {"type": "function", "function": {
     "name": "call_agent",
     "description": ("把一个明确的子任务委派给专业智能体执行。它会带着自己挂载的工具与 Skill "
-                    "独立完成任务并返回结论。agent_id 必须取自下方智能体目录。"),
+                    "独立完成任务并返回结论。agent_id 必须取自下方智能体目录。"
+                    "若同一轮有多个互不依赖的子任务，可在同一轮并发发起多个 call_agent 自动并行执行。"),
     "parameters": {"type": "object", "properties": {
         "agent_id": {"type": "string", "description": "目标智能体 id，取自智能体目录"},
         "task": {"type": "string",
-                 "description": "子任务描述：目标、输入（文件/对象/参数）、期望产出"}},
+                 "description": "子任务描述：目标、输入（文件/对象/参数）、期望产出"},
+        "parallel": {"type": "boolean",
+                     "description": "是否允许与同轮其他 call_agent 并行执行，默认 true；存在强先后依赖时设为 false"}},
         "required": ["agent_id", "task"]}}}
 
 _INTERNAL_NAMES = {t["function"]["name"] for t in INTERNAL_TOOLS} | {"call_agent"}
@@ -223,7 +262,7 @@ def is_internal_tool(name: str) -> bool:
 
 def _handle_internal(
     tc: dict,
-    session: AgentSession,
+    session: AgentSession | Any,
     agent: dict | None = None,
     knowledge_fetcher: Callable[..., tuple[str, dict]] | None = None,
 ) -> dict | None:
@@ -236,12 +275,14 @@ def _handle_internal(
         return {"type": "warning", "message": "当前无会话计划上下文，无法操作计划节点。"}
 
     if name == "update_plan":
+        assert planner is not None
         msg = planner.create_plan(args.get("plan_id", ""), args.get("title", ""),
                                   args.get("phases") or [])
         return {"type": "plan_update", "message": msg,
                 "plan": planner.plan.to_dict() if planner.plan else None}
 
     if name == "update_node_status":
+        assert planner is not None
         items = args.get("nodes")
         if isinstance(items, list) and items:
             msgs, changed = [], 0
@@ -410,11 +451,20 @@ def _handle_internal(
         meta = "；".join(f"{k}={e[k]}" for k in ("part", "model", "source") if e.get(k))
         out = head + (f"\n{meta}" if meta else "") + "\n\n" + (body or "（该条目没有正文）")
         try:
-            files = knowledge_repo.files_matching_title(e.get("library_id", ""), e.get("title", ""))
-            cids = []
-            for f in files:
-                cids += [str(c["chunk_id"]) for c in
-                         knowledge_repo.chunk_ids_of_file(f["file_id"], 4)]
+            cids: list[str] = []
+            fid = (e.get("file_id") or "").strip()
+            if fid and not fid.startswith("ef-"):
+                cids = [str(c["chunk_id"]) for c in knowledge_repo.chunk_ids_of_file(fid, 6)]
+            if not cids and (e.get("source") or "").startswith("上传文件："):
+                fname = (e.get("source") or "")[len("上传文件："):].strip()
+                frec = knowledge_repo.find_file_by_name(e.get("library_id", ""), fname)
+                if frec:
+                    cids = [str(c["chunk_id"]) for c in knowledge_repo.chunk_ids_of_file(frec["file_id"], 6)]
+            if not cids:
+                files = knowledge_repo.files_matching_title(e.get("library_id", ""), e.get("title", ""))
+                for f in files:
+                    cids += [str(c["chunk_id"]) for c in
+                             knowledge_repo.chunk_ids_of_file(f["file_id"], 4)]
             if cids:
                 out += ("\n\n该条目来自上传文档，完整原文可用 read_knowledge_chunk 读，"
                         "chunk_id：" + "、".join(cids[:8]))
@@ -463,7 +513,8 @@ def _handle_internal(
 
     if name == "propose_memory":
         from ...core.db import uid as _uid
-        from ...repo import approval_repo as _apr
+        from ...repo import memory_repo as _mrepo
+        from .. import approvals as _approvals
         kind = str(args.get("kind") or "param")
         if kind not in ("param", "experience", "ledger"):
             return {"type": "memory", "message": f"不支持的记忆类型：{kind}"}
@@ -472,44 +523,72 @@ def _handle_internal(
         if not value or not evidence:
             return {"type": "memory", "message": "propose_memory 需要非空 value 与 evidence（依据）"}
         key = str(args.get("key") or "").strip() or value[:20]
-        title = f"[Agent沉淀] {key}"[:120]
-        summary = f"{kind}｜{value[:400]}\n依据：{evidence[:300]}"[:900]
+        scope_val = str(args.get("scope") or "全平台")[:100]
+        dom_val = str(args.get("domain") or "")[:50]
+        submitter_name = (agent or {}).get("name") or "OrchestratorAgent"
         try:
-            _apr.insert_item(_uid("ap"), "memory", "agent", type_=kind, target="memory",
-                             title=title, summary=summary, tags=["agent", kind],
-                             submitter="OrchestratorAgent",
-                             scope=str(args.get("scope") or "全平台")[:100],
-                             rule="agent_propose", convert={},
-                             domain=str(args.get("domain") or "")[:50], model="", part="")
+            if kind == "param":
+                pid = _uid("mp-")
+                _mrepo.add_param(
+                    pid, key=key, value=value[:400], scope=scope_val,
+                    source_task=evidence[:200], confidence=0.85,
+                    domain=dom_val, model="", part="",
+                    owner=submitter_name, team="", project="",
+                )
+                _approvals.create_pending(
+                    "memory", title=f"[Agent沉淀] 参数：{key}"[:120],
+                    summary=f"{key} = {value[:400]}\n依据：{evidence[:300]}"[:900],
+                    tags=["agent", "param"], source=evidence[:200] or "智能体主动沉淀",
+                    scope=scope_val, submitter=submitter_name, rule="agent_propose",
+                    domain=dom_val, type_="param", target=pid,
+                )
+            else:
+                _approvals.create_pending(
+                    "memory", title=f"[Agent沉淀] {key}"[:120],
+                    summary=f"{value[:500]}\n依据：{evidence[:300]}"[:900],
+                    tags=["agent", kind], source=evidence[:200] or "智能体主动沉淀",
+                    scope=scope_val, submitter=submitter_name, rule="agent_propose",
+                    domain=dom_val, type_="experience", target="memory",
+                )
             return {"type": "memory", "message":
-                    f"已提交待审记忆（{kind}）：{key}。人工批准后进入长期记忆，当前尚不可直接召回。"}
+                    f"已提交待审记忆（{kind}）：{key}。人工批准后进入已发布长期记忆。"}
         except Exception as exc:
             return {"type": "memory", "message": f"记忆提交失败：{exc}"}
 
     if name in ("write_note", "read_note"):
         from ...repo import agent_repo as _ar
+        from ..chat_memory import root_session_id as _root_sid
         sid = getattr(session, "id", "") or ""
+        rsid = _root_sid(sid) or sid
         key = str(args.get("key") or "").strip()[:100]
         if name == "write_note":
             value = str(args.get("value") or "")[:4000]
             if not key or not value:
                 return {"type": "note", "message": "write_note 需要非空 key 与 value"}
-            _ar.put_note(sid, key, value)
+            _ar.put_note(rsid, key, value)
             return {"type": "note", "key": key,
-                    "message": f"已保存到草稿纸[{key}]（{len(value)} 字），可用 read_note 取回。"}
+                    "message": f"已保存到会话共享草稿纸[{key}]（{len(value)} 字），父子智能体均可用 read_note 取回。"}
         if key:
-            val = _ar.get_note(sid, key)
+            val = _ar.get_note(rsid, key)
+            if val is None and rsid != sid:
+                val = _ar.get_note(sid, key)
             return {"type": "note", "key": key,
                     "message": (f"草稿纸[{key}]：\n{val}" if val is not None
                                 else f"草稿纸中没有 key=「{key}」")}
-        notes = _ar.list_notes(sid)
+        notes = _ar.list_notes(rsid)
+        if not notes and rsid != sid:
+            notes = _ar.list_notes(sid)
         if not notes:
-            return {"type": "note", "message": "本会话草稿纸为空"}
-        text = "\n".join(f"- {n['key']}（{len(n.get('value') or '')} 字）" for n in notes)
-        return {"type": "note", "message": "本会话草稿纸键：\n" + text}
+            return {"type": "note", "message": "本会话共享草稿纸为空"}
+        text = "\n".join(
+            f"- {n['key']}（{len(n.get('value') or '')} 字）：{(n.get('value') or '').strip().replace(chr(10), ' ')[:80]}"
+            for n in notes
+        )
+        return {"type": "note", "message": "本会话共享草稿纸键与预览：\n" + text}
 
     if name == "recall_memory":
         from .. import memory_recall
+        from ..chat_memory import infer_session_domain
         if agent and not int(agent.get("memory_enabled", 1)):
             return {"type": "knowledge", "source": "memory", "groups": {},
                     "message": (f"智能体「{agent.get('name', '')}」已关闭长期记忆，"
@@ -517,7 +596,10 @@ def _handle_internal(
                                 "或让用户在智能体配置里开启记忆。")}
         q = str(args.get("query") or "").strip()
         kind = str(args.get("kind") or "").strip()
-        domain = str(args.get("domain") or "").strip()
+        sid = getattr(session, "id", "") or ""
+        domain = (str(args.get("domain") or "").strip()
+                  or (agent or {}).get("domain", "")
+                  or infer_session_domain(sid, q))
         try:
             limit = max(1, min(12, int(args.get("limit") or 6)))
         except (TypeError, ValueError):
@@ -532,5 +614,127 @@ def _handle_internal(
                                 "两处都查不到时，概念性问题仍可用自身知识回答并注明非平台依据，"
                                 "具体数值请让用户确认，不要直接回「不知道」。")}
         return {"type": "knowledge", "source": "memory", "message": text, "groups": counts}
+
+    if name == "search_multimodal_kb":
+        from .. import agent_registry
+        from ..knowledge import multimodal as _mm
+        kmode, klibs = agent_registry.knowledge_scope(agent)
+        if kmode == "off":
+            return {"type": "knowledge", "groups": {}, "message": "当前智能体已关闭知识库检索。"}
+        q = str(args.get("query") or "").strip()
+        do_cap = bool(args.get("capture_gridstar"))
+        top_k = max(1, min(10, int(args.get("top_k") or 5)))
+        filters: dict = {
+            "asset_type": str(args.get("asset_type") or "").strip(),
+            "vehicle_category": str(args.get("vehicle_category") or "").strip(),
+            "defect_type": str(args.get("defect_type") or "").strip(),
+        }
+        if kmode == "mounted":
+            if not klibs:
+                return {"type": "knowledge", "groups": {}, "message": "当前智能体未挂载任何知识库。"}
+            filters["library_id"] = list(klibs)
+        raw_img: bytes | None = None
+        if do_cap:
+            cap = _mm.capture_gridstar_screenshot()
+            if not cap.get("ok"):
+                if not q:
+                    return {"type": "knowledge", "groups": {},
+                            "message": f"抓拍 GridStar 窗口失败：{cap.get('error')}；可改传 query 做以文搜图。"}
+            else:
+                raw_img = cap["bytes"]
+        if raw_img and q:
+            res = _mm.hybrid_search(raw_img, q, top_k=top_k, filters=filters)
+        elif raw_img:
+            res = _mm.search_by_image(raw_img, top_k=top_k, filters=filters)
+        elif q:
+            res = _mm.search_by_text(q, top_k=top_k, filters=filters)
+        else:
+            return {"type": "knowledge", "groups": {},
+                    "message": "Error: search_multimodal_kb 需要提供 query 或设 capture_gridstar=true。"}
+        hits = res.get("hits") or []
+        if not hits:
+            return {"type": "knowledge", "groups": {},
+                    "message": "多模态知识库暂无匹配图像样本。"}
+        lines = [f"多模态知识库命中 {len(hits)} 条视觉样本（模式={res.get('mode')}，模型={res.get('embed_model')}）："]
+        for h in hits:
+            it = h.get("item") or {}
+            lines.append(
+                f"- [item_id={it.get('item_id')}] 相似度={h.get('score'):.3f}｜{it.get('title','')}｜"
+                f"类型={it.get('asset_type','')}｜机型={it.get('vehicle_category') or '-'}｜"
+                f"缺陷={it.get('defect_type') or '-'}｜说明={(it.get('description') or '')[:120]}"
+            )
+        return {"type": "knowledge", "source": "multimodal",
+                "groups": {"multimodal": len(hits)}, "message": "\n".join(lines)}
+
+    if name == "verify_gridstar_defect":
+        from ..knowledge import multimodal as _mm
+        pred = str(args.get("predicted_label") or "").strip()
+        if not pred:
+            return {"type": "knowledge", "groups": {}, "message": "Error: predicted_label 不能为空。"}
+        raw_conf = args.get("confidence")
+        conf = float(raw_conf) if raw_conf is not None else 0.75
+        raw_img = None
+        if args.get("item_id"):
+            try:
+                p, _, _ = _mm.raw_image_file(int(args["item_id"]))
+                raw_img = p.read_bytes()
+            except Exception as exc:
+                return {"type": "knowledge", "groups": {}, "message": f"读取样本 item_id 失败：{exc}"}
+        elif args.get("capture_gridstar", True):
+            cap = _mm.capture_gridstar_screenshot()
+            if not cap.get("ok"):
+                return {"type": "knowledge", "groups": {},
+                        "message": f"抓拍 GridStar 窗口失败：{cap.get('error')}"}
+            raw_img = cap["bytes"]
+        if not raw_img:
+            return {"type": "knowledge", "groups": {}, "message": "未获取到待核验截图。"}
+        vr = _mm.verify_defect(
+            raw_img,
+            predicted_label=pred,
+            detector_confidence=conf,
+            file_name=str(args.get("file_name") or "gridstar_capture.png"),
+            vehicle_category=str(args.get("vehicle_category") or ""),
+            hint_text=str(args.get("hint_text") or ""),
+            created_by=(agent or {}).get("name") or "Agent",
+        )
+        msg = (
+            f"缺陷多模态交叉验证结果（record_id={vr['record_id']}）：\n"
+            f"- 判定状态：{vr['status']}（一致性={'一致' if vr['is_consistent'] else '不一致'}，"
+            f"需人工复核={'是' if vr['needs_human_review'] else '否'}）\n"
+            f"- 检测器：{vr['predicted_label']}（置信度 {vr['detector_confidence']:.3f}） vs "
+            f"知识库共识：{vr['kb_consensus_label'] or '无'}（共识度 {vr['kb_consensus_score']:.3f}，"
+            f"最高相似度 {vr['top_similarity']:.3f}）\n"
+            f"- 结论说明：{vr['reason']}"
+        )
+        return {"type": "knowledge", "source": "multimodal_verify",
+                "groups": {"multimodal_verify": 1}, "message": msg}
+
+    if name == "classify_gridstar_model":
+        from ..knowledge import multimodal as _mm
+        raw_img = None
+        if args.get("item_id"):
+            try:
+                p, _, _ = _mm.raw_image_file(int(args["item_id"]))
+                raw_img = p.read_bytes()
+            except Exception as exc:
+                return {"type": "knowledge", "groups": {}, "message": f"读取样本 item_id 失败：{exc}"}
+        elif args.get("capture_gridstar", True):
+            cap = _mm.capture_gridstar_screenshot()
+            if not cap.get("ok"):
+                return {"type": "knowledge", "groups": {},
+                        "message": f"抓拍 GridStar 窗口失败：{cap.get('error')}"}
+            raw_img = cap["bytes"]
+        if not raw_img:
+            return {"type": "knowledge", "groups": {}, "message": "未获取到 GridStar 视口截图。"}
+        cr = _mm.classify_model([raw_img], hint_text=str(args.get("hint_text") or ""))
+        msg = (
+            f"GridStar 三维模型多模态识别结果：\n"
+            f"- 识别机型：{cr['label_zh']}（{cr['predicted_category']}），置信度 {cr['confidence']:.3f}，"
+            f"Top1-Top2 裕度 {cr['margin']:.3f}（需人工确认={'是' if cr['needs_confirmation'] else '否'}）\n"
+            f"- 推荐工作流 Skill：`{cr['recommended_skill']}`（可立即调用 read_skill 读取完整步骤）\n"
+            f"- 推荐网格预设：`{cr['recommended_mesh_preset']}`"
+        )
+        return {"type": "knowledge", "source": "multimodal_classify",
+                "groups": {"multimodal_classify": 1}, "message": msg}
 
     return None

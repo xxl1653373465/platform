@@ -1,4 +1,5 @@
 ﻿from __future__ import annotations
+import math
 import re
 from ...repo import knowledge_repo
 from . import vector_store
@@ -7,20 +8,30 @@ RRF_K = 60
 
 
 def _terms(query_text: str) -> list[str]:
-    """切词：**强判别项在前**，2-gram 兜底在后（v3.50）。
+    """切词：**强判别项在前**，2-gram 兜底在后（v3.50+ 增强短工程符号）。
 
-    原实现长中文串只切 2-gram：「面网格最小角质量闸门」→ 面网/网格/格最/最小/
-    小角/角质/质量/量闸。这些 gram 在无关文档（架构设计、几何缺陷）里也大量
-    出现，OR 匹配后噪声压倒信号。现在长串额外产 3/4-gram（质量闸门、最小角…），
-    判别力强得多；短串（≤6 字）整体作为短语。_fts 据此分两轮检索。
+    - 保留 `y+`、`k-ε`、`k-ω`、`Ma6`、`CFL` 等 CFD 核心工程短符号（不再因 `+`/`ε` 被拆成单字符丢失）；
+    - 长中文串额外产 3/4-gram（质量闸门、最小角…），短串（≤6 字）整体作为强项，极短单字词（如「热」）兜底保留。
     """
     text = query_text or ""
     strong: list[str] = []
     weak: list[str] = []
-    for w in re.findall(r"[A-Za-z0-9_.\-]{2,}", text):
-        wl = w.lower()
-        (strong if len(wl) >= 3 else weak).append(wl)
-    for run in re.findall(r"[\u4e00-\u9fff]{2,}", text):
+    # 先提取带特殊工程符号的复合词（如 y+, k-ε, k-ω）
+    for sym in re.findall(r"(?:y\+|k-[εωe]|ma\s*\d+(?:\.\d+)?)", text, flags=re.IGNORECASE):
+        s_clean = re.sub(r"\s+", "", sym.lower())
+        if s_clean not in strong:
+            strong.append(s_clean)
+    for w in re.findall(r"[A-Za-z0-9_.\-+]{2,}", text):
+        wl = w.lower().strip(".")
+        if not wl:
+            continue
+        (strong if (len(wl) >= 3 or "+" in wl) else weak).append(wl)
+    cjk_runs = re.findall(r"[\u4e00-\u9fff]+", text)
+    for run in cjk_runs:
+        if len(run) == 1:
+            if len(text.strip()) <= 4:
+                weak.append(run)
+            continue
         if len(run) <= 6:
             strong.append(run)
         else:
@@ -127,13 +138,33 @@ def hybrid(query_text: str, library_ids: list[str] | None = None, top_k: int = 1
       - hybrid_rerank：RRF 粗排 → Reranker 精排
     rerank_model: 配置中心的 reranker model_id（hybrid_rerank 时必传）
     """
-    # 如果未显式传 strategy，尝试从库配置读取（取第一个库的策略）
+    # 如果未显式传 strategy，从目标库配置聚合：
+    # 单库直接沿用该库策略；多库联查时仅当所有库策略一致才收窄（防止首个库 fts_only 屏蔽其余向量库），
+    # 任一库配置了 hybrid_rerank + rerank_model 则启用精排，否则默认 hybrid_rrf。
     if not strategy and library_ids:
-        lib = knowledge_repo.library_strategy(library_ids[0])
-        if lib:
-            strategy = lib.get("retrieve_strategy") or "hybrid_rrf"
-            if not rerank_model:
-                rerank_model = lib.get("rerank_model")
+        if len(library_ids) == 1:
+            lib = knowledge_repo.library_strategy(library_ids[0])
+            if lib:
+                strategy = lib.get("retrieve_strategy") or "hybrid_rrf"
+                if not rerank_model:
+                    rerank_model = lib.get("rerank_model")
+        else:
+            strats: list[str] = []
+            for lid in library_ids:
+                lib = knowledge_repo.library_strategy(lid)
+                if not lib:
+                    continue
+                st = lib.get("retrieve_strategy") or "hybrid_rrf"
+                strats.append(st)
+                if not rerank_model and lib.get("rerank_model"):
+                    rerank_model = lib.get("rerank_model")
+            uniq = set(strats)
+            if len(uniq) == 1:
+                strategy = next(iter(uniq))
+            elif "hybrid_rerank" in uniq and rerank_model:
+                strategy = "hybrid_rerank"
+            else:
+                strategy = "hybrid_rrf"
     strategy = strategy or "hybrid_rrf"
     degraded = []
 
@@ -168,16 +199,20 @@ def hybrid(query_text: str, library_ids: list[str] | None = None, top_k: int = 1
         try:
             from .. import llm_config
             cfg = llm_config.resolve(rerank_model, kind="reranker")
-            docs = [store[cid].get("text", "")[:512] for cid, _ in ordered]
+            docs = [store[cid].get("text", "")[:2048] for cid, _ in ordered]
             results = llm_config.rerank_via_api(cfg, query_text, docs, top_n=top_k)
-            # 按精排分数重排
+            raw_scores = [float(it["relevance_score"]) for it in results]
+            need_sigmoid = any(s < 0.0 or s > 1.0 for s in raw_scores)
+            # 按精排分数重排（若交叉编码器输出原始负/无界 logit，统一经 Sigmoid 归一化到 (0,1) 保序且可解释）
             new_ordered = []
             for item in results[:top_k]:
                 idx = item["index"]
                 if 0 <= idx < len(ordered):
                     cid, _ = ordered[idx]
-                    new_ordered.append((cid, item["relevance_score"]))
-                    store[cid]["rerank_score"] = item["relevance_score"]
+                    raw_sc = float(item["relevance_score"])
+                    norm_sc = (1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, raw_sc))))) if need_sigmoid else raw_sc
+                    new_ordered.append((cid, norm_sc))
+                    store[cid]["rerank_score"] = round(norm_sc, 6)
             if new_ordered:
                 ordered = new_ordered
                 reranked = True

@@ -3,7 +3,8 @@ import asyncio, re, time
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
 from ..core.config import (
-    APP_NAME, APP_VERSION, LLM_BASE_URL, LLM_MODEL, DATA_DIR, GRIDSTAR_AGENT_ROOT,
+    APP_NAME, APP_VERSION, BASE_DIR, BUILTIN_SKILLS_DIR, DATA_DIR, DEMO_DIR,
+    DOCS_DIR, LLM_BASE_URL, LLM_MODEL, RUNTIME_DIR,
 )
 from ..core.db import one
 from ..core import events
@@ -38,18 +39,17 @@ def meta():
                     "model": cfg.get("model") or LLM_MODEL,
                     "configured": bool(cfg.get("api_key"))},
             "paths": {
+                "project_root": str(BASE_DIR),
+                "runtime_dir": str(RUNTIME_DIR),
                 "data_dir": str(DATA_DIR),
                 "exports_dir": str(DATA_DIR / "geometry" / "exports"),
                 "annotations_dir": str(DATA_DIR / "annotations" / "defect"),
                 "reports_dir": str(DATA_DIR / "geometry" / "reports"),
                 "knowledge_dir": str(DATA_DIR / "knowledge"),
                 "datasets_dir": str(DATA_DIR / "datasets" / "missile"),
-                "demo_dir": str(GRIDSTAR_AGENT_ROOT / "res" / "demo"),
-                "skills_dir": str(
-                    (GRIDSTAR_AGENT_ROOT / "res" / "skills")
-                    if (GRIDSTAR_AGENT_ROOT / "res" / "skills").exists()
-                    else (GRIDSTAR_AGENT_ROOT / "skills")
-                ),
+                "demo_dir": str(DEMO_DIR),
+                "docs_dir": str(DOCS_DIR),
+                "skills_dir": str(BUILTIN_SKILLS_DIR),
             },
             "embedding": embed_mod.status(), "vector": vector_store.status(), "graph": graph.status()}
 

@@ -3,7 +3,7 @@ import json, re
 from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from ..core.security import current_user
-from ..core.config import GRIDSTAR_AGENT_ROOT
+from ..core.config import DEMO_DIR
 from ..core.db import query, one, execute, now, uid, transaction
 from ..core.errors import err
 from ..core import events
@@ -144,7 +144,8 @@ def delete_session(sid: str, request: Request):
     chat_runs.cancel(sid)
     for p, op in ((sid, "="), (sid + "--%", " LIKE ")):
         for tbl in ("chat_message", "session_memory", "capture_card",
-                    "agent_plan", "agent_checkpoint", "agent_tool_call", "chat_session"):
+                    "agent_plan", "agent_checkpoint", "agent_tool_call",
+                    "agent_note", "agent_turn_trace", "chat_session"):
             execute(f"DELETE FROM {tbl} WHERE session_id{op}?", (p,))
     events.publish("chat.session.deleted", {"session_id": sid, "title": row.get("title")},
                    producer="Chat")
@@ -166,9 +167,8 @@ def _maybe_create_task(content: str, cu: dict) -> dict | None:
     if re.search(r"不要|别|取消|先不", content):
         return None
     m = re.search(r"Ma\s*([0-9.]+)", content)
-    # v3.57 去硬编码：demo 数模路径按 GS_ROOT 环境变量解析（config.GRIDSTAR_AGENT_ROOT），
-    # 内网换 GridStar 位置只需设 GS_ROOT，不再写死开发机盘符。
-    path = str(GRIDSTAR_AGENT_ROOT / "res" / "demo" / "missile.iges")
+    # 单目录自包含架构：默认使用项目内 data/demo/missile.iges（也可通过 GS_ROOT 指向外部数模）
+    path = str(DEMO_DIR / "missile.iges")
     params = {"title": f"导弹 Ma{m.group(1) if m else '6'} 网格生成 · 对话创建",
               "model_path": path, "pipeline": "missile", "target_size": 0.05, "sandbox": True}
     if "加密" in content:
@@ -593,6 +593,8 @@ async def send_stream(sid: str, body: dict, request: Request):
             pass
 
     def produce():
+        stop_reason = "stop"
+        done_recorded = False
         try:
             for frame in gen():
                 try:
@@ -601,20 +603,27 @@ async def send_stream(sid: str, body: dict, request: Request):
                     if st == "delta":
                         chat_runs.record_event(sid, run_id, {"type": "text_chunk", "delta": obj.get("text", "")})
                     elif st == "done":
+                        done_recorded = True
                         chat_runs.record_event(sid, run_id, {"type": "done", "stop_reason": "stop", "message": obj.get("message")})
                     elif st == "error":
+                        stop_reason = "error"
+                        done_recorded = True
                         chat_runs.record_event(sid, run_id, {"type": "error", "message": obj.get("error", "生成失败")})
                 except Exception:
                     pass
                 if alive:
                     _safe_push(frame)
+            if cancel_ev.is_set() and not done_recorded:
+                stop_reason = "cancelled"
+                chat_runs.record_event(sid, run_id, {"type": "done", "stop_reason": "cancelled"})
         except Exception as exc:
+            stop_reason = "error"
             chat_runs.record_event(sid, run_id, {"type": "error", "message": str(exc)})
             if alive:
                 _safe_push(json.dumps({"step": "error", "error": str(exc)}, ensure_ascii=False) + "\n", critical=True)
         finally:
             chat_runs.finish(sid, run_id)
-            events.publish("agent.run.finished", {"session_id": sid, "turns": 1, "stop_reason": "stop"}, producer="ChatRAG")
+            events.publish("agent.run.finished", {"session_id": sid, "turns": 1, "stop_reason": stop_reason}, producer="ChatRAG")
             _safe_push(_SENTINEL, critical=True)
 
     threading.Thread(target=produce, daemon=True).start()

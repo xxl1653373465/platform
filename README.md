@@ -1,18 +1,50 @@
-﻿# CFD 网格生成智能平台
+﻿# CFD 网格生成智能平台（单目录自包含便携架构）
 
-基线：`架构设计/07-开发文档` v2.0、`05-需求总结`、`06-交互原型` v3.13.2（只读）、GridStarAgent `res/skills`。
-工程：`E:\气动\智能平台\platform`；数据：`E:\气动\智能平台\data`；环境：`E:\气动\智能平台\环境`。
+整个项目采用**单一目录全自包含架构**：前后端代码、便携式 Python 运行时、全部预装依赖与离线 `.whl` 包、本地 ONNX 中文向量模型、Milvus Lite 向量库、SQLite 业务数据库、内置多文件 Skill、演示 CAD 数模与可选本地 Neo4j 知识图谱全部收敛在同一项目根目录下。
 
-## 启动
+**直接将本项目目录压缩为一个 `.zip` 拷贝至任意 Windows 机器、任意盘符（含中文路径），解压后双击根目录 `启动平台.bat` 即可一键运行，无需安装 Python、无需联网、无需手工重定位路径。**
 
-```bat
-E:\气动\智能平台\platform\scripts\start_all.bat
+## 目录架构
+
+```text
+platform/                           ← 唯一项目根目录（整包压缩即可跨机迁移）
+├── 启动平台.bat                     ← 一键启动入口（自检环境 → 启动后端 → 自动打开浏览器）
+├── 停止平台.bat                     ← 一键停止入口（优雅关闭 8010 后端 / 5656 MCP / 可选 Neo4j）
+├── .env / .env.example             ← 环境变量与配置模板（所有目录默认自动按相对路径解析）
+├── requirements.txt                ← Python 依赖精确锁定清单
+├── backend/                        ← FastAPI 后端 + 多智能体编排核心 + 自有 GridStar MCP 封装
+├── frontend/                       ← 零构建、零外部 CDN 的原生 ES Module 前端
+├── builtin_skills/                 ← 内置 CFD 领域多文件 Skill 规范包
+├── pointcloud_server/              ← 部件点云数据集管理 / 推理 / 训练服务端
+├── runtime/                        ← 统一运行环境与离线依赖（随项目打包，Git 自动忽略）
+│   ├── python/                     ← 便携式 CPython 3.12（已预装全部依赖库）
+│   ├── models/bge-small-zh-v1.5/   ← 本地离线 ONNX 中文向量嵌入模型（512 维）
+│   ├── wheels/                     ← 全量离线 .whl 安装包（供后续扩展或离线重装）
+│   └── neo4j/                      ← 可选本地 Neo4j 5.26 + JDK 21（未启动时自动降级 SQLite 图谱投影）
+├── data/                           ← 统一业务与向量持久化目录（随项目打包，Git 自动忽略）
+│   ├── platform.db                 ← 核心 SQLite 数据库（启动内置跨盘符/跨目录路径自愈）
+│   ├── milvus/milvus_lite.db/      ← Milvus Lite 本地向量数据库
+│   ├── knowledge/                  ← 知识库原件与 multimodal/ 多模态样本图库
+│   ├── skills/                     ← 用户上传与在线编辑的托管 Skill 包
+│   ├── demo/                       ← 自包含演示 CAD 数模（missile.iges / Duct.igs / Spacecraft.stp 等）
+│   ├── docs/                       ← 几何缺陷定义等业务参考资料
+│   └── projects/ annotations/ datasets/ models/ geometry/ jobs/ logs/
+├── scripts/                        ← 启停、脱敏打包（pack_for_intranet.py）与运维脚本
+├── tools/                          ← 冒烟自检与维护工具
+└── tests/                          ← 离线回归测试套件与静态质量门禁（lint_gate.py）
 ```
 
-打开 http://127.0.0.1:8010/#/index 。端口 8000 在本机被系统 svchost 占用，因此使用 8010（可用 uvicorn `--port` 修改）。
-仅启动 API：`scripts\start_backend.bat`。GridStar 可在 07 工具与服务页或工作台一键启动；geom/solver 固定“未接入”。
+## 快速启动与迁移
 
-环境前置：`C:\CfdMilvusEnv` junction（中文路径 ASCII 兜底）已由启动脚本创建；Neo4j 可选（未启动时图谱降级到 SQLite 投影层）。
+- **一键启动**：双击根目录 `启动平台.bat`（或执行 `scripts\start_all.bat`），自动打开 `http://127.0.0.1:8010/#/index`；如需同时拉起本地 Neo4j 图谱服务，执行 `启动平台.bat --neo4j`（或双击 `runtime\neo4j\启动Neo4j.bat`）。
+- **一键停止**：双击根目录 `停止平台.bat`（连同停止 Neo4j 可传 `停止平台.bat --neo4j`）。
+- **跨机迁移 / 打包**：
+  1. **自用整包迁移**：直接将整个项目文件夹压缩为 `.zip`，拷到目标机任意位置解压后双击 `启动平台.bat` 即可（首次启动时 `backend/app/core/relocate.py` 会自动把数据库内历史路径重定位到新目录；若路径含中文，`backend/app/core/config.py` 会自动维护免管理员权限的纯 ASCII 目录联接供 Milvus/ONNX 使用）。
+  2. **脱敏分发打包**：双击 `scripts\pack.bat`（或运行 `runtime\python\python.exe scripts\pack_for_intranet.py --out ..\cfd-platform-release --zip`），自动做 WAL 一致性快照、清空云端 API Key、剔除临时日志与缓存并产出单文件 `.zip`。
+- **离线安装扩展依赖**：
+  ```bat
+  runtime\python\python.exe -m pip install --no-index --find-links runtime\wheels <包名>
+  ```
 
 ## 模块
 
@@ -24,31 +56,25 @@ E:\气动\智能平台\platform\scripts\start_all.bat
 | 网格任务 | api/tasks.py、services/mesh_engine.py | 8 阶段 DAG、HITL、水位/质量闸门、失败卡、重试、产物 |
 | 脏几何 | api/mesh_ops.py、pages/defect.js | 11 类缺陷清单、方案执行、干净数模交接；模型未提供时返回 MODEL_MISSING |
 | 智能问答 | api/chat.py、services/llm.py、capture_judge.py | 真实 LLM + RRF RAG、可选模型、来源标注（知识库+记忆）、Enter 发送、智能沉淀（先判值不值）、5 秒提示卡 |
-| 智能体模式 | api/agent_mode.py、services/agent/*（11 模块） | LLM 工具调用循环：实时能力发现、分层计划、只读并行/写串行、规则反思、断点续跑；`POST /agent/run`(SSE)，与确定性引擎并存互不影响 |
-| 大模型配置 | api/llm_admin.py、services/llm_config.py | 多服务商 Provider+Model 两级（OpenAI/Anthropic）、发现模型、测试、默认互斥、Key 脱敏；07「大模型」页签 |
-| 智能体注册表 | api/agent_registry.py、services/agent_registry.py | 可新增/分类（业务/功能）/挂工具与 Skill 白名单/启停删；总调度 call_agent 互调（深度上限 3）；07「智能体」页签 |
-| 知识库 | api/knowledge.py、services/knowledge/* | 新建库（选领域+向量模型）、上传→解析→分块→向量化→Milvus、FTS5+向量 RRF、RAG 问答测试、图谱领域过滤 |
-| 记忆/审批 | api/memory.py、api/approvals.py | 参数/经验/台账、卡片内审批、改投/升级/降级/去重 |
+| 智能体模式 | api/agent_mode.py、services/agent/* | 多智能体并行/串行协同、父子结构化 `<handoff_context>` 与工具证据回传、会话记忆原地更新与长期记忆跨轮继承 |
+| 大模型配置 | api/llm_admin.py、services/llm_config.py | 多服务商 Provider+Model 两级（chat/embedding/reranker/mm_embedding）、发现模型、测试、Key 脱敏 |
+| 智能体注册表 | api/agent_registry.py、services/agent_registry.py | 可新增/分类（业务/功能）/三路严格挂载隔离；总调度 call_agent 并行/串行互调 |
+| 知识库 | api/knowledge.py、api/multimodal_kb.py | 文本+多模态视觉双模检索（以图搜图/以文搜图/GridStar 截图缺陷核验与机型识别）、FTS5+Milvus RRF |
+| 记忆/审批 | api/memory.py、api/approvals.py | 参数/经验/台账、会话记忆与共享草稿纸、卡片内审批、改投/升级/降级/去重 |
 | 模型训练 | api/models.py、services/train.py | 目录选择、参数校验、增量/从零、测试混淆矩阵、推理与纠正 |
-| 工具/MCP | api/tools.py、services/mcp_bridge.py | MCP 客户端注册与 tools/list、服务发布、工具/Skill、AI 帮写 |
+| 工具/MCP | api/tools.py、services/mcp_bridge.py | MCP 客户端注册与 tools/list、多端口 HTTP-RPC 网关、工具/Skill 多文件包 |
 | 用户管理 | api/governance 页面、api/monitor.py | 用户/权限矩阵、资源采样、日志、错误码、Agent 活动 |
 
-前端为无构建的 ES Module SPA（`frontend/assets/js`），复用原型 `app.css/v3.css` 设计 token；未引入 CDN。
-所有页面数据来自 API；密钥仅在后端 `platform/.env`，前端无密钥。
+前端为无构建的 ES Module SPA（`frontend/assets/js`），零外部 CDN；所有密钥仅存后端 `.env` 或本地 SQLite（交付打包自动脱敏）。
 
-## 测试
+## 测试与质量门禁
 
 ```bat
-E:\气动\智能平台\环境\03-Python运行时\runtime\python.exe E:\气动\智能平台\platform\tests\backend_smoke.py
+runtime\python\python.exe tests\lint_gate.py
+runtime\python\python.exe tools\agent_smoke.py
+runtime\python\python.exe tests\agent_interaction_memory_check.py
+runtime\python\python.exe tests\platform_audit_regression_check.py
 ```
-
-证据：`data/logs/tests/backend_20261130_092839.json`（26/26）、`real_mcp_evidence.txt`、`ui_checks.md`。
-
-智能体专项：`tools\agent_smoke.py`（111/111，FakeLLM 驱动完整循环 + 注册表与互调断言）；另有 `tools\capability_smoke.py`（39/39）、`tools\kb_facet_smoke.py`（33/33）。移植与验证详情见 `交付报告.md` 2026-12-01 状态更新。
-
-## 双击启动
-
-直接双击 `scripts\start_all.bat`。脚本会自动定位工程与 Python 运行时、检查 8010、等待健康检查通过后打开浏览器；已运行时只打开浏览器，不会重复启动；失败时窗口停留并显示原因。
 
 ## v3.54 功能增强（2026-12-14）· Skill 多文件包与目录树 + 对话体验修复 + 三路检索闭环与严格挂载隔离
 

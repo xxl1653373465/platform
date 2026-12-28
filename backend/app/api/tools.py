@@ -1398,7 +1398,8 @@ def _parse_skill_ai_output(
 
     # 校验真实命中到的平台工具：优先信任 Frontmatter 显式声明的 recommended_tools（避免把正文“不要调用 `X`”的边界说明误算成推荐工具）；
     # 仅当 Frontmatter 未声明任何有效工具时，才从正文反引号兜底扫描补齐。
-    raw_rec = draft.get("recommended_tools") if isinstance(draft.get("recommended_tools"), list) else []
+    raw_rec_val = draft.get("recommended_tools")
+    raw_rec: list = raw_rec_val if isinstance(raw_rec_val, list) else []
     matched_tools: list[str] = []
     for x in raw_rec:
         tok = str(x).strip().strip("`")

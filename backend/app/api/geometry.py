@@ -2,13 +2,12 @@ from __future__ import annotations
 import hashlib, shutil
 from pathlib import Path
 from fastapi import APIRouter, Request
-from ..core.config import DATA_DIR, GRIDSTAR_AGENT_ROOT, GS_ROOT
+from ..core.config import BASE_DIR, DATA_DIR, DEMO_DIR, GRIDSTAR_AGENT_ROOT, GS_ROOT
 from ..core.db import execute, query, now, uid
 from ..core.security import current_user, require, ensure_under_any, safe_path_under
 
 router = APIRouter(prefix="/api/v1", tags=["geometry"])
 
-DEMO_DIR = GRIDSTAR_AGENT_ROOT / "res" / "demo"
 EXPORT_DIR = DATA_DIR / "geometry" / "exports"
 EXPECTED = ["missile.iges", "modelban.iges", "Duct.igs", "Spacecraft.stp", "弹.igs", "1v02.stp"]
 CAD_EXT = {".step", ".stp", ".iges", ".igs"}
@@ -55,7 +54,7 @@ def geometry_import(body: dict, request: Request):
         p = Path(name)
         if not p.is_absolute():
             p = DEMO_DIR / name
-        p = ensure_under_any(p, (DEMO_DIR, DATA_DIR, GS_ROOT), label="几何文件")
+        p = ensure_under_any(p, (DEMO_DIR, DATA_DIR, BASE_DIR, GS_ROOT, GRIDSTAR_AGENT_ROOT / "res" / "demo"), label="几何文件")
         if not p.exists():
             out.append({**_meta(p), "imported": False, "error": "NOT_FOUND"})
             continue
@@ -76,7 +75,7 @@ def export_step(body: dict, request: Request):
         src = Path(name)
         if not src.is_absolute():
             src = DEMO_DIR / name
-        src = ensure_under_any(src, (DEMO_DIR, DATA_DIR, GS_ROOT), label="几何源文件")
+        src = ensure_under_any(src, (DEMO_DIR, DATA_DIR, BASE_DIR, GS_ROOT, GRIDSTAR_AGENT_ROOT / "res" / "demo"), label="几何源文件")
         if not src.exists():
             rows.append({"source": str(src), "ok": False, "error": "NOT_FOUND"})
             continue

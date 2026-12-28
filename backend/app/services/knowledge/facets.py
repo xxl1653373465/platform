@@ -251,8 +251,10 @@ def create_tag(facet_id: str, name: str, code: str = "", parent_id: str | None =
     # code 是机器寻址用的短码：没给就按名称生成一个稳定短码。
     # 中文名称转拼音成本高，这里用「维度前缀 + 序号」保证唯一且可读。
     if not code:
-        n = facet_repo.count_tags(facet_id)
-        code = f"c{n + 1}"
+        seq = facet_repo.count_tags(facet_id) + 1
+        while facet_repo.tag_exists(f"{facet_id}:c{seq}"):
+            seq += 1
+        code = f"c{seq}"
     tid = f"{facet_id}:{code}"
     if facet_repo.tag_exists(tid):
         return {"ok": False, "reason": "CODE_EXISTS", "tag_id": tid}
@@ -335,12 +337,21 @@ def set_entry_tags(entry_id: str, tag_ids: list[str], origin: str = "manual") ->
 
 
 def add_entry_tags(entry_id: str, tag_ids: list[str], origin: str = "auto", confidence: float = 1.0) -> dict:
-    """增量挂标签（自动打标用），不覆盖已有标签。"""
+    """增量挂标签（自动打标用），不覆盖多选维度已有标签；单选维度（multi=0）自动替换同维旧标签防冲突。"""
     ts = now()
     n = 0
+    existing_by_facet: dict[str, list[str]] = {}
+    for et in entry_tags(entry_id):
+        existing_by_facet.setdefault(et["facet_id"], []).append(et["tag_id"])
     for tid in dict.fromkeys(tag_ids):
-        if not facet_repo.tag_exists(tid):
+        g = facet_repo.get_tag_with_multi(tid)
+        if not g:
             continue
+        if not g["multi"]:
+            for old_tid in existing_by_facet.get(g["facet_id"], []):
+                if old_tid != tid:
+                    facet_repo.delete_entry_tag(entry_id, old_tid)
+            existing_by_facet[g["facet_id"]] = [tid]
         facet_repo.insert_entry_tag(entry_id, tid, origin, confidence, ts)
         n += 1
     _sync_projection(entry_id)

@@ -52,7 +52,7 @@ def probe(path):
     print("face_count:", face_count)
     print("-" * 60)
 
-    for name, kind, mult in LAYOUT:
+    for name, _kind, mult in LAYOUT:
         if off + 4 > size:
             print("%-20s !! 读 count 时已越界（off=%d，文件 %d 字节）" % (name, off, size))
             print(">> 从这里往后都不可信了；上一段结束位置 = %d" % off)

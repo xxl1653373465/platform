@@ -14,7 +14,7 @@ import {closeSame} from './kb-common.js';
    ingest.chunk_text 按库级策略切块），不是摆设。 */
 const LIB_COLORS=[['#0d7d84','青'],['#1f5fbf','蓝'],['#b4690e','琥珀'],['#7048b6','紫'],['#2f9e44','绿'],['#d64545','红']];
 const DIR_HINTS={
-  local:['D:\\knowledge\\missile-engine','E:\\气动\\智能平台\\data\\knowledge','D:\\资料\\网格规范'],
+  local:['data\\knowledge','D:\\knowledge\\missile-engine','D:\\资料\\网格规范'],
   server:['\\\\cfd-fs01\\knowledge\\missile-engine','\\\\cfd-fs01\\knowledge\\gridstar-manual','/mnt/cfd-knowledge/missile'],
 };
 export async function newLibDialog(){

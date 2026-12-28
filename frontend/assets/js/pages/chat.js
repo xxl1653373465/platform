@@ -185,7 +185,7 @@ function thinkingHTML(agent,stage){
 
 /* ── v3.49 问题1：会话状态徽章（进行中 / 待确认 / 已结束，一眼可辨）────────── */
 const SESS_STATUS={running:['进行中','info'],pending:['待确认','warn'],done:['已结束','ok']};
-function sessBadge(s){ const [t,c]=SESS_STATUS[s]||SESS_STATUS.done; return `<span class="sess-status ${c}">${t}</span>`; }
+function sessBadge(s){ if(s==='done'||!SESS_STATUS[s]) return ''; const [t,c]=SESS_STATUS[s]; return `<span class="sess-status ${c}">${t}</span>`; }
 
 /* ── 会话列表：分页 + 删除（用户口径：「历史会话应该可以选择删除」「展开太长了应该分页」）──
    侧栏窄，一页放 8 条，翻页代替一长条往下滑；每条右上角「×」删除（含确认）。 */
@@ -346,7 +346,7 @@ export default async function(q){
   /* 切出去再回来（左侧导航 #/chat 不带 session 参数）必须回到**刚才那个会话**。
      原来直接取列表第一条：一旦新建会话/排序变化让第一条换了人，就落到别的会话上，
      表现为「当前会话的消息和管道都不见了」。用 pageState 记住最近访问的会话 id。 */
-  const uiMem=pageState('chat-ui',{collapsed:false});
+  const uiMem=pageState('chat-ui',{collapsed:false,ctxOpen:false});
   let sid=q.session||uiMem.lastSid||sessions.items[0]?.session_id;
   // 记住的会话可能已被删除或不在最近 30 条里 → 落回列表第一条（本地 _runs 仍追踪的会话不回退）
   if(sid&&!_runs.has(sid)&&!sessions.items.some(x=>x.session_id===sid)) sid=sessions.items[0]?.session_id;
@@ -374,8 +374,8 @@ export default async function(q){
   const html=`<div class="page-head compact"><div><div class="page-kicker"><i></i>03 · 运行</div><h1 class="page-title">智能问答</h1></div></div>
   ${tabs(active)}
   <div class="pf-pane ${active==='chat'?'active':''}" data-pane="chat">
-    <!-- v3.26 三栏布局：左侧会话列表 / 中间对话 / 右侧上下文面板（主流 Chat UI） -->
-    <div class="chat-layout">
+    <!-- 精简双栏默认布局：左侧会话列表 / 中间专注对话 / 右侧上下文抽屉（默认收起，按需展开） -->
+    <div class="chat-layout${uiMem.ctxOpen?'':' ctx-collapsed'}">
       <nav class="chat-sidebar" id="chat-sidebar">
         <div class="sess-head">
           <button class="btn small primary new-sess-btn" id="new-session">＋ 新会话</button>
@@ -388,58 +388,65 @@ export default async function(q){
       </nav>
       <main class="chat-main">
         <div class="chat-box-wrap">
+          <button type="button" class="ctx-toggle-btn" id="ctx-toggle" title="展开/收起右侧上下文面板（记忆、能力与证据）">${uiMem.ctxOpen?'收起上下文':'上下文'}</button>
           <div class="chat-drop-mask" id="chat-drop-mask" hidden>松开以添加附件（图片 / PDF / Office / 文本）</div>
           <nav class="chat-turn-rail" id="chat-turn-rail" hidden aria-label="对话轮次导航"></nav>
-          <div class="pf-chat" id="chat-box">${msgs.length>20?`<div class="chat-load-more" id="load-more">↑ 加载更早消息（还有 ${msgs.length-20} 条）</div>`:''}${msgs.slice(-20).map(msgHTML).join('')||'<div class="pf-empty">向编排 Agent 描述目标，例如"做导弹 Ma6 网格生成，Ma 6.0、攻角 0°，加密一档"。</div>'}</div>
+          <div class="pf-chat" id="chat-box">${msgs.length>20?`<div class="chat-load-more" id="load-more">↑ 加载更早消息（还有 ${msgs.length-20} 条）</div>`:''}${msgs.slice(-20).map(msgHTML).join('')||`<div class="chat-welcome"><div class="cw-title">有什么可以帮你？</div><div class="cw-sub">支持气动知识问答、GridStar 缺陷核验与自动化网格生成</div><div class="chat-quick"><button type="button" class="qk" data-quick="导弹 Ma6 水密自由边不为 0 时应该怎么处理？">水密自由边怎么处理？</button><button type="button" class="qk" data-quick="做导弹 Ma6 网格生成，Ma 6.0、攻角 0°，加密一档">发起导弹 Ma6 网格任务</button><button type="button" class="qk" data-quick="各向异性为什么要先弹身后弹翼？">各向异性为何先弹身后弹翼？</button></div></div>`}</div>
           <button type="button" class="chat-jump-bottom" id="chat-jump-bottom" hidden title="回到底部并恢复自动跟随">↓ 回到底部</button>
         </div>
         <div class="chat-input-area">
-          <div class="chat-quick">
-            <button type="button" class="qk" data-quick="导弹 Ma6 水密自由边不为 0 时应该怎么处理？">问水密</button>
-            <button type="button" class="qk" data-quick="做导弹 Ma6 网格生成，Ma 6.0、攻角 0°，加密一档">生成任务</button>
-            <button type="button" class="qk" data-quick="各向异性为什么要先弹身后弹翼？">问各向异性</button>
-          </div>
-          <!-- v3.27 P1 三重保险①：发送前就告诉用户这轮会走哪条路线、依据是什么 -->
-          <div class="pipe-route" id="route-hint" hidden></div>
-          <div class="chat-approval-host" id="chat-approval-host" hidden></div>
-          <div class="chat-attach-bar" id="chat-attach-bar" hidden></div>
-          <div class="chat-inputrow">
-            <button type="button" class="btn chat-attach-btn" id="chat-attach-btn" title="添加附件（也可拖拽或粘贴截图）">📎</button>
-            <input type="file" id="chat-file-input" multiple hidden accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.docx,.xlsx,.pptx,.md,.txt,.csv,.json,.yaml,.yml,.py,.js,.ts,.cpp,.h,.ini,.xml,.log">
-            <textarea class="pf-textarea" id="chat-input" rows="2" placeholder="Enter 发送，Shift+Enter 换行"></textarea>
-            <button type="button" class="btn danger" id="chat-stop" hidden title="中止当前流式回答与工具循环">■ 停止</button>
-            <button class="btn primary" id="chat-send">发送</button>
-          </div>
-          <div class="chat-config">
-            <span class="cfg-lb">智能体</span><select class="pf-select" id="agent-select" title="选择本轮对话的智能体">${agentOptions(agentReg,selAgent)}</select>
-            <span class="cfg-lb">模型</span><select class="pf-select" id="model-select" title="选择本轮对话使用的大模型"><option value="">默认模型</option>${chatModels.map(m=>`<option value="${esc(m.model_id)}" ${m.is_default?'selected':''}>${esc(m.label||m.api_model)}${m.is_default?'（默认）':''}</option>`).join('')}</select>
-            <!-- v3.27 P1 三重保险②：一键钉死路线，钉死后不再自动判断 -->
-            <span class="cfg-lb">路线</span><select class="pf-select" id="route-select" title="自动=按问题判断；也可钉死为纯问答或智能体">
-              <option value="auto">自动判断</option><option value="rag">纯问答</option><option value="agent">智能体</option></select>
-            <!-- v3.27 沙箱开关：勾选后不真实调用 GridStar，仅演示管道。
-                 内网离线 / GridStar 未启动时也能跑通整条链路。 -->
-            <label class="cfg-sandbox" title="勾选后不真实调用 GridStar，只演示执行管道（内网离线或 GridStar 未启动时用）">
-              <input type="checkbox" id="sandbox-toggle"><span>沙箱</span></label>
-            <label class="cfg-sandbox" title="默认关闭以获得 1~2 秒极速响应；开启后模型先深度思考再作答（适合复杂气动推理）">
-              <input type="checkbox" id="thinking-toggle"><span>深度思考</span></label>
-            <label class="cfg-sandbox" title="开启后，智能体执行有副作用的写操作工具前会暂停并弹出参数审批卡，可在线修改参数后再放行">
-              <input type="checkbox" id="approval-toggle"><span>写审批</span></label>
-            <div class="ctx-ring-wrap" id="ctx-ring-wrap" tabindex="0" title="上下文窗口用量">
-              <svg viewBox="0 0 36 36" width="22" height="22" aria-hidden="true">
-                <circle class="ctx-ring-track" cx="18" cy="18" r="15.5" fill="none" stroke-width="4"></circle>
-                <circle class="ctx-ring-arc" id="ctx-ring-arc" cx="18" cy="18" r="15.5" fill="none" stroke-width="4" stroke-linecap="round" stroke-dasharray="97.39" stroke-dashoffset="97.39" transform="rotate(-90 18 18)"></circle>
-              </svg>
-              <div class="ctx-ring-pop">
-                <div><b>上下文用量</b> <span id="ctx-ring-pct">—</span></div>
-                <div class="rp-row"><span>窗口上限</span><b id="ctx-ring-max">—</b></div>
-                <div class="rp-row"><span>已用（估算）</span><b id="ctx-ring-used">—</b></div>
-                <div class="rp-row"><span>剩余</span><b id="ctx-ring-left">—</b></div>
-                <div class="rp-bar"><i id="ctx-ring-bar" style="width:0"></i></div>
+          <div class="chat-composer">
+            <!-- v3.27 P1 三重保险①：发送前就告诉用户这轮会走哪条路线、依据是什么 -->
+            <div class="pipe-route" id="route-hint" hidden></div>
+            <div class="chat-approval-host" id="chat-approval-host" hidden></div>
+            <div class="chat-attach-bar" id="chat-attach-bar" hidden></div>
+            <div class="chat-inputrow">
+              <textarea class="pf-textarea" id="chat-input" rows="1" placeholder="输入问题或任务目标… Enter 发送，Shift+Enter 换行"></textarea>
+            </div>
+            <div class="chat-config">
+              <div class="cfg-left">
+                <button type="button" class="btn chat-attach-btn" id="chat-attach-btn" title="添加附件（也可拖拽或粘贴截图）">📎</button>
+                <input type="file" id="chat-file-input" multiple hidden accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.docx,.xlsx,.pptx,.md,.txt,.csv,.json,.yaml,.yml,.py,.js,.ts,.cpp,.h,.ini,.xml,.log">
+                <select class="pf-select" id="agent-select" title="选择本轮对话的智能体">${agentOptions(agentReg,selAgent)}</select>
+                <select class="pf-select" id="model-select" title="选择本轮对话使用的大模型"><option value="">默认模型</option>${chatModels.map(m=>`<option value="${esc(m.model_id)}" ${m.is_default?'selected':''}>${esc(m.label||m.api_model)}${m.is_default?'（默认）':''}</option>`).join('')}</select>
+                <label class="cfg-sandbox cfg-chip" title="默认关闭以获得 1~2 秒极速响应；开启后模型先深度思考再作答（适合复杂气动推理）">
+                  <input type="checkbox" id="thinking-toggle"><span>深度思考</span></label>
+                <details class="cfg-more">
+                  <summary title="更多选项：路线锁定 / 沙箱模式 / 写操作审批">⚙ 更多</summary>
+                  <div class="cfg-more-pop">
+                    <div class="cfg-more-row">
+                      <span class="cfg-lb">路线</span>
+                      <select class="pf-select" id="route-select" title="自动=按问题判断；也可钉死为纯问答或智能体">
+                        <option value="auto">自动判断</option><option value="rag">纯问答</option><option value="agent">智能体</option></select>
+                    </div>
+                    <label class="cfg-sandbox" title="勾选后不真实调用 GridStar，只演示执行管道（内网离线或 GridStar 未启动时用）">
+                      <input type="checkbox" id="sandbox-toggle"><span>沙箱模式（不调真实 GridStar）</span></label>
+                    <label class="cfg-sandbox" title="开启后，智能体执行有副作用的写操作工具前会暂停并弹出参数审批卡，可在线修改参数后再放行">
+                      <input type="checkbox" id="approval-toggle"><span>写操作执行前审批</span></label>
+                  </div>
+                </details>
+              </div>
+              <div class="cfg-right">
+                <div class="ctx-ring-wrap" id="ctx-ring-wrap" tabindex="0" title="上下文窗口用量">
+                  <svg viewBox="0 0 36 36" width="20" height="20" aria-hidden="true">
+                    <circle class="ctx-ring-track" cx="18" cy="18" r="15.5" fill="none" stroke-width="4"></circle>
+                    <circle class="ctx-ring-arc" id="ctx-ring-arc" cx="18" cy="18" r="15.5" fill="none" stroke-width="4" stroke-linecap="round" stroke-dasharray="97.39" stroke-dashoffset="97.39" transform="rotate(-90 18 18)"></circle>
+                  </svg>
+                  <div class="ctx-ring-pop">
+                    <div><b>上下文用量</b> <span id="ctx-ring-pct">—</span></div>
+                    <div class="rp-row"><span>窗口上限</span><b id="ctx-ring-max">—</b></div>
+                    <div class="rp-row"><span>已用（估算）</span><b id="ctx-ring-used">—</b></div>
+                    <div class="rp-row"><span>剩余</span><b id="ctx-ring-left">—</b></div>
+                    <div class="rp-bar"><i id="ctx-ring-bar" style="width:0"></i></div>
+                  </div>
+                </div>
+                <button type="button" class="btn danger small" id="chat-stop" hidden title="中止当前流式回答与工具循环">■ 停止</button>
+                <button class="btn primary small chat-send-btn" id="chat-send">发送</button>
               </div>
             </div>
           </div>
         </div>
-        ${cur?`<div class="chat-task-strip"><span class="pf-mini">当前任务</span>${statusChip(cur.status)}<span class="pf-mini">${esc(cur.title)}</span><div class="pf-progress" style="flex:1;max-width:120px"><i style="width:${cur.progress||0}%"></i></div><a class="btn tiny" href="#/mesh?task=${cur.task_id}">打开</a></div>`:''}
+        ${cur?`<div class="chat-task-strip"><span class="pf-mini">当前任务</span>${statusChip(cur.status)}<span class="pf-mini ts-title">${esc(cur.title)}</span><div class="pf-progress" style="flex:1;max-width:110px"><i style="width:${cur.progress||0}%"></i></div><a class="btn tiny" href="#/mesh?task=${cur.task_id}">打开</a></div>`:''}
       </main>
       <aside class="chat-context" id="chat-context">
         <section class="ctx-sec">
@@ -604,7 +611,14 @@ export default async function(q){
     };
     let hintTimer=null;
     onCleanup(()=>{ if(hintTimer){ clearTimeout(hintTimer); hintTimer=null; } });
-    root.querySelector('#chat-input')?.addEventListener('input',()=>{
+    const chatInputEl=root.querySelector('#chat-input');
+    const autoResizeInput=()=>{
+      if(!chatInputEl) return;
+      chatInputEl.style.height='auto';
+      chatInputEl.style.height=Math.min(chatInputEl.scrollHeight,120)+'px';
+    };
+    chatInputEl?.addEventListener('input',()=>{
+      autoResizeInput();
       clearTimeout(hintTimer); hintTimer=setTimeout(showRouteHint,300);   // 300ms 防抖
     });
     root.querySelector('#route-select')?.addEventListener('change',showRouteHint);
@@ -681,10 +695,17 @@ export default async function(q){
 
     // v3.49 问题1：会话列表展开/收回（折叠态存 pageState，切页签不丢）
     const layout=root.querySelector('.chat-layout'), sidebar=root.querySelector('#chat-sidebar'), colBtn=root.querySelector('#sess-collapse');
-    const uiSt=pageState('chat-ui',{collapsed:false});
-    const applyCollapse=()=>{ layout.classList.toggle('sess-collapsed',uiSt.collapsed); sidebar.classList.toggle('collapsed',uiSt.collapsed);
-      if(colBtn){ colBtn.textContent=uiSt.collapsed?'⟩':'⟨'; colBtn.title=uiSt.collapsed?'展开会话列表':'收起会话列表'; } };
+    const uiSt=pageState('chat-ui',{collapsed:false,ctxOpen:false});
+    const ctxBtn=root.querySelector('#ctx-toggle');
+    const applyCollapse=()=>{
+      layout.classList.toggle('sess-collapsed',!!uiSt.collapsed);
+      layout.classList.toggle('ctx-collapsed',!uiSt.ctxOpen);
+      sidebar.classList.toggle('collapsed',!!uiSt.collapsed);
+      if(colBtn){ colBtn.textContent=uiSt.collapsed?'⟩':'⟨'; colBtn.title=uiSt.collapsed?'展开会话列表':'收起会话列表'; }
+      if(ctxBtn){ ctxBtn.textContent=uiSt.ctxOpen?'收起上下文':'上下文'; ctxBtn.classList.toggle('on',!!uiSt.ctxOpen); }
+    };
     if(colBtn) colBtn.onclick=()=>{ uiSt.collapsed=!uiSt.collapsed; applyCollapse(); };
+    if(ctxBtn) ctxBtn.onclick=()=>{ uiSt.ctxOpen=!uiSt.ctxOpen; applyCollapse(); };
     applyCollapse();
 
     // v3.49 问题1：会话状态徽章实时刷新（本轮发起/结束、后台判定都会改变状态）
@@ -708,11 +729,18 @@ export default async function(q){
       }
     });
     onCleanup(offSess);
-    // v3.26：加载会话记忆到右侧面板
-    if(sid){ get('/chat/sessions/'+encodeURIComponent(sid)+'/memories').then(d=>{
-      const list=root.querySelector('#ctx-mem-list'); if(!list) return;
-      list.innerHTML=(d.items||[]).length?(d.items.map(m=>`<div class="ctx-mem-item"><span class="mem-kind ${esc(m.kind)}">${m.kind==='param'?'参数':'决策'}</span>${esc(m.title)}</div>`).join('')):'<span class="pf-mini">暂无记忆</span>';
-    }).catch(()=>{ const list=root.querySelector('#ctx-mem-list'); if(list) list.innerHTML='<span class="pf-mini">—</span>'; }); }
+    // v3.26：加载会话记忆到右侧面板（封装为可重入刷新函数：每轮对话完成或记忆更新后即时同步）
+    const refreshSessionMemories=(targetSid=sid)=>{
+      if(!targetSid || state.chatSid!==targetSid) return;
+      get('/chat/sessions/'+encodeURIComponent(targetSid)+'/memories').then(d=>{
+        if(state.chatSid!==targetSid) return;
+        const list=root.querySelector('#ctx-mem-list'); if(!list) return;
+        list.innerHTML=(d.items||[]).length
+          ? d.items.map(m=>`<div class="ctx-mem-item" title="${esc(m.title)}"><span class="mem-kind ${esc(m.kind)}">${m.kind==='param'?'参数':'决策'}</span>${esc(m.title)}</div>`).join('')
+          : '<span class="pf-mini">暂无记忆</span>';
+      }).catch(()=>{ const list=root.querySelector('#ctx-mem-list'); if(list) list.innerHTML='<span class="pf-mini">—</span>'; });
+    };
+    if(sid) refreshSessionMemories(sid);
     root.querySelectorAll('[data-quick]').forEach(b=>b.onclick=()=>{ root.querySelector('#chat-input').value=b.dataset.quick; });
     /* ── v3.21 真流式输出 ──────────────────────────────────────────
        走 /messages/stream（NDJSON）：后端边生成边吐 delta，前端逐帧追加。
@@ -731,7 +759,7 @@ export default async function(q){
       try{ await post('/agent/cancel/'+encodeURIComponent(targetSid),{}); }catch{}
       toast('已停止本轮生成','');
     };
-    // 收尾副作用（任务提示 / 沉淀卡 / 检索证据摘要 / 落库消息入列），发起与重挂共用
+    // 收尾副作用（任务提示 / 沉淀卡 / 检索证据摘要 / 会话记忆同步 / 落库消息入列），发起与重挂共用
     const finishRun=(r)=>{
       const d=r.final||{};
       if(d.task_id){ toast('已生成任务 '+d.task_id,'ok'); }
@@ -739,6 +767,7 @@ export default async function(q){
       const brief=root.querySelector('#ev-brief');
       if(brief&&d.message){ const mt=d.message.meta||{}; brief.textContent=`知识库 ${(mt.sources||[]).length} 条 · 记忆 ${(mt.memory_sources||[]).length} 条`; }
       if(d.message) msgs.push(d.message);
+      if(r.sid) refreshSessionMemories(r.sid);
       if(r.errText) toast('本轮异常：'+esc(r.errText),'warn');
     };
     // v3.49 问题1：活动流登记/收尾。run 存模块级 _runs，切走再切回可重挂（见 mount 末尾）
@@ -807,13 +836,41 @@ export default async function(q){
           }else if(ev.type==='knowledge'){
             run.sense=run.sense||{skills:[],kb:0,mem:0,tools:0,toolsLabel:'调用工具'};
             const n=Object.values(ev.groups||{}).reduce((a,b)=>a+(Number(b)||0),0);
-            if(n) run.sense.kb=Math.max(run.sense.kb, n);
+            if(ev.source==='memory'){
+              if(n) run.sense.mem=Math.max(run.sense.mem, n);
+            }else if(n){
+              run.sense.kb=Math.max(run.sense.kb, n);
+            }
+          }else if(ev.type==='memory'){
+            run.sense=run.sense||{skills:[],kb:0,mem:0,tools:0,toolsLabel:'调用工具'};
+            const mc=(Number(ev.session_count)||0)+(Number(ev.long_term_count)||0)+(Number(ev.note_count)||0)||((ev.sources||[]).length)||1;
+            run.sense.mem=Math.max(run.sense.mem, mc);
+            refreshSessionMemories(run.sid);
+          }else if(ev.type==='note'){
+            run.sense=run.sense||{skills:[],kb:0,mem:0,tools:0,toolsLabel:'调用工具'};
+            run.sense.mem=Math.max(run.sense.mem, 1);
           }else if(ev.type==='skill' && ev.name){
             run.sense=run.sense||{skills:[],kb:0,mem:0,tools:0,toolsLabel:'调用工具'};
             if(!run.sense.skills.includes(ev.name)) run.sense.skills.push(ev.name);
           }else if(ev.type==='tool_call'){
+            if(ev.name!=='ask_user' && ev.name!=='call_agent'){
+              run.sense=run.sense||{skills:[],kb:0,mem:0,tools:0,toolsLabel:'调用工具'};
+              run.sense.tools++;
+            }
+          }else if(ev.type==='sub_event' && ev.event){
+            const se=ev.event;
             run.sense=run.sense||{skills:[],kb:0,mem:0,tools:0,toolsLabel:'调用工具'};
-            run.sense.tools++;
+            if(se.type==='skill' && se.name && !run.sense.skills.includes(se.name)) run.sense.skills.push(se.name);
+            else if(se.type==='knowledge'){
+              const sn=Object.values(se.groups||{}).reduce((a,b)=>a+(Number(b)||0),0);
+              if(se.source==='memory'){ if(sn) run.sense.mem=Math.max(run.sense.mem, sn); }
+              else if(sn){ run.sense.kb=Math.max(run.sense.kb, sn); }
+            }else if(se.type==='memory'){
+              const smc=(Number(se.session_count)||0)+(Number(se.long_term_count)||0)+(Number(se.note_count)||0)||1;
+              run.sense.mem=Math.max(run.sense.mem, smc);
+            }else if(se.type==='tool_call' && se.name!=='ask_user' && se.name!=='call_agent'){
+              run.sense.tools++;
+            }
           }else if(ev.type==='tool_approval_required'){
             if(enh) enh.enqueueApproval(run.sid, ev);
             run.stage=`等待确认写操作工具：${ev.name||'tool'}`;
@@ -938,8 +995,10 @@ export default async function(q){
           sessions.items.unshift({session_id:session,title:content.slice(0,20),status:'running',updated_at:new Date().toISOString()});
           resetPager('sess'); renderSessList(); }
         input.value='';
+        input.style.height='auto';
         enh.clearPending();
         box.querySelector('.pf-empty')?.remove();
+        box.querySelector('.chat-welcome')?.remove();
         box.insertAdjacentHTML('beforeend',msgHTML({role:'user',content,meta:attMetas.length?{attachments:attMetas}:{}}));
         enh.refreshTurnRail();
         scroll(true);
@@ -1049,6 +1108,7 @@ export default async function(q){
         const alreadyReply=!!(run.final?.message?.message_id && msgs.some(m=>m.message_id===run.final.message.message_id));
         if(!alreadyUser && !alreadyReply){
           box.querySelector('.pf-empty')?.remove();
+        box.querySelector('.chat-welcome')?.remove();
           box.insertAdjacentHTML('beforeend',msgHTML({role:'user',content:run.question}));
         }
       };

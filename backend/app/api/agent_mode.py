@@ -373,6 +373,19 @@ async def run(body: dict, request: Request):
         # 必须把 SSE 里观测到的 agent_call/sub_event/agent_result 单独收集，
         # 落进 meta.pipeline.sub_agents，刷新后才能重建子泳道。
         sub_agents: dict = {}   # call_id → {agent_id,name,task,calls,knowledge,skills,...}
+        kb_sources: list[dict] = []
+        mem_sources: list[dict] = []
+        mem_seen_keys: set[tuple[str, str]] = set()
+
+        def _add_mem_sources(items: list[dict] | None) -> None:
+            for it in items or []:
+                if not isinstance(it, dict):
+                    continue
+                k = (str(it.get("kind") or ""), str(it.get("title") or ""))
+                if not k[1] or k in mem_seen_keys:
+                    continue
+                mem_seen_keys.add(k)
+                mem_sources.append(it)
         # v3.28：事件序号。Skill / ask_user / call_agent 都不写审计表，
         # 回放时若按「工具遍历 + Skill 末尾追加」重建，Skill 会被排到最后，
         # 与实时的中间位置对不上（DOM 逐节点比对实测到）。给每条记录打 seq，
@@ -440,7 +453,28 @@ async def run(body: dict, request: Request):
                         "result": ev.get("question", ""), "verdict": "waiting_user",
                         "duration_ms": 0})
                 elif et == "knowledge":
-                    kn_groups = ev.get("groups") or {}
+                    g = ev.get("groups") or {}
+                    if ev.get("source") == "memory":
+                        if g:
+                            _add_mem_sources([{
+                                "kind": "param" if "param" in g else "experience",
+                                "id": "",
+                                "title": f"主动召回长期记忆（{sum(int(v or 0) for v in g.values())} 条）",
+                                "scope": "长期记忆库",
+                                "domain": "",
+                                "text": str(ev.get("message") or "")[:800],
+                            }])
+                    else:
+                        if g:
+                            kn_groups = kn_groups or {}
+                            for gk, gv in g.items():
+                                if gv:
+                                    kn_groups[gk] = max(int(kn_groups.get(gk) or 0), int(gv))
+                        for src in ev.get("sources") or []:
+                            if isinstance(src, dict) and len(kb_sources) < 16:
+                                kb_sources.append(src)
+                elif et == "memory":
+                    _add_mem_sources(ev.get("sources"))
                 elif et == "tool_call":
                     # 按出现顺序登记，回放顺序才与实时管道一致
                     ev_seq += 1
@@ -467,7 +501,23 @@ async def run(body: dict, request: Request):
                     se = ev.get("event") or {}
                     st = se.get("type")
                     if st == "knowledge":
-                        b["knowledge"] = se.get("groups") or {}
+                        sg = se.get("groups") or {}
+                        if sg and se.get("source") != "memory":
+                            b["knowledge"] = b.get("knowledge") or {}
+                            for gk, gv in sg.items():
+                                if gv:
+                                    b["knowledge"][gk] = max(int(b["knowledge"].get(gk) or 0), int(gv))
+                        elif sg and se.get("source") == "memory":
+                            _add_mem_sources([{
+                                "kind": "param",
+                                "id": "",
+                                "title": f"{b.get('name', '子智能体')}召回记忆（{sum(int(v or 0) for v in sg.values())} 条）",
+                                "scope": "子智能体记忆召回",
+                                "domain": "",
+                                "text": str(se.get("message") or "")[:600],
+                            }])
+                    elif st == "memory":
+                        _add_mem_sources(se.get("sources"))
                     elif st == "skill":
                         b["_seq"] = b.get("_seq", 0) + 1
                         b["skills"].append({"name": se.get("name") or "Skill",
@@ -491,7 +541,8 @@ async def run(body: dict, request: Request):
                     b.update({"ok": ev.get("ok", True), "turns": ev.get("turns", 0),
                               "answer": (ev.get("answer") or "")[:4000],
                               "duration_ms": ev.get("duration_ms", 0),
-                              "session_id": ev.get("session_id", "")})
+                              "session_id": ev.get("session_id", ""),
+                              "result_object": ev.get("result_object")})
                 elif et == "skill":
                     # Skill 加载与知识检索一样：不是工具调用、不写审计表，
                     # 单独记下供刷新重建管道（否则刷新后虚线 Skill 节点消失）。
@@ -562,6 +613,8 @@ async def run(body: dict, request: Request):
                             "turns": eff_done.get("turns", 0), "usage": eff_done.get("usage", {}),
                             "latency_ms": eff_done.get("elapsed_ms", 0),
                             "stop_reason": eff_done.get("stop_reason", ""),
+                            "sources": kb_sources[:12],
+                            "memory_sources": mem_sources[:12],
                             "pipeline": {**_pipeline_snapshot(sid, user_seq, run_started,
                                                               seen=list(seen_calls.values())),
                                          "knowledge": kn_groups or {},
@@ -614,6 +667,12 @@ async def run(body: dict, request: Request):
         except Exception as exc:
             logger.warning("智能体收尾失败：%s", exc)
         finally:
+            # 退出前兜底回收本会话残留的待审批 Future，杜绝取消/异常后悬挂内存引用
+            stale_keys = [k for k in list(_PENDING_APPROVALS) if k.startswith(f"{sid}:")]
+            for k in stale_keys:
+                fut = _PENDING_APPROVALS.pop(k, None)
+                if fut is not None and not fut.done():
+                    fut.cancel()
             chat_runs.finish(sid, run_id)
             if not finished_published:
                 events.publish("agent.run.finished",

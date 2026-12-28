@@ -73,7 +73,7 @@ def _remote_call(method: str, path: str, *, params: dict | None = None, json_bod
         with httpx.Client(timeout=12.0, trust_env=False) as cli:
             resp = cli.request(method, url, json=json_body)
     except Exception as exc:
-        raise err("SERVICE_UNAVAILABLE", f"远端数据集服务不可达（{url}）：{exc}")
+        raise err("SERVICE_UNAVAILABLE", f"远端数据集服务不可达（{url}）：{exc}") from exc
     try:
         data = resp.json()
     except Exception:
@@ -105,7 +105,7 @@ def _ensure_domains_seeded() -> dict:
     try:
         raw = json.loads(DOMAINS_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise err("INTERNAL_ERROR", f"领域注册表读取失败：{exc}")
+        raise err("INTERNAL_ERROR", f"领域注册表读取失败：{exc}") from exc
     domains = []
     for item in (raw.get("domains") or []) if isinstance(raw, dict) else []:
         if not isinstance(item, dict):
@@ -226,7 +226,7 @@ def _version_dirs(dataset_dir: Path) -> list[Path]:
     vs = [p for p in dataset_dir.iterdir() if p.is_dir() and not p.name.startswith(".")]
     return sorted(
         vs,
-        key=lambda p: (int(_VERSION_RE.match(p.name).group(1)) if _VERSION_RE.match(p.name) else -1, p.name.lower()),
+        key=lambda p: (int(m.group(1)) if (m := _VERSION_RE.match(p.name)) else -1, p.name.lower()),
     )
 
 
@@ -299,7 +299,7 @@ def _safe_cls_dir(business_id: str, domain_id: str, name: str) -> Path:
     try:
         target.relative_to(root)
     except ValueError:
-        raise err("VALIDATION_ERROR", "分类路径越界")
+        raise err("VALIDATION_ERROR", "分类路径越界") from None
     return target
 
 
@@ -311,7 +311,7 @@ def _safe_ds_dir(business_id: str, domain_id: str, classification: str, name: st
     try:
         target.relative_to(root)
     except ValueError:
-        raise err("VALIDATION_ERROR", "数据集路径越界")
+        raise err("VALIDATION_ERROR", "数据集路径越界") from None
     return target
 
 
@@ -561,8 +561,8 @@ def _load_pgd_converter():
     if not script.is_file():
         raise err("INTERNAL_ERROR", f"未找到 .pgd 转换器：{script}")
     spec = importlib.util.spec_from_file_location("pgd_to_training_sample", str(script))
+    assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
     spec.loader.exec_module(mod)
     _PGD_MOD = mod
     return mod

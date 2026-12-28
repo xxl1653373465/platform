@@ -2,7 +2,7 @@
 import json
 from fastapi import APIRouter, Request, UploadFile, File, Form
 from ..core.security import current_user, require, filter_scope
-from ..core.db import uid, transaction
+from ..core.db import uid
 from ..core.errors import err
 from ..core import events
 from ..services.knowledge import ingest as ingest_mod
@@ -201,18 +201,61 @@ def create_library(body: dict, request: Request):
 
 @router.patch("/knowledge/libraries/{library_id}")
 def edit_library(library_id: str, body: dict, request: Request):
-    """改库信息。注意：已有向量后不允许换 embed_model —— 不同模型的向量
-    不可混检，换模型必须重建（删库重建或后续提供重嵌入任务）。"""
+    """改库信息（含检索策略、Reranker 与后续入库分块参数）。
+    注意：已有实际向量后不允许换 embed_model —— 不同模型的向量不可混检。"""
     cu = current_user(request)
     require(cu, "knowledge_write")
     lib = knowledge_repo.get_library(library_id)
     if not lib:
         raise err("NOT_FOUND", "知识库不存在")
-    allowed = {k: v for k, v in body.items() if k in ("name", "description", "scope", "color", "domain")}
+    allowed = {k: v for k, v in body.items() if k in ("name", "description", "scope", "color", "domain", "folder")}
+    if "domain" in allowed and allowed["domain"]:
+        from ..services.knowledge import facets
+        names = {t["name"] for t in facets.list_tags("domain")}
+        codes = {t.get("code") for t in facets.list_tags("domain")}
+        if allowed["domain"] not in names and allowed["domain"] not in codes:
+            raise err("VALIDATION_ERROR", f"领域「{allowed['domain']}」不在分类体系的应用领域标签中")
     if "embed_model" in body and body["embed_model"] != (lib.get("embed_model") or "local-bge"):
         if (lib.get("vectors") or 0) > 0:
             raise err("VALIDATION_ERROR", "该库已有向量，不能直接换向量模型（向量空间不兼容）。请新建库选择新模型后迁移文档。")
-        allowed["embed_model"] = body["embed_model"] or "local-bge"
+        em = (body["embed_model"] or "local-bge").strip()
+        if em != "local-bge":
+            m = knowledge_repo.get_model_kind(em)
+            if not m or m["kind"] != "embedding" or not m["enabled"]:
+                raise err("VALIDATION_ERROR", f"所选向量模型不可用：{em}")
+        allowed["embed_model"] = em
+    if "chunk_strategy" in body:
+        cs = body["chunk_strategy"] or "semantic"
+        if cs not in ("semantic", "paragraph", "fixed"):
+            raise err("VALIDATION_ERROR", "分块策略只能是 semantic / paragraph / fixed")
+        allowed["chunk_strategy"] = cs
+    if "chunk_size" in body or "chunk_overlap" in body:
+        try:
+            csize = int(body.get("chunk_size", lib.get("chunk_size") or 512))
+            cover = int(body["chunk_overlap"]) if "chunk_overlap" in body and body["chunk_overlap"] is not None else int(lib.get("chunk_overlap") or 64)
+        except (TypeError, ValueError):
+            raise err("VALIDATION_ERROR", "分块大小/重叠必须是整数") from None
+        if not 64 <= csize <= 4096:
+            raise err("VALIDATION_ERROR", "分块大小需在 64–4096 tokens 之间")
+        if not 0 <= cover <= csize // 2:
+            raise err("VALIDATION_ERROR", f"重叠长度需在 0–{csize // 2} tokens 之间")
+        allowed["chunk_size"] = csize
+        allowed["chunk_overlap"] = cover
+    if "rerank_model" in body:
+        rm_id = (body.get("rerank_model") or "").strip() or None
+        if rm_id:
+            rm = knowledge_repo.get_model_kind(rm_id)
+            if not rm or rm["kind"] != "reranker" or not rm["enabled"]:
+                raise err("VALIDATION_ERROR", f"Reranker 模型不可用：{rm_id}")
+        allowed["rerank_model"] = rm_id
+    if "retrieve_strategy" in body:
+        rs = body.get("retrieve_strategy") or "hybrid_rrf"
+        if rs not in ("hybrid_rrf", "vector_only", "fts_only", "hybrid_rerank"):
+            raise err("VALIDATION_ERROR", "检索策略只能是 hybrid_rrf / vector_only / fts_only / hybrid_rerank")
+        eff_rm = allowed.get("rerank_model", lib.get("rerank_model"))
+        if rs == "hybrid_rerank" and not eff_rm:
+            raise err("VALIDATION_ERROR", "混合+精排策略需要选择 Reranker 模型")
+        allowed["retrieve_strategy"] = rs
     knowledge_repo.update_library(library_id, allowed)
     if body.get("tag_ids") is not None:
         try:
@@ -226,63 +269,18 @@ def edit_library(library_id: str, body: dict, request: Request):
 
 @router.delete("/knowledge/libraries/{library_id}")
 def delete_library(library_id: str, request: Request):
-    """删除整个知识库：级联清理 条目 / 分块 / FTS 索引 / 向量 / 分面标签 /
-    入库文件记录与磁盘原文，并重算 docs/vectors。删除后检索不会再命中该库。"""
+    """删除整个知识库：委托 ingest.purge_library 原子级联清理文本/多模态/图谱/分类与磁盘文件。"""
     cu = current_user(request)
     require(cu, "knowledge_write")
-    lib = knowledge_repo.get_library(library_id)
-    if not lib:
-        raise err("NOT_FOUND", "知识库不存在")
-    chunks = knowledge_repo.chunks_of_library(library_id)
-    # 向量按模型分空间删除，绝不跨空间误删
-    by_model: dict = {}
-    for c in chunks:
-        by_model.setdefault(c["embed_model"], []).append(c["chunk_id"])
-    for model_id, ids in by_model.items():
-        try:
-            vector_store.delete(ids, model_id=None if model_id == "local-bge" else model_id)
-        except Exception:
-            pass  # 向量通道不可用时仍清理 SQLite 侧，检索不会再命中
-    ids = [c["chunk_id"] for c in chunks]
-    knowledge_repo.delete_chunks(ids)
-    knowledge_repo.delete_entry_tags_of_library(library_id)
-    knowledge_repo.delete_entries_of_library(library_id)
-    files = knowledge_repo.files_of_library(library_id)
-    from pathlib import Path
-    from ..core.config import DATA_DIR
-    for f in files:
-        try:
-            if f.get("raw_path"):
-                Path(f["raw_path"]).unlink(missing_ok=True)
-        except Exception:
-            pass
-    knowledge_repo.delete_files_of_library(library_id)
-    try:
-        import shutil
-        d = DATA_DIR / "knowledge" / library_id
-        if d.exists():
-            shutil.rmtree(d, ignore_errors=True)
-    except Exception:
-        pass
-    # 统一分类关联：条目在上面已删，这里按「无主条目」兜底清理，再清库本身
-    try:
-        from ..services import taxonomy
-        knowledge_repo.purge_orphan_entry_links()
-        taxonomy.clear_entity("kb_library", library_id)
-    except Exception:
-        pass
-    knowledge_repo.delete_library(library_id)
-    events.publish("knowledge.library.deleted", {"library_id": library_id, "name": lib.get("name")},
-                   producer="KnowledgeService")
-    catalog.invalidate()   # 删库后目录立即剔除该库，避免路由到已不存在的库
-    return {"ok": True, "deleted_chunks": len(ids)}
+    return ingest_mod.purge_library(library_id)
 
 
-_BINARY_DOC_EXTS = {".pdf", ".docx", ".xlsx", ".xls", ".pptx", ".doc", ".zip"}
+_SUPPORTED_BINARY_DOC_EXTS = {".pdf", ".docx", ".xlsx", ".pptx"}
+_REJECTED_DOC_EXTS = {".xls", ".doc", ".zip", ".rar", ".7z", ".tar", ".gz", ".exe", ".dll"}
 
 
 def _validate_upload(filename: str, raw: bytes) -> None:
-    """校验上传文档大小上限与未知二进制载荷（防止超大文件 OOM 或可执行文件按 latin-1 污染索引）。"""
+    """校验上传文档大小上限与格式合法性（防止超大文件 OOM 或未支持二进制格式入库）。"""
     import os
     from pathlib import Path
     if not raw:
@@ -291,7 +289,10 @@ def _validate_upload(filename: str, raw: bytes) -> None:
     if len(raw) > max_mb * 1024 * 1024:
         raise err("VALIDATION_ERROR", f"文件超过大小上限（最大 {max_mb} MB）")
     ext = Path(filename or "").suffix.lower()
-    if ext not in _BINARY_DOC_EXTS and b"\x00" in raw[:8192]:
+    if ext in _REJECTED_DOC_EXTS:
+        raise err("VALIDATION_ERROR", f"暂不支持直接解析 {ext} 格式，请转换为 .pdf / .docx / .xlsx / .pptx / .md / .txt 后上传")
+    is_utf16 = raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+    if ext not in _SUPPORTED_BINARY_DOC_EXTS and not is_utf16 and b"\x00" in raw[:8192]:
         raise err("VALIDATION_ERROR", f"不支持将二进制文件（{ext or '未知类型'}）作为纯文本知识入库")
 
 
@@ -306,10 +307,13 @@ async def upload(library_id: str, request: Request, file: UploadFile = File(...)
     # 入库（解析+分块+嵌入+Milvus RPC）是重同步工作：原来直接在 async 端点里跑，
     # 会冻结整个事件循环（期间所有请求/SSE 停摆）。与 stream 版同口径放工作线程。
     def _work():
-        result = ingest_mod.ingest_file(library_id, file.filename or "upload.txt", raw, scope, int(chunk_size))
+        result = ingest_mod.ingest_file(
+            library_id, file.filename or "upload.txt", raw, scope, int(chunk_size),
+            owner=cu["name"], team=cu.get("team", "") or "", project=cu.get("project", "") or "",
+        )
         text = ""
         try:
-            text = knowledge_repo.first_chunk_text(result["file_id"])
+            text = knowledge_repo.sampled_file_text(result["file_id"])
             graph.extract(result["entry_id"], text, entry_id=result["entry_id"])
         except Exception:
             pass
@@ -355,11 +359,14 @@ async def upload_stream(library_id: str, request: Request, file: UploadFile = Fi
 
     def work():
         try:
-            r = ingest_mod.ingest_file(library_id, fname, raw, scope, int(chunk_size), file_id=fid)
-            # 图谱抽取：与老端点同口径（失败不影响入库）
+            r = ingest_mod.ingest_file(
+                library_id, fname, raw, scope, int(chunk_size), file_id=fid,
+                owner=cu["name"], team=cu.get("team", "") or "", project=cu.get("project", "") or "",
+            )
+            sampled = ""
             try:
-                text = knowledge_repo.first_chunk_text(r["file_id"])
-                gr = graph.extract(r["entry_id"], text, entry_id=r["entry_id"])
+                sampled = knowledge_repo.sampled_file_text(r["file_id"])
+                gr = graph.extract(r["entry_id"], sampled, entry_id=r["entry_id"])
                 r["graph"] = {"nodes_added": gr.get("nodes_added", 0), "edges_added": gr.get("edges_added", 0)}
             except Exception:
                 r["graph"] = {"nodes_added": 0, "edges_added": 0}
@@ -367,8 +374,7 @@ async def upload_stream(library_id: str, request: Request, file: UploadFile = Fi
             try:
                 from ..services.knowledge import facets
                 from ..services import taxonomy
-                text = knowledge_repo.first_chunk_text(r["file_id"])
-                sug = facets.suggest_tags(text, fname)
+                sug = facets.suggest_tags(sampled or knowledge_repo.first_chunk_text(r["file_id"]), fname)
                 if sug:
                     taxonomy.add_tags("kb_entry", r["entry_id"], [s["tag_id"] for s in sug], origin="auto")
                 r["auto_tags"] = sug
@@ -386,8 +392,10 @@ async def upload_stream(library_id: str, request: Request, file: UploadFile = Fi
         t.start()
         yield json.dumps({"step": "uploaded", "percent": 2, "file_id": fid}, ensure_ascii=False) + "\n"
         while True:
-            await asyncio.sleep(0.12)
-            evs = await asyncio.to_thread(events.events_since, last, 200, None, ["ingest.progress"])
+            alive_now = t.is_alive()
+            if alive_now:
+                await asyncio.sleep(0.12)
+            evs = await asyncio.to_thread(events.events_since, last, 500, None, ["ingest.progress"])
             for ev in evs:
                 last = ev["seq"]
                 p = ev.get("payload") or {}
@@ -395,7 +403,7 @@ async def upload_stream(library_id: str, request: Request, file: UploadFile = Fi
                     continue
                 yield json.dumps({"step": p.get("step"), "percent": p.get("percent"),
                                   "file_id": p.get("file_id"), "error": p.get("error")}, ensure_ascii=False) + "\n"
-            if not t.is_alive():
+            if not alive_now:
                 break
         if holder.get("error"):
             yield json.dumps({"step": "error", "percent": 0, "error": holder["error"]["message"],
@@ -446,52 +454,21 @@ def edit_entry(entry_id: str, body: dict, request: Request):
 
 @router.delete("/knowledge/entries/{entry_id}")
 def delete_entry(entry_id: str, request: Request):
-    from pathlib import Path
     cu = current_user(request)
     require(cu, "knowledge_write")
-    e = knowledge_repo.get_entry(entry_id)
-    if not e:
-        raise err("NOT_FOUND", "条目不存在")
-    lib = knowledge_repo.get_library(e["library_id"]) or {}
-    embed_model = lib.get("embed_model") or "local-bge"
-    # 定位关联源文件：优先用 m007 新增的 file_id；兼容老数据按 source="上传文件：xxx" 精确匹配
-    fid = (e.get("file_id") or "").strip()
-    frec = knowledge_repo.get_file(fid) if fid else None
-    if not frec:
-        src = (e.get("source") or "").strip()
-        if src.startswith("上传文件："):
-            frec = knowledge_repo.find_file_by_name(e["library_id"], src[len("上传文件："):].strip())
-            if frec:
-                fid = frec["file_id"]
-    deleted_chunk_ids: list[int] = []
-    with transaction():
-        knowledge_repo.delete_entry(entry_id)
-        knowledge_repo.delete_entry_tags(entry_id)
-        if fid:
-            deleted_chunk_ids = knowledge_repo.delete_chunks_of_file(fid)
-            knowledge_repo.delete_file(fid)
-        docs = knowledge_repo.count_entries(e["library_id"])
-        vectors = knowledge_repo.count_chunks(e["library_id"])
-        knowledge_repo.set_library_counts(e["library_id"], docs, vectors)
-    try:
-        from ..services import taxonomy
-        taxonomy.clear_entity("kb_entry", entry_id)
-    except Exception:
-        pass
-    if deleted_chunk_ids:
-        try:
-            vector_store.delete(deleted_chunk_ids, model_id=embed_model)
-        except Exception:
-            pass
-    if frec and frec.get("raw_path"):
-        try:
-            rp = Path(frec["raw_path"])
-            if rp.exists() and rp.is_file():
-                rp.unlink()
-        except Exception:
-            pass
-    catalog.invalidate()   # 删条目改变计数/标题，目录立即反映
-    return {"ok": True, "deleted_chunks": len(deleted_chunk_ids)}
+    return ingest_mod.purge_entry(entry_id)
+
+
+def _visible_library_ids(cu: dict, requested: list[str] | None) -> list[str] | None:
+    """按当前用户 RBAC scope 裁剪允许检索的知识库集合；管理员/专家全可见时保持原参避免多余 IN 过滤。"""
+    if cu.get("role") in ("admin", "expert"):
+        return requested
+    all_libs = knowledge_repo.list_libraries()
+    vis_ids = [r["library_id"] for r in filter_scope(cu, all_libs)]
+    if requested:
+        vis_set = set(vis_ids)
+        return [lid for lid in requested if lid in vis_set]
+    return vis_ids
 
 
 @router.post("/knowledge/entries/{entry_id}/demote")
@@ -506,7 +483,10 @@ def vector_query(body: VectorQueryRequest, request: Request):
     data = body.model_dump(exclude_unset=True, by_alias=True)
     cu = current_user(request)
     require(cu, "knowledge_read")
-    libs = data.get("library_ids") or None
+    libs = _visible_library_ids(cu, data.get("library_ids") or None)
+    if libs is not None and not libs:
+        return {"query": data.get("query", ""), "items": [], "degraded": [], "strategy": "hybrid_rrf",
+                "reranked": False, "channels": {"fts": 0, "vector": 0}, "rrf_k": retrieve.RRF_K}
     res = retrieve.hybrid(data.get("query", ""), libs, int(data.get("top_k", 10)))
     return res
 
@@ -531,7 +511,10 @@ def knowledge_qa(body: KnowledgeQARequest, request: Request):
     question = (data.get("query") or "").strip()
     if not question:
         raise err("VALIDATION_ERROR", "query 不能为空")
-    libs = data.get("library_ids") or None
+    libs = _visible_library_ids(cu, data.get("library_ids") or None)
+    if libs is not None and not libs:
+        return {"answer": "当前角色可见范围内暂无匹配的知识库内容。",
+                "sources": [], "degraded": [], "model": None, "no_hit": True}
     top_k = int(data.get("top_k", 6))
     rag = retrieve.hybrid(question, libs, top_k)
     # 库 id → 名称/领域：引用要让用户知道「来自哪个库」

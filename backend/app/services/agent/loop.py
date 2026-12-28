@@ -55,7 +55,7 @@ from .loop_knowledge import (
     _relevant_chunks,  # noqa: F401 (compat)
 )
 from .tool_exec import ToolExecutor, split_into_batches, to_openai_schema
-from .session import AgentSession, MAX_TOOL_CONTENT, trim_history
+from .session import AgentSession, MAX_TOOL_CONTENT
 from . import checkpoint
 
 logger = logging.getLogger(__name__)
@@ -96,23 +96,87 @@ def _handle_internal(tc: dict, session: AgentSession,
     return _builtin_handle_internal(tc, session, agent=agent, knowledge_fetcher=_knowledge_for)
 
 
+def _compact_args_brief(args: dict | None, max_len: int = 120) -> str:
+    if not isinstance(args, dict) or not args:
+        return ""
+    parts: list[str] = []
+    for k, v in list(args.items())[:6]:
+        if v is None or v == "":
+            continue
+        sv = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+        sv = sv.replace("\n", " ").strip()
+        if len(sv) > 42:
+            sv = sv[:39] + "…"
+        parts.append(f"{k}={sv}")
+    return ", ".join(parts)[:max_len]
+
+
+def _build_sub_handoff_context(
+    parent_sid: str,
+    parent_user_message: str,
+    prior_handoffs: list[dict] | None = None,
+) -> str:
+    """构造父智能体 → 子智能体的结构化上下文包（<handoff_context>），消除委派信息断层。"""
+    from ..chat_memory import session_memory_prompt, shared_notes_prompt
+
+    sections: list[str] = [
+        "<handoff_context>",
+        "## 总调度交接背景（只读参考，本轮具体职责以你的委派任务为准）",
+    ]
+    if (parent_user_message or "").strip():
+        sections.append(f"- **用户原始诉求**：{parent_user_message.strip()[:600]}")
+    sm = session_memory_prompt(parent_sid)
+    if sm:
+        sections.append(sm)
+    notes_txt, _ = shared_notes_prompt(parent_sid, max_chars=900)
+    if notes_txt:
+        sections.append(notes_txt)
+    if prior_handoffs:
+        lines = ["【前序阶段 / 协同智能体已产出结论】"]
+        for ph in prior_handoffs[-5:]:
+            ag = ph.get("name") or ph.get("agent_id") or "协同智能体"
+            st = "成功" if ph.get("ok") else "待处理"
+            ro = ph.get("result_object") or {}
+            brief = (ro.get("summary") or ph.get("answer") or "").strip().replace("\n", " ")[:260]
+            lines.append(f"- [{ag}｜{st}] {brief}")
+            for t_rec in (ro.get("executed_tools") or [])[:4]:
+                lines.append(f"  · 已执行 `{t_rec.get('name')}`({t_rec.get('args_brief', '')}) -> {t_rec.get('summary', '')[:120]}")
+        sections.append("\n".join(lines))
+    sections.append(
+        "【交接回传约定】\n"
+        "1) 产出的关键中间值（如部件分组、几何尺寸、修复后自由边数、导出路径、对象 ID）请用 `write_note` 写入共享草稿纸；\n"
+        "2) 若缺少必填参数且上方背景、知识库与长期记忆均无依据，请直接调用 `ask_user` 提出问题与可选项，不要猜测编造。"
+    )
+    sections.append("</handoff_context>")
+    # 仅在存在实质背景时下发，避免空壳占用 token
+    if len(sections) <= 4 and not (parent_user_message or "").strip():
+        return ""
+    return "\n\n".join(sections)
+
+
 async def _run_sub_agent(target: dict, task: str, parent_sid: str,
                          executor: ToolExecutor, depth: int,
                          call_id: str = "", on_event=None,
                          budget_seconds: float | None = None,
                          enable_thinking: bool = False,
                          parent_reflection: ReflectionLoop | None = None,
-                         parent_max_turns: int = SUB_AGENT_MAX_TURNS):
+                         parent_max_turns: int = SUB_AGENT_MAX_TURNS,
+                         approval_callback=None,
+                         require_write_approval: bool = True,
+                         parent_session: AgentSession | None = None,
+                         parent_user_message: str = "",
+                         prior_handoffs: list[dict] | None = None):
     """执行一次 call_agent：子智能体独立会话跑完整循环，返回结构化结论。
 
     - 子会话按 call_id 后缀隔离（parent--agent--cid），同父会话二次委派同一子智能体不会串台加载旧历史/旧计划；
-    - 子智能体不能再委派（call_agent 仅顶层暴露），叠加深度上限双保险；
-    - 预算受父级剩余时间裁剪并施加外层硬超时，同时把子级 token 消耗回传父级汇总。
+    - 自动下发父会话已确认记忆、共享草稿纸、前序子智能体产出，并共享 kb_cache 消除重复检索；
+    - 向上回传真实已执行工具清单、产物/对象 ID 与 ask_user 待确认请求，杜绝信息丢失与幻觉。
     """
+    import re
     from .session import AgentSession
     from .reflection import ReflectionLoop
-
     from ...repo import chat_repo
+
     base_sub_sid = f"{parent_sid}--{target['agent_id']}"
     # 首次委派沿用 {parent}--{agent_id}（兼容既有回放与契约）；同父会话二次委派同一子智能体时
     # 自动追加调用后缀隔离新会话，避免加载旧历史/旧未完成计划导致串台。
@@ -121,8 +185,14 @@ async def _run_sub_agent(target: dict, task: str, parent_sid: str,
         sub_sid = f"{base_sub_sid}--{suffix}"
     else:
         sub_sid = base_sub_sid
+    target_name = target.get("name") or target["agent_id"]
     sub_session = await asyncio.to_thread(
-        AgentSession.load_or_create, sub_sid, task[:30], "", 2)
+        AgentSession.load_or_create, sub_sid, task[:30], "", 2, target_name)
+    if parent_session is not None and getattr(parent_session, "kb_cache", None):
+        sub_session.kb_cache.update(parent_session.kb_cache)
+    handoff_ctx = await asyncio.to_thread(
+        _build_sub_handoff_context, parent_sid, parent_user_message, prior_handoffs
+    )
     # P1-4：反思配置从父级继承，不再硬编码 3/True（父级关自动纠错时子级也应关闭）
     pr = parent_reflection
     sub_refl = ReflectionLoop(enabled=pr.enabled if pr else True,
@@ -138,10 +208,17 @@ async def _run_sub_agent(target: dict, task: str, parent_sid: str,
     error_msg = ""
     turns = 0
     sub_elapsed = 0
+    sub_stop_reason = "stop"
     sub_usage = {"input": 0, "output": 0, "total": 0}
+    ask_user_req: dict | None = None
+    sub_tool_map: dict[str, dict] = {}
+    sub_tool_order: list[str] = []
+    notes_written: list[str] = []
+    failed_gates: list[dict] = []
+    _noisy_meta_tools = frozenset({"update_plan", "update_node_status", "load_tools", "ask_user"})
 
     async def _drive() -> None:
-        nonlocal error_msg, turns, sub_elapsed, sub_usage, last_texts
+        nonlocal error_msg, turns, sub_elapsed, sub_stop_reason, sub_usage, last_texts, ask_user_req, failed_gates
         async for ev in run_agent_loop(
             task, sub_session, sub_executor, sub_refl,
             agent=target,          # 子智能体人设 + 挂载裁剪 + 绑定模型（loop 内解析）
@@ -150,6 +227,9 @@ async def _run_sub_agent(target: dict, task: str, parent_sid: str,
             max_turns=SUB_AGENT_MAX_TURNS, max_seconds=sub_budget,
             parent_sid=parent_sid,
             enable_thinking=enable_thinking,
+            doc_context=handoff_ctx,
+            approval_callback=approval_callback,
+            require_write_approval=require_write_approval,
             run_id=getattr(executor, "run_id", "") or "",
         ):
             et = ev.get("type")
@@ -159,11 +239,62 @@ async def _run_sub_agent(target: dict, task: str, parent_sid: str,
                 if texts:
                     last_texts = list(texts)
                     texts.clear()
+            elif et == "ask_user":
+                ask_user_req = {
+                    "question": str(ev.get("question") or "").strip(),
+                    "options": list(ev.get("options") or []),
+                }
+            elif et == "tool_call":
+                tc_id = str(ev.get("id") or "")
+                tc_name = str(ev.get("name") or "")
+                if tc_id and tc_name not in _noisy_meta_tools:
+                    sub_tool_map[tc_id] = {
+                        "name": tc_name,
+                        "args_brief": _compact_args_brief(ev.get("args")),
+                        "verdict": "running",
+                        "ok": True,
+                        "summary": "",
+                        "duration_ms": 0,
+                    }
+                    sub_tool_order.append(tc_id)
+            elif et == "tool_result":
+                tc_id = str(ev.get("id") or "")
+                tc_name = str(ev.get("name") or "")
+                if tc_name not in _noisy_meta_tools:
+                    rec = sub_tool_map.get(tc_id)
+                    if rec is None:
+                        rec = {
+                            "name": tc_name,
+                            "args_brief": _compact_args_brief(ev.get("args")),
+                            "verdict": "success",
+                            "ok": True,
+                            "summary": "",
+                            "duration_ms": 0,
+                        }
+                        if tc_id:
+                            sub_tool_map[tc_id] = rec
+                            sub_tool_order.append(tc_id)
+                    verdict = str(ev.get("verdict") or "success")
+                    err_txt = str(ev.get("error") or "").strip()
+                    raw_res = str(ev.get("result") or "").strip().replace("\n", " ")
+                    ok_tool = (verdict == "success") and not err_txt
+                    rec["verdict"] = verdict
+                    rec["ok"] = ok_tool
+                    rec["duration_ms"] = int(ev.get("duration_ms") or 0)
+                    rec["summary"] = (err_txt if err_txt else raw_res)[:220]
+            elif et == "note":
+                nk = str(ev.get("key") or "").strip()
+                if nk and "已保存" in str(ev.get("message") or "") and nk not in notes_written:
+                    notes_written.append(nk)
+            elif et == "verification":
+                if not ev.get("passed", True):
+                    failed_gates = list(ev.get("gates") or [])
             elif et == "error":
                 error_msg = ev.get("message", "")
             elif et == "done":
                 turns = ev.get("turns", 0)
                 sub_elapsed = ev.get("elapsed_ms", 0)
+                sub_stop_reason = str(ev.get("stop_reason") or "stop")
                 if isinstance(ev.get("usage"), dict):
                     sub_usage = ev["usage"]
             # 子过程转发：正文片段也转发（包成 sub_event 后只进子泳道，不会混入父级正文气泡），
@@ -174,35 +305,84 @@ async def _run_sub_agent(target: dict, task: str, parent_sid: str,
                 except Exception:      # 转发失败绝不能打断子循环本身
                     logger.debug("子事件转发失败（忽略）", exc_info=True)
 
+    # 若启用了人工写操作审批，外层硬超时加上人工审批窗口（600s），执行时长仍由内层 sub_budget 严格管控
+    hard_timeout = sub_budget + (620.0 if approval_callback is not None else 15.0)
     try:
-        await asyncio.wait_for(_drive(), timeout=sub_budget + 15.0)
+        await asyncio.wait_for(_drive(), timeout=hard_timeout)
     except asyncio.TimeoutError:
         error_msg = error_msg or f"子智能体执行超时（>{int(sub_budget)}s）"
+        sub_stop_reason = "time_budget_exhausted"
     finally:
+        if parent_session is not None and getattr(sub_session, "kb_cache", None):
+            parent_session.kb_cache.update(sub_session.kb_cache)
         await asyncio.to_thread(sub_session.persist)
+
     answer = "".join(texts).strip() or "".join(last_texts).strip()
-    # P1-4：结构化交接——父级拿到 summary/artifacts/evidence/confidence/need_human，
-    # 而非只有被截到 3000 字的纯文本。artifacts/evidence 从结论里的表格/ID 行粗提取。
+    if ask_user_req and not answer:
+        q = ask_user_req.get("question") or "请确认关键参数"
+        opts = ask_user_req.get("options") or []
+        answer = f"待用户确认：{q}" + (f"（可选项：{' / '.join(str(o) for o in opts)}）" if opts else "")
+
+    executed_tools = [sub_tool_map[cid] for cid in sub_tool_order if cid in sub_tool_map]
     artifacts: list[str] = []
     evidence: list[str] = []
     for ln in answer.splitlines():
         s = ln.strip()
         if s.startswith(("|", "- ")) and any(c.isdigit() for c in s):
             artifacts.append(s[:200])
-        if "id=" in s.lower() or "entry_id" in s.lower() or "chunk_id" in s.lower():
+        if any(tok in s.lower() for tok in ("id=", "entry_id", "chunk_id", "record_id", "item_id")):
             evidence.append(s[:200])
-    ok = not error_msg
+    # 从真实工具回执中补充产物路径与对象/条目 ID，避免子智能体正文漏写时父级丢失精确引用
+    for rec in executed_tools:
+        sm_txt = rec.get("summary") or ""
+        for pm in re.findall(r"[A-Za-z]:[\\/][^\s\"'<>|?*，。；]+\.(?:cgns|stp|step|iges|igs|stl|vtk|cas|msh)", sm_txt):
+            tag = f"产物路径（{rec['name']}）：{pm}"
+            if tag not in artifacts:
+                artifacts.append(tag)
+        for k_id, v_id in re.findall(
+            r'(object_id|entry_id|chunk_id|record_id|item_id|task_id)["\']?\s*[=:]\s*["\']?([\w\-]+)',
+            sm_txt,
+        ):
+            tag_id = f"{rec['name']}: {k_id}={v_id}"
+            if tag_id not in evidence:
+                evidence.append(tag_id)
+    for nk in notes_written:
+        evidence.append(f"共享草稿纸键: {nk}")
+
+    ok = (not error_msg) and (sub_stop_reason not in ("llm_error", "max_reflection_exceeded", "error"))
+    need_human = (
+        bool(ask_user_req)
+        or ("ask_user" in answer)
+        or bool(error_msg)
+        or (sub_stop_reason == "max_reflection_exceeded")
+    )
+    if ask_user_req:
+        conf = 0.65
+    elif ok and (executed_tools or answer):
+        conf = 0.92
+    elif answer:
+        conf = 0.4
+    else:
+        conf = 0.0
+
     result_object = {
-        "summary": answer[:6000],
+        "status": "waiting_user" if ask_user_req else ("ok" if ok else "failed"),
+        "stop_reason": sub_stop_reason,
+        "summary": (answer or error_msg)[:6000],
+        "executed_tools": executed_tools[:15],
+        "notes_written": notes_written[:10],
         "artifacts": artifacts[:10],
         "evidence": evidence[:10],
-        "confidence": 0.9 if ok and answer else (0.4 if answer else 0.0),
-        "need_human": ("ask_user" in answer) or bool(error_msg),
+        "ask_user": ask_user_req,
+        "failed_gates": failed_gates[:5],
+        "confidence": conf,
+        "need_human": need_human,
     }
     return {"agent_id": target["agent_id"], "name": target["name"],
             "answer": answer or error_msg or "（子智能体未返回文本结论）",
             "ok": ok, "turns": turns, "session_id": sub_sid,
             "elapsed_ms": sub_elapsed, "usage": sub_usage,
+            "stop_reason": sub_stop_reason,
             "result_object": result_object}
 
 
@@ -236,6 +416,183 @@ def _diagnostic_prompt(failures: list[dict]) -> str:
         lines.extend(f"  - {s}" for s in (f.get("suggestions") or [])[:3])
     lines.append("</diagnostic_guide>")
     return "\n".join(lines)
+
+
+async def _stream_call_agent_batch(
+    batch: list[dict],
+    parent_sid: str,
+    executor: ToolExecutor,
+    call_depth: int,
+    *,
+    budget_seconds: float,
+    enable_thinking: bool,
+    parent_reflection: ReflectionLoop,
+    parent_max_turns: int,
+    out_results: dict[str, dict],
+    approval_callback=None,
+    require_write_approval: bool = True,
+    parent_session: AgentSession | None = None,
+    parent_user_message: str = "",
+    prior_handoffs: list[dict] | None = None,
+):
+    """并行执行一组已通过校验的 call_agent 子任务，实时复用队列转发 sub_event。
+
+    - 所有子任务同时 create_task 启动，各自事件携带 call_id 不串台；
+    - 任一子任务完成立即 emit agent_result，前端不用等最慢的子任务；
+    - 客户端断连时 finally 统一 cancel 并回收全部子任务，不留孤儿协程。
+    """
+    if not batch:
+        return
+    shared_q: asyncio.Queue = asyncio.Queue()
+    tasks: list[asyncio.Task] = []
+    handoff_snapshot = list(prior_handoffs or [])
+
+    async def _runner(spec: dict) -> None:
+        cid = spec["cid"]
+        aid = spec["aid"]
+        target = spec["target"]
+        task_text = spec["task"]
+        name = target.get("name", "") or aid
+
+        async def _fwd(ev, _spec=spec):
+            await shared_q.put(("ev", _spec, ev))
+
+        try:
+            r = await _run_sub_agent(
+                target,
+                task_text,
+                parent_sid,
+                executor,
+                call_depth,
+                call_id=cid,
+                on_event=_fwd,
+                budget_seconds=budget_seconds,
+                enable_thinking=enable_thinking,
+                parent_reflection=parent_reflection,
+                parent_max_turns=parent_max_turns,
+                approval_callback=approval_callback,
+                require_write_approval=require_write_approval,
+                parent_session=parent_session,
+                parent_user_message=parent_user_message,
+                prior_handoffs=handoff_snapshot,
+            )
+        except Exception as exc:
+            logger.exception("子智能体并行执行异常: %s", aid)
+            r = {
+                "agent_id": aid,
+                "name": name,
+                "answer": f"子智能体执行异常：{type(exc).__name__}: {exc}",
+                "ok": False,
+                "turns": 0,
+                "session_id": "",
+                "elapsed_ms": 0,
+                "usage": {"input": 0, "output": 0, "total": 0},
+            }
+        await shared_q.put(("res", spec, r))
+
+    for spec in batch:
+        yield {
+            "type": "agent_call",
+            "id": spec["cid"],
+            "agent_id": spec["aid"],
+            "agent_name": spec["name"],
+            "task": spec["task"][:300],
+            "turn": spec["turn"],
+            "parallel": len(batch) > 1,
+        }
+        tasks.append(asyncio.create_task(_runner(spec)))
+
+    finished = 0
+    try:
+        while finished < len(batch):
+            kind, spec, payload = await shared_q.get()
+            if kind == "ev":
+                if isinstance(payload, dict) and payload.get("type") == "tool_approval_required":
+                    # 提升到顶层事件流，使前端审批弹窗能直接捕获并按父会话 sid 提交审批结果
+                    yield {
+                        **payload,
+                        "sub_call_id": spec["cid"],
+                        "sub_agent_id": spec["aid"],
+                        "sub_agent_name": spec["name"],
+                    }
+                yield {
+                    "type": "sub_event",
+                    "call_id": spec["cid"],
+                    "agent_id": spec["aid"],
+                    "agent_name": spec["name"],
+                    "event": payload,
+                }
+            else:
+                res = payload or {
+                    "agent_id": spec["aid"],
+                    "name": spec["name"],
+                    "answer": "子智能体未返回结果",
+                    "ok": False,
+                    "turns": 0,
+                    "session_id": "",
+                    "elapsed_ms": 0,
+                    "usage": {"input": 0, "output": 0, "total": 0},
+                }
+                out_results[spec["cid"]] = res
+                finished += 1
+                yield {
+                    "type": "agent_result",
+                    "id": spec["cid"],
+                    **{k: res[k] for k in ("agent_id", "name", "ok", "turns", "session_id")},
+                    "duration_ms": res.get("elapsed_ms") or int((time.time() - spec["t_sub"]) * 1000),
+                    "answer": res["answer"][:4000],
+                    "result_object": res.get("result_object"),
+                }
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _format_agent_handoff(res: dict) -> str:
+    """按结构字段格式化子智能体交接结果（真实已执行工具 / 产物 / 证据 / ask_user 清晰分离）。"""
+    ro = res.get("result_object") or {}
+    st_code = ro.get("status") or ("ok" if res.get("ok") else "failed")
+    st_label = {"ok": "成功", "waiting_user": "暂停·待用户确认", "failed": "失败"}.get(st_code, st_code)
+    exec_tools = ro.get("executed_tools") or []
+    aid = res.get("agent_id") or ""
+    head_name = f"{res['name']} ({aid})" if aid and aid != res["name"] else res["name"]
+    handoff = (
+        f"[call_agent→{head_name}] 状态={st_label}"
+        f"（{res['turns']} 轮，调用工具 {len(exec_tools)} 次，置信度 {ro.get('confidence', '?')}）：\n"
+        f"核心结论：{ro.get('summary', res['answer'])[:3000]}\n"
+    )
+    if exec_tools:
+        t_lines = []
+        for t in exec_tools[:10]:
+            mark = "✓" if t.get("ok", True) else f"✗({t.get('verdict', 'error')})"
+            ab = f"({t['args_brief']})" if t.get("args_brief") else "()"
+            sm = f" -> {t['summary'][:160]}" if t.get("summary") else ""
+            t_lines.append(f"  - [{mark}] {t.get('name')}{ab}{sm}")
+        handoff += "实际已执行工具与回执（未在此列出的工具代表子智能体未调用）：\n" + "\n".join(t_lines) + "\n"
+    if ro.get("notes_written"):
+        handoff += "已写入会话共享草稿纸键（可用 read_note 读取）：" + "、".join(ro["notes_written"][:8]) + "\n"
+    if ro.get("artifacts"):
+        handoff += "产物/关键指标：\n" + "\n".join(f"  {a}" for a in ro["artifacts"][:6]) + "\n"
+    if ro.get("evidence"):
+        handoff += "证据（对象/条目 ID）：\n" + "\n".join(f"  {e}" for e in ro["evidence"][:6]) + "\n"
+    if ro.get("failed_gates"):
+        g_names = [str(g.get("gate") or g.get("name") or g)[:80] for g in ro["failed_gates"][:4]]
+        handoff += "未通过质量闸门：" + "；".join(g_names) + "\n"
+    ask_req = ro.get("ask_user")
+    if isinstance(ask_req, dict) and ask_req.get("question"):
+        opts = ask_req.get("options") or []
+        handoff += (
+            f"待用户确认请求（ask_user）：{ask_req['question']}\n"
+            + (f"建议可选项：{' / '.join(str(o) for o in opts)}\n" if opts else "")
+            + "调度指引：若其他并行子智能体或会话上下文中已有该参数明确答案，请补充参数后重新委派；"
+              "若用户确实未指定，请立即调用 `ask_user` 向用户原样转达该问题与可选项，禁止自行猜测数值。\n"
+        )
+    elif ro.get("need_human"):
+        handoff += "注意：子智能体标记需要人工介入或策略调整。\n"
+    return handoff
 
 
 async def run_agent_loop(
@@ -342,13 +699,49 @@ async def run_agent_loop(
     plan_sig = planner.signature()
 
     history.append({"role": "user", "content": user_message})
+    completed_handoffs: list[dict] = []
 
-    # 首轮取一次场景知识（卸载到线程池，避免远程 embedding/rerank 阻塞主事件循环）
+    # 顶层首轮先把用户本轮最新表述的参数/决策即时提入 session_memory：
+    # 这样本轮第一拍委派给子智能体时，<handoff_context> 就能立刻携带用户刚刚给定的 Ma/路径/公差，
+    # 且若用户本轮修改了旧参数（如「改成 Ma 8」），首轮注入就会立即覆盖旧值。
+    if call_depth == 0 and (user_message or "").strip():
+        try:
+            from .. import chat_memory as _cm_init
+            await asyncio.to_thread(_cm_init.extract_and_store, session.id, user_message, "")
+        except Exception:
+            pass
+
+    # 首轮取一次场景知识（若追问句很短无领域词，结合会话记忆推断的活跃领域增强检索命中）
+    kb_query = user_message
+    try:
+        from ..chat_memory import infer_session_domain as _infer_dom
+        _active_dom = (agent or {}).get("domain", "") or await asyncio.to_thread(_infer_dom, session.id, user_message)
+        if _active_dom and _active_dom not in (user_message or ""):
+            kb_query = f"{_active_dom} {user_message}".strip()
+    except Exception:
+        _active_dom = (agent or {}).get("domain", "")
     kb_text, kb_groups = await asyncio.to_thread(
-        _knowledge_cached, user_message, agent=agent, session=session)
+        _knowledge_cached, kb_query, agent=agent, session=session)
     if kb_groups:
+        kb_sources = []
+        for gname, gitems in (kb_groups or {}).items():
+            if not isinstance(gitems, list):
+                continue
+            for it in gitems[:4]:
+                if not isinstance(it, dict):
+                    continue
+                kb_sources.append({
+                    "kind": gname,
+                    "library_id": it.get("library_id") or "",
+                    "library_name": it.get("library_name") or it.get("library_id") or "知识库",
+                    "domain": it.get("domain") or "",
+                    "score": round(float(it.get("score") or 1.0), 3),
+                    "title": it.get("title") or "",
+                    "text": (it.get("summary") or it.get("content") or it.get("text") or "")[:600],
+                })
         yield {"type": "knowledge", "libs": _group_libs(kb_groups),
-               "groups": {k: len(v) for k, v in kb_groups.items()}}
+               "groups": {k: len(v) for k, v in kb_groups.items()},
+               "sources": kb_sources[:12]}
 
     while turn < max_turns:
         turn += 1
@@ -458,27 +851,97 @@ async def run_agent_loop(
             system_prompt += agent_registry.dispatcher_prompt(roster)
 
         # ---- 本轮注入（不写入 history）----
-        # v3.26 接入会话记忆；v3.50 补上**长期**记忆三表——此前智能体从未读过
-        # memory_param / memory_experience / memory_ledger，用户说「用记忆里的
-        # 参数」时模型无路可走。
+        # 整合三层记忆：1) 会话已确认参数与决策（session_memory，根会话共享）
+        #               2) 会话共享草稿纸（write_note 写入的精确中间值，根会话共享）
+        #               3) 长期已发布记忆（memory_param / memory_experience / memory_ledger，带会话领域继承）
         mem_parts: list[str] = []
+        sm_rows: list[dict] = []
+        note_cnt = 0
+        lt_sources: list[dict] = []
         try:
-            from ..chat_memory import session_memory_prompt
-            sm = await asyncio.to_thread(session_memory_prompt, ctx.session_id)
+            from ..chat_memory import get_session_memories, session_memory_prompt, shared_notes_prompt
+            sm, sm_rows, (notes_txt, note_cnt) = await asyncio.gather(
+                asyncio.to_thread(session_memory_prompt, ctx.session_id),
+                asyncio.to_thread(get_session_memories, ctx.session_id),
+                asyncio.to_thread(shared_notes_prompt, ctx.session_id),
+            )
             if sm:
                 mem_parts.append(sm)
+            if notes_txt:
+                mem_parts.append(notes_txt)
         except Exception:
             pass
         if not agent or int(agent.get("memory_enabled", 1)):
             try:
                 from .. import memory_recall
-                lt = await asyncio.to_thread(
-                    memory_recall.recall_prompt, user_message,
-                    domain=(agent or {}).get("domain", ""))
+                from ..chat_memory import infer_session_domain as _infer_dom2
+                eff_dom = (agent or {}).get("domain", "") or await asyncio.to_thread(
+                    _infer_dom2, ctx.session_id, user_message
+                )
+                lt_res = await asyncio.to_thread(
+                    memory_recall.recall, user_message,
+                    domain=eff_dom, limit=4, published_only=True,
+                )
+                lt = memory_recall.render_recall(lt_res)
                 if lt:
                     mem_parts.append(lt)
+                for p in (lt_res.get("param") or [])[:4]:
+                    lt_sources.append({
+                        "kind": "param",
+                        "id": p.get("id") or p.get("param_id") or "",
+                        "title": f"{p.get('key', '')} = {p.get('value', '')}",
+                        "scope": p.get("scope") or p.get("domain") or "全平台",
+                        "domain": p.get("domain") or "",
+                        "text": f"参数：{p.get('key', '')} = {p.get('value', '')}\n来源：{p.get('source_task') or '已发布参数基线'}",
+                    })
+                for e in (lt_res.get("experience") or [])[:3]:
+                    lt_sources.append({
+                        "kind": "experience",
+                        "id": e.get("id") or e.get("exp_id") or "",
+                        "title": e.get("title") or "经验记忆",
+                        "scope": e.get("scope") or e.get("domain") or "全平台",
+                        "domain": e.get("domain") or "",
+                        "text": (e.get("statement") or "") + (f"\n依据：{e.get('evidence')}" if e.get("evidence") else ""),
+                    })
+                for row in (lt_res.get("ledger") or [])[:2]:
+                    lt_sources.append({
+                        "kind": "ledger",
+                        "id": row.get("id") or row.get("task_id") or "",
+                        "title": f"任务台账 {row.get('task_id', '')}",
+                        "scope": row.get("domain") or "历史任务",
+                        "domain": row.get("domain") or "",
+                        "text": (row.get("lesson") or row.get("result") or "")
+                                + (f"\n可复用参数：{row.get('reusable_params')}" if row.get("reusable_params") else ""),
+                    })
             except Exception:
                 pass
+        if turn == 1 and (sm_rows or note_cnt or lt_sources):
+            all_mem_sources = list(lt_sources)
+            for r in sm_rows[:8]:
+                all_mem_sources.append({
+                    "kind": r.get("kind") or "param",
+                    "id": r.get("id") or "",
+                    "title": r.get("title") or "",
+                    "scope": "本会话已确认",
+                    "domain": "",
+                    "text": f"会话内已确认：{r.get('title', '')}",
+                })
+            bits = []
+            if sm_rows:
+                bits.append(f"会话记忆 {len(sm_rows)} 条")
+            if lt_sources:
+                bits.append(f"长期记忆 {len(lt_sources)} 条")
+            if note_cnt:
+                bits.append(f"共享草稿 {note_cnt} 项")
+            yield {
+                "type": "memory",
+                "action": "recall",
+                "message": "已激活记忆上下文：" + "、".join(bits),
+                "session_count": len(sm_rows),
+                "long_term_count": len(lt_sources),
+                "note_count": note_cnt,
+                "sources": all_mem_sources,
+            }
         mem_hints = "\n".join(mem_parts) or None
         injection = ctx.build_context_injection(
             planner=planner, reflection_results=None,
@@ -713,6 +1176,7 @@ async def run_agent_loop(
 
         # ---- 内部工具 ----
         internal_outputs: list[str] = []
+        pending_agent_calls: list[dict] = []
         for tc in internal:
             # load_tools：把「清单内但本轮未加载 schema」的工具加入常驻集合。
             # 只接受当前能力清单里的名字——调度的清单已被 dispatcher_caps 裁成
@@ -729,15 +1193,60 @@ async def run_agent_loop(
                        "下一轮即可直接调用，不要再声称缺少工具。")
                 if bad:
                     msg += f" 不在平台清单内（视为不存在）：{'、'.join(bad)}"
+                yield {"type": "tool_result", "id": tc["id"], "name": "load_tools",
+                       "args": args, "result": msg, "error": None,
+                       "duration_ms": 0, "verdict": "success", "turn": turn}
                 internal_outputs.append(f"[load_tools] {msg}")
                 continue
-            # call_agent 是异步的（要跑子智能体循环），单独处理。
+            # call_agent 先收集，待其它内部工具（如 update_plan）完成后统一并行/串行调度。
             if tc["name"] == "call_agent":
+                pending_agent_calls.append(tc)
+                continue
+            t_ic = time.perf_counter()
+            ev = await asyncio.to_thread(_handle_internal, tc, session, agent)
+            ic_ms = round((time.perf_counter() - t_ic) * 1000)
+            if ev is None:
+                continue
+            ev_msg = str(ev.get("message") or "")
+            # 计划类事件去重：模型重提同一份计划、或把节点标成它已是的状态时，
+            # 回执仍要注入下一轮（模型需要知道结果），但不再往前端刷重复的 plan_update 帧。
+            if ev.get("type") == "plan_update":
+                sig = planner.signature()
+                if sig != plan_sig:
+                    plan_sig = sig
+                    yield ev
+            elif ev.get("type") == "knowledge" and not (ev.get("groups") or {}):
+                # read_knowledge_entry / read_knowledge_chunk 或未命中检索不发空 groups 的虚线知识节点，
+                # 由下方配对的 tool_result 直接完成原工具节点，避免刷出「知识检索·命中 0」幽灵卡片。
+                pass
+            else:
+                yield ev
+            yield {"type": "tool_result", "id": tc["id"], "name": tc["name"],
+                   "args": tc.get("args") or {}, "result": ev_msg[:2000],
+                   "error": None, "duration_ms": ic_ms, "verdict": "success", "turn": turn}
+            internal_outputs.append(f"[{tc['name']}] {ev_msg}")
+            # 阶段完成即落断点（原 DeepAgent 从未调用 save，这里真正接线）
+            if ev.get("type") == "plan_update":
+                checkpoint.save_if_phase_done(session, turn, t_start, kb_groups)
+
+        # ---- 多智能体委派：默认并行 batch（parallel=False 显式串行） ----
+        if pending_agent_calls:
+            parallel_specs: list[dict] = []
+            serial_specs: list[dict] = []
+            ordered_cids: list[str] = []
+            results_by_cid: dict[str, dict] = {}
+            failed_handoffs: dict[str, str] = {}
+
+            tc_by_cid: dict[str, dict] = {}
+            for tc in pending_agent_calls:
                 args = tc.get("args") or {}
-                aid, task = args.get("agent_id", ""), (args.get("task") or "").strip()
+                aid = args.get("agent_id", "")
+                task = (args.get("task") or "").strip()
                 cid = tc.get("id") or uid("ac")
+                tc_by_cid[cid] = tc
                 t_sub = time.time()
-                # 执行期强制校验调度权限与递归深度上限，防止提示注入绕过 schema 隐藏实现越权/无限递归
+                ordered_cids.append(cid)
+
                 if not is_dispatcher or call_depth >= MAX_CALL_DEPTH:
                     msg = (f"已达子智能体调用深度上限（{MAX_CALL_DEPTH}），禁止继续委派"
                            if call_depth >= MAX_CALL_DEPTH
@@ -747,129 +1256,122 @@ async def run_agent_loop(
                     yield {"type": "agent_result", "id": cid, "agent_id": aid, "ok": False,
                            "answer": msg, "turns": 0, "session_id": "",
                            "duration_ms": int((time.time() - t_sub) * 1000)}
-                    internal_outputs.append(f"[call_agent] {msg}")
+                    failed_handoffs[cid] = f"[call_agent] {msg}"
                     continue
+
                 target = agent_registry.get_agent(aid)
-                # v3.28：call_id 作为父子关联键。前端用它把子事件挂到对应子智能体节点，
-                # 同一智能体被调两次也不会串台。agent_name/task 一并下发，
-                # 修掉「后端发 task、前端读 message」导致子任务描述永远为空的旧 bug。
-                yield {"type": "agent_call", "id": cid, "agent_id": aid,
-                       "agent_name": (target or {}).get("name", "") or aid,
-                       "task": task[:300], "turn": turn}
+                name = (target or {}).get("name", "") or aid
                 if not target or not target.get("enabled"):
                     msg = f"智能体不存在或已停用：{aid}。可用目录：" + \
                         "、".join(a["agent_id"] for a in roster)
+                    yield {"type": "agent_call", "id": cid, "agent_id": aid,
+                           "agent_name": name, "task": task[:300], "turn": turn}
                     yield {"type": "agent_result", "id": cid, "agent_id": aid, "ok": False,
                            "answer": msg, "turns": 0, "session_id": "",
                            "duration_ms": int((time.time() - t_sub) * 1000)}
-                    internal_outputs.append(f"[call_agent] {msg}")
+                    failed_handoffs[cid] = f"[call_agent] {msg}"
                     continue
                 if not task:
                     msg = "task 不能为空：请写清子任务的目标、输入与期望产出。"
+                    yield {"type": "agent_call", "id": cid, "agent_id": aid,
+                           "agent_name": name, "task": "", "turn": turn}
                     yield {"type": "agent_result", "id": cid, "agent_id": aid, "ok": False,
                            "answer": msg, "turns": 0, "session_id": "",
                            "duration_ms": int((time.time() - t_sub) * 1000)}
-                    internal_outputs.append(f"[call_agent] {msg}")
+                    failed_handoffs[cid] = f"[call_agent] {msg}"
                     continue
 
-                # 子过程**实时**转发：子循环跑在独立 task 里，事件经队列即时吐给父级 SSE。
-                # （攒完再发会让子管道「跑完才整块出现」，看不到运行过程，等于没改。）
-                # 包成独立事件类型 sub_event，父级正文/统计/工具计数一行不用改，
-                # 只有管道渲染器认识它（解耦）。
-                sub_q: asyncio.Queue = asyncio.Queue()
+                spec = {
+                    "cid": cid,
+                    "aid": aid,
+                    "name": name,
+                    "target": target,
+                    "task": task,
+                    "turn": turn,
+                    "t_sub": t_sub,
+                }
+                if args.get("parallel") is False:
+                    serial_specs.append(spec)
+                else:
+                    parallel_specs.append(spec)
 
-                async def _fwd(ev, _q=sub_q):
-                    await _q.put(("ev", ev))
+            remain_budget = max(10.0, max_seconds - (time.monotonic() - t_start))
+            if parallel_specs:
+                t_sub_wait = time.monotonic()
+                approval_seen = False
+                async for ev in _stream_call_agent_batch(
+                    parallel_specs,
+                    session.id,
+                    executor,
+                    call_depth,
+                    budget_seconds=remain_budget,
+                    enable_thinking=enable_thinking,
+                    parent_reflection=reflection,
+                    parent_max_turns=max_turns,
+                    out_results=results_by_cid,
+                    approval_callback=approval_callback,
+                    require_write_approval=require_write_approval,
+                    parent_session=session,
+                    parent_user_message=user_message,
+                    prior_handoffs=completed_handoffs,
+                ):
+                    if ev.get("type") == "tool_approval_required":
+                        approval_seen = True
+                    yield ev
+                if approval_seen:
+                    # 扣除子智能体等待人工审批占用的挂钟时间，避免误触父级执行超时预算
+                    t_start += max(0.0, (time.monotonic() - t_sub_wait) - SUB_AGENT_MAX_SECONDS)
+                for sp in parallel_specs:
+                    if sp["cid"] in results_by_cid:
+                        completed_handoffs.append(results_by_cid[sp["cid"]])
+            for spec in serial_specs:
+                rem = max(10.0, max_seconds - (time.monotonic() - t_start))
+                async for ev in _stream_call_agent_batch(
+                    [spec],
+                    session.id,
+                    executor,
+                    call_depth,
+                    budget_seconds=rem,
+                    enable_thinking=enable_thinking,
+                    parent_reflection=reflection,
+                    parent_max_turns=max_turns,
+                    out_results=results_by_cid,
+                    approval_callback=approval_callback,
+                    require_write_approval=require_write_approval,
+                    parent_session=session,
+                    parent_user_message=user_message,
+                    prior_handoffs=completed_handoffs,
+                ):
+                    yield ev
+                if spec["cid"] in results_by_cid:
+                    completed_handoffs.append(results_by_cid[spec["cid"]])
 
-                # B023 经核实为误报：父循环收到 res 才 break、finally 收掉子 task
-                # 后才进下一轮，闭包当轮创建当轮消费，无晚绑定问题。
-                remain_budget = max(10.0, max_seconds - (time.monotonic() - t_start))
-
-                async def _runner(_q=sub_q, _budget=remain_budget):
-                    assert target is not None  # noqa: B023 外层守卫已排除 None（闭包当轮消费）
-                    try:
-                        r = await _run_sub_agent(target, task, session.id,  # noqa: B023
-                                                 executor, call_depth,
-                                                 call_id=cid, on_event=_fwd,  # noqa: B023
-                                                 budget_seconds=_budget,
-                                                 enable_thinking=enable_thinking,
-                                                 parent_reflection=reflection,
-                                                 parent_max_turns=max_turns)
-                    except Exception as exc:
-                        logger.exception("子智能体执行异常")
-                        r = {"agent_id": aid, "name": target["name"],  # noqa: B023
-                             "answer": f"子智能体执行异常：{type(exc).__name__}: {exc}",
-                             "ok": False, "turns": 0, "session_id": "", "elapsed_ms": 0,
-                             "usage": {"input": 0, "output": 0, "total": 0}}
-                    await _q.put(("res", r))
-
-                sub_task = asyncio.create_task(_runner())
-                res = None
-                try:
-                    while True:
-                        kind, payload = await sub_q.get()
-                        if kind == "ev":
-                            yield {"type": "sub_event", "call_id": cid,
-                                   "agent_id": aid, "agent_name": target["name"],
-                                   "event": payload}
-                        else:
-                            res = payload
-                            break
-                finally:
-                    # 客户端断连时父生成器被关闭 → 必须收掉子 task，不留孤儿协程
-                    if not sub_task.done():
-                        sub_task.cancel()
-                    try:
-                        await sub_task
-                    except asyncio.CancelledError:
-                        pass
-                    except Exception:
-                        logger.debug("子任务收尾异常（忽略）", exc_info=True)
-                if res is None:
-                    res = {"agent_id": aid, "name": target["name"], "answer": "子智能体未返回结果",
-                           "ok": False, "turns": 0, "session_id": "", "elapsed_ms": 0,
-                           "usage": {"input": 0, "output": 0, "total": 0}}
-                # 汇总子智能体 token 用量回父级总账
+            # 按原始调用顺序汇总 token 总账、配对 tool_result 与交接摘要，确保上下文确定性
+            for cid in ordered_cids:
+                tc_orig = tc_by_cid.get(cid) or {}
+                if cid in failed_handoffs:
+                    err_h = failed_handoffs[cid]
+                    yield {"type": "tool_result", "id": cid, "name": "call_agent",
+                           "args": tc_orig.get("args") or {}, "result": "",
+                           "error": err_h, "duration_ms": 0,
+                           "verdict": "tool_error", "turn": turn}
+                    internal_outputs.append(err_h)
+                    continue
+                res = results_by_cid.get(cid)
+                if not res:
+                    continue
                 su = res.get("usage") or {}
                 total_in += int(su.get("input") or 0)
                 total_out += int(su.get("output") or 0)
-                yield {"type": "agent_result", "id": cid, **{k: res[k] for k in
-                       ("agent_id", "name", "ok", "turns", "session_id")},
-                       "duration_ms": res.get("elapsed_ms") or int((time.time() - t_sub) * 1000),
-                       "answer": res["answer"][:4000],
-                       "result_object": res.get("result_object")}
-                # P1-4：按结构字段注入交接结果（而非整体截 3000 字），
-                # summary/artifacts/evidence 分开呈现，证据 ID 不再被截断丢失。
-                ro = res.get("result_object") or {}
-                handoff = (
-                    f"[call_agent→{res['name']}] {'成功' if res['ok'] else '失败'}"
-                    f"（{res['turns']} 轮，置信度 {ro.get('confidence', '?')}）：\n"
-                    f"摘要：{ro.get('summary', res['answer'])[:3000]}\n"
-                )
-                if ro.get("artifacts"):
-                    handoff += "产物/关键指标：\n" + "\n".join(ro["artifacts"][:6]) + "\n"
-                if ro.get("evidence"):
-                    handoff += "证据（对象/条目 ID）：\n" + "\n".join(ro["evidence"][:6]) + "\n"
-                if ro.get("need_human"):
-                    handoff += "注意：子智能体标记需要人工介入。\n"
-                internal_outputs.append(handoff)
-                continue
-            ev = await asyncio.to_thread(_handle_internal, tc, session, agent)
-            if ev is None:
-                continue
-            # 计划类事件去重：模型重提同一份计划、或把节点标成它已是的状态时，
-            # 回执仍要注入下一轮（模型需要知道结果），但不再往前端刷一帧。
-            if ev.get("type") == "plan_update":
-                sig = planner.signature()
-                if sig == plan_sig:
-                    internal_outputs.append(f"[{tc['name']}] {ev.get('message', '')}")
-                    continue
-                plan_sig = sig
-            yield ev
-            internal_outputs.append(f"[{tc['name']}] {ev.get('message', '')}")
-            # 阶段完成即落断点（原 DeepAgent 从未调用 save，这里真正接线）
-            if ev.get("type") == "plan_update":
-                checkpoint.save_if_phase_done(session, turn, t_start, kb_groups)
+                handoff_txt = _format_agent_handoff(res)
+                yield {"type": "tool_result", "id": cid, "name": "call_agent",
+                       "args": tc_orig.get("args") or {},
+                       "result": handoff_txt[:2000],
+                       "error": None if res.get("ok") else res.get("answer", "")[:500],
+                       "duration_ms": int(res.get("elapsed_ms") or 0),
+                       "verdict": "success" if res.get("ok") else "tool_error",
+                       "turn": turn}
+                internal_outputs.append(handoff_txt)
 
         # ---- 外部工具：分批 → （可选写审批）→ 执行 → 反思 ----
         results: list[dict] = []
@@ -922,7 +1424,10 @@ async def run_agent_loop(
                             "turn": turn,
                         }
                         assert approval_callback is not None  # need_approval 已保证
+                        t_approval_wait = time.monotonic()
                         decision = await approval_callback(tc["id"], tname, merged_args)
+                        # 人工审批等待时长不计入智能体自动执行时间预算
+                        t_start += max(0.0, time.monotonic() - t_approval_wait)
                         if not isinstance(decision, dict) or not decision.get("approved"):
                             rejected_brs.append({
                                 "id": tc["id"],

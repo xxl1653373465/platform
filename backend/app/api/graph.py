@@ -21,12 +21,17 @@ def extract(body: dict, request: Request):
     # 抽取会写实体/关系入库，与 nodes/edges 同口径 require knowledge_write。
     cu = current_user(request)
     require(cu, "knowledge_write")
-    doc_id = body.get("doc_id") or body.get("entry_id")
+    doc_id = body.get("doc_id") or body.get("entry_id") or uid("gdoc-")
     text = body.get("text") or ""
     if body.get("entry_id"):
-        e = one("SELECT summary FROM knowledge_entry WHERE entry_id=?", (body["entry_id"],))
-        text = (e or {}).get("summary", "") or text
-    return g.extract(cast(str, doc_id), text, body.get("entry_id"), int(body.get("schema_version", 1)))
+        from ..repo import knowledge_repo
+        e = knowledge_repo.get_entry(body["entry_id"])
+        if e:
+            sampled = knowledge_repo.sampled_file_text(e.get("file_id") or "")
+            text = "\n".join(x for x in (e.get("title", ""), e.get("summary", ""), sampled, text) if x)
+    sv_raw = body.get("schema_version")
+    sv = int(sv_raw) if sv_raw is not None else int(_schema().get("schema_version") or 1)
+    return g.extract(cast(str, doc_id), text, body.get("entry_id"), sv)
 
 
 @router.post("/graph/nodes")
@@ -92,7 +97,9 @@ async def parse_file(request: Request, file: UploadFile | None = File(None), tex
         if raw:
             from pathlib import Path
             import tempfile
+            from .knowledge import _validate_upload
             from ..services.knowledge.ingest import parse_file as _parse
+            _validate_upload(fname, raw)
             suffix = Path(fname).suffix or ".txt"
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tf:
                 tf.write(raw)

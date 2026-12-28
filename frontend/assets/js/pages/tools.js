@@ -33,62 +33,67 @@ export default async function(q){
   const agentCats=agRes.categories||[];
   const skillAll=(skAllRes&&skAllRes.items)||skills.items;
   const av=availHTML({tools:tools.items,services:services.items,skills:skillAll,svcs:sv.items});
-  const html=`<div class="page-head"><div><div class="page-kicker"><i></i>07 · 知识与服务</div><h1 class="page-title">工具与服务</h1>
-    <p class="page-sub">三软件服务状态 → 工具/Skill/MCP 可用性 → 挂载给智能体</p></div></div>
-  <!-- v3.22 与原型 07 同构：左三软件服务大卡 + 右可用性总览 -->
-  <div class="tool-hero">
-    <section class="card" style="border-top:3px solid #2b7be4">
-      <div class="card-head"><div><h2 class="card-title">核心仿真引擎</h2></div>
-        <div class="pf-row"><span class="pf-pill ${sv.connected?'ok':'warn'}" id="svc-summary">${sv.connected} / ${sv.items.length} 已连接</span></div></div>
-      <div class="card-body"><div class="svc-big" id="svc-cards">${sv.items.map(svcCard).join('')}</div></div>
-    </section>
-    <section class="card">
-      <div class="card-head"><div><h2 class="card-title">能力可用性</h2></div>
-        <span class="pf-pill info" id="avail-chip">${av.avail} / ${tools.items.length} 可用</span></div>
-      <div class="card-body"><div class="tool-stat-grid" id="tool-stats">${av.stats}</div>
-        <div class="soft-divider"></div><div class="quick-grid two" id="domain-avail">${av.doms}</div></div>
-    </section>
-  </div>
-  ${!can('config')?`<div class="pf-empty" style="margin-bottom:12px">当前身份「${esc(state.me?.name||'')}」无 MCP/工具配置权限：可浏览全部配置；新增 / 编辑 / 启停 / 删除需平台管理员。<div style="margin-top:8px"><button class="btn small primary" type="button" id="tl-switch-admin">切换为管理员</button></div></div>`:''}
+  const html=`
+  <details class="df-fold card" style="margin-bottom:8px">
+    <summary>
+      <b>核心引擎与可用性</b>
+      <span class="pf-pill ${sv.connected?'ok':'warn'}" id="svc-summary" style="margin-left:8px">${sv.connected} / ${sv.items.length} 已连接</span>
+      <span class="pf-pill info" id="avail-chip" style="margin-left:6px">${av.avail} / ${tools.items.length} 工具可用</span>
+    </summary>
+    <div class="card-body">
+      <div class="tool-hero">
+        <section class="card">
+          <div class="card-head"><h2 class="card-title">核心仿真引擎</h2></div>
+          <div class="card-body"><div class="svc-big" id="svc-cards">${sv.items.map(svcCard).join('')}</div></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2 class="card-title">能力可用性</h2></div>
+          <div class="card-body"><div class="tool-stat-grid" id="tool-stats">${av.stats}</div>
+            <div class="soft-divider"></div><div class="quick-grid two" id="domain-avail">${av.doms}</div></div>
+        </section>
+      </div>
+    </div>
+  </details>
+  ${!can('config')?`<div class="pf-empty" style="margin-bottom:10px">当前身份「${esc(state.me?.name||'')}」仅可浏览配置；编辑需平台管理员。<button class="btn tiny primary" type="button" id="tl-switch-admin" style="margin-left:8px">切换为管理员</button></div>`:''}
   <div class="pf-between" style="align-items:flex-end;gap:10px">
     <div style="flex:1 1 auto;min-width:0">${tabs(active,{mcp:services.items.length+clients.items.length,skills:skills.items.length,llm:llmModels.length,agents:agentList.filter(a=>a.enabled).length})}</div>
-    <div class="pf-row" style="flex:0 0 auto;padding-bottom:14px">
-      <a class="btn small" href="#/governance?tab=monitor">服务监控 →</a>
-      <button class="btn small" type="button" id="cap-probe" title="查看智能体当前能发现哪些能力（调试用）">能力自检</button>
+    <div class="pf-row" style="flex:0 0 auto;padding-bottom:10px">
+      <a class="btn tiny" href="#/governance?tab=monitor">服务监控</a>
+      <button class="btn tiny" type="button" id="cap-probe" title="核对智能体当前可发现的能力清单">能力自检</button>
     </div>
   </div>
   <div class="pf-pane ${active==='mcp'?'active':''}" data-pane="mcp">
-    ${groupHead('平台托管端口（动态 MCP）','接入 HTTP 工具端口，发布后自动封装为标准 MCP 服务并支持一键扫描同步。',
-      '<button class="btn small" id="nt-batch">批量导入工具</button><button class="btn small" id="nt-new">＋ 新建工具</button><button class="btn small primary" id="ms-new">＋ 新增端口服务</button>')}
-    <section class="pf-sec">${cardBox('tl-services',8,services.items.map(mcpCard).join('')||'<div class="pf-empty">暂无托管端口服务，点击「＋ 新增端口服务」。</div>')}</section>
-    <div class="soft-divider" style="margin:14px 0"></div>
-    ${groupHead('外部 MCP 接入','接入已封装的 MCP 服务端（如 GridStarAgent 或第三方 MCP），自动发现工具。',
-      '<button class="btn small" id="mc-json">粘贴 mcpServers JSON</button><button class="btn small primary" id="mc-new">＋ 接入外部 MCP</button>')}
+    ${groupHead('平台托管端口','',
+      '<button class="btn small" id="nt-batch">批量导入</button><button class="btn small" id="nt-new">＋ 新建工具</button><button class="btn small primary" id="ms-new">＋ 新增端口服务</button>')}
+    <section class="pf-sec">${cardBox('tl-services',8,services.items.map(mcpCard).join('')||'<div class="pf-empty">暂无托管端口服务</div>')}</section>
+    <div style="height:10px"></div>
+    ${groupHead('外部 MCP 接入','',
+      '<button class="btn small" id="mc-json">粘贴 JSON</button><button class="btn small primary" id="mc-new">＋ 接入外部 MCP</button>')}
     <section class="pf-sec">
-      ${cardBox('tl-clients',6,clients.items.map(clientCard).join('')||'<div class="pf-empty">尚未接入外部 MCP，点击「＋ 接入外部 MCP」。</div>')}
-      <details style="margin-top:8px"><summary class="pf-mini" style="cursor:pointer">查看连接日志（最近 ${Math.min(logs.items.length,8)} 条）</summary>
+      ${cardBox('tl-clients',6,clients.items.map(clientCard).join('')||'<div class="pf-empty">尚未接入外部 MCP</div>')}
+      <details style="margin-top:8px"><summary class="pf-mini" style="cursor:pointer">连接日志（最近 ${Math.min(logs.items.length,8)} 条）</summary>
         <div class="pf-feed" style="margin-top:5px">${logs.items.slice(0,8).map(l=>`<div class="pf-evt"><span class="sq">${esc(fmtTime(l.ts))}</span><span class="ty">${esc(l.level)}</span><span>${esc(l.message)}</span></div>`).join('')||'<div class="pf-mini">暂无日志</div>'}</div>
       </details>
     </section></div>
   <div class="pf-pane ${active==='skills'?'active':''}" data-pane="skills">
-    ${groupHead('Skill 技能库','沉淀领域 SOP 与工作流规范，支持多文件编辑与 AI 帮写，修改即时生效。',
-      '<button class="btn small primary" id="sk-new">＋ 新建 Skill</button><button class="btn small" id="sk-import-open">从磁盘导入</button>')}
+    ${groupHead('Skill 技能库','',
+      '<button class="btn small" id="sk-import-open">从磁盘导入</button><button class="btn small primary" id="sk-new">＋ 新建 Skill</button>')}
     <section class="pf-sec">
-    ${cardBox('tl-skills',8,skills.items.map(skillCard).join('')||'<div class="pf-empty">暂无 Skill，点击「＋ 新建 Skill」。</div>')}</section></div>
+    ${cardBox('tl-skills',8,skills.items.map(skillCard).join('')||'<div class="pf-empty">暂无 Skill</div>')}</section></div>
   <div class="pf-pane ${active==='llm'?'active':''}" data-pane="llm">
-    ${groupHead('大模型配置中心','管理模型服务商及对话 / 向量 / 排序模型，保存即时生效。',
-      '<button class="btn small primary" id="lp-new">＋ 新增服务商</button><button class="btn small primary" id="lm-new">＋ 新增模型</button>')}
+    ${groupHead('大模型配置','',
+      '<button class="btn small" id="lp-new">＋ 新增服务商</button><button class="btn small primary" id="lm-new">＋ 新增模型</button>')}
     <section class="pf-sec">
     <div class="pf-between"><h3>服务商</h3><span class="pf-mini">${providers.length} 个服务商 · ${llmModels.length} 个模型</span></div>
-    ${cardBox('tl-providers',6,providers.map(p=>providerCard(p,llmModels)).join('')||'<div class="pf-empty">暂无服务商，点击「＋ 新增服务商」。</div>')}
-    <h3 style="margin-top:14px">模型列表</h3>
-    ${cardBox('tl-models',8,llmModels.map(modelCard).join('')||'<div class="pf-empty">暂无模型，点击「＋ 新增模型」。</div>')}
+    ${cardBox('tl-providers',6,providers.map(p=>providerCard(p,llmModels)).join('')||'<div class="pf-empty">暂无服务商</div>')}
+    <h3 style="margin-top:12px">模型列表</h3>
+    ${cardBox('tl-models',8,llmModels.map(modelCard).join('')||'<div class="pf-empty">暂无模型</div>')}
     <div id="llm-out" class="pf-mini" style="margin-top:8px"></div></section></div>
   <div class="pf-pane ${active==='agents'?'active':''}" data-pane="agents">
-    ${groupHead('智能体注册表','配置各智能体职责与挂载能力（工具 / Skill / 知识库），总调度按需委派。',
+    ${groupHead('智能体注册表','',
       '<button class="btn small primary" id="ag-new">＋ 新建智能体</button>')}
     <section class="pf-sec">
-    ${cardBox('tl-agents',8,agentList.map(a=>agentCard(a,llmModels)).join('')||'<div class="pf-empty">暂无智能体，点击「＋ 新建智能体」。</div>')}</section></div>`;
+    ${cardBox('tl-agents',8,agentList.map(a=>agentCard(a,llmModels)).join('')||'<div class="pf-empty">暂无智能体</div>')}</section></div>`;
   return {html, mount(root){
     /* ===== v3.22 #67 能力自检（原型 07 页 openCapProbe 同口径）=====
        用户口径：能力发现是**功能实现**不做成栏目，但要能核对实现结果。

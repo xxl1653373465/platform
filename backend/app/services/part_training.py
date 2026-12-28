@@ -78,7 +78,7 @@ def _remote_call(method: str, path: str, *, params: dict | None = None,
         with httpx.Client(timeout=timeout, trust_env=False) as cli:
             resp = cli.request(method, url, json=json_body)
     except Exception as exc:
-        raise err("SERVICE_UNAVAILABLE", f"GPU 训练服务不可达（{url}）：{exc}")
+        raise err("SERVICE_UNAVAILABLE", f"GPU 训练服务不可达（{url}）：{exc}") from exc
     try:
         data = resp.json()
     except Exception:
@@ -192,8 +192,8 @@ def _load_materialize():
     if not script.is_file():
         raise err("INTERNAL_ERROR", f"未找到数据集物化器：{script}")
     spec = importlib.util.spec_from_file_location("materialize_dataset", str(script))
+    assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
     spec.loader.exec_module(mod)
     _MAT_MOD = mod
     return mod

@@ -35,8 +35,10 @@ class AgentSession:
         s.persist()
     """
 
-    def __init__(self, session_id: str, max_depth: int = 3, max_chars: int = 7000):
+    def __init__(self, session_id: str, max_depth: int = 3, max_chars: int = 7000,
+                 agent_name: str = "OrchestratorAgent"):
         self.id = session_id
+        self.agent_name = agent_name or "OrchestratorAgent"
         self.planner = HierarchicalPlanner(session_id, max_depth=max_depth)
         self.context = SmartContext(session_id, max_chars=max_chars)
         self.history: list[dict] = []
@@ -77,6 +79,11 @@ class AgentSession:
             except Exception:
                 meta = {}
             role = r.get("role") or "user"
+            # 跳过已被最终结论取代（superseded=true）且不带 tool_calls 的阶段性 assistant 行：
+            # 带 tool_calls 的中间行必须保留以维持 assistant.tool_calls ↔ role=tool 配对合法；
+            # 无 tool_calls 的收尾草稿已被 _persist_agent_reply 写入的正式结论覆盖，重复加载会产生连续两条相同回复。
+            if role == "assistant" and meta.get("superseded") and not meta.get("tool_calls"):
+                continue
             if role == "tool":
                 self.history.append({"role": "tool",
                                      "tool_call_id": meta.get("tool_call_id", ""),
@@ -144,7 +151,7 @@ class AgentSession:
                     if m.get("internal"):
                         meta["internal"] = True
                     chat_repo.insert_message(
-                        self.id, m.get("role", "user"), "OrchestratorAgent",
+                        self.id, m.get("role", "user"), self.agent_name,
                         (m.get("content") or "")[:20000],
                         json.dumps(meta, ensure_ascii=False) if meta else "{}", seq)
                     seq += 1
@@ -167,10 +174,11 @@ class AgentSession:
 
     @classmethod
     def load_or_create(cls, session_id: str, title: str = "智能体会话",
-                       owner: str = "", max_depth: int = 3) -> "AgentSession":
+                       owner: str = "", max_depth: int = 3,
+                       agent_name: str = "OrchestratorAgent") -> "AgentSession":
         if not chat_repo.session_exists(session_id):
-            chat_repo.insert_session(session_id, title, "OrchestratorAgent", "", owner)
-        return cls(session_id, max_depth=max_depth)
+            chat_repo.insert_session(session_id, title, agent_name or "OrchestratorAgent", "", owner)
+        return cls(session_id, max_depth=max_depth, agent_name=agent_name)
 
 
 def drop_orphan_leading_tools(history: list[dict]) -> list[dict]:

@@ -473,14 +473,38 @@ class HierarchicalPlanner:
             c.depth = old_parent.depth + 1
         return kept, added, removed
 
+    @classmethod
+    def _collect_titles(cls, node: PlanNode) -> set[str]:
+        out: set[str] = set()
+        for c in node.children:
+            nt = cls._norm(c.title)
+            if nt:
+                out.add(nt)
+            out.update(cls._collect_titles(c))
+        return out
+
+    @classmethod
+    def _is_same_task(cls, old: PlanNode, cand: PlanNode) -> bool:
+        """区分「同一任务内模型抖动 plan_id」与「跨任务全新计划」。
+
+        模型在同一轮任务里重提计划时经常把 plan_id 换写法（如 missile_mesh_flow
+        → missile_mesh_v2 → missile_cfd_meshing），但计划标题相同或阶段/步骤标题有交集。
+        只有当 plan_id、计划标题均变化且子孙节点标题零交集时，才视为全新任务重建。
+        """
+        if cls._norm(old.id) == cls._norm(cand.id):
+            return True
+        if cls._norm(old.title) and cls._norm(old.title) == cls._norm(cand.title):
+            return True
+        old_titles = cls._collect_titles(old)
+        cand_titles = cls._collect_titles(cand)
+        return bool(old_titles and cand_titles and (old_titles & cand_titles))
+
     def _merge_plan(self, cand: PlanNode, dropped: int) -> str:
         old = self.plan
         assert old is not None      # 调用方已保证存在旧计划
-        # P1-3：plan_id 变化 = 新任务，按新计划重建，不继承旧任务的已完成节点。
-        # 原实现按标题/id 合并会混入上一个任务的进度，并保留已成旧节点。
-        if self._norm(old.id) != self._norm(cand.id):
-            # L4：与首次建树一致，含子节点的阶段初始化为 in_progress，
-            # 避免重建后阶段停留在 pending 多耗一轮才推进。
+        # P1-3：全新任务（plan_id/标题/步骤均无交集）按新计划重建，不继承旧任务的已完成节点；
+        # 同一任务内模型抖动 plan_id 则走下方幂等合并并采纳新 plan_id，防止进度清零死循环。
+        if not self._is_same_task(old, cand):
             for phase in cand.children:
                 if phase.children:
                     phase.status = STATUS_IN_PROGRESS
@@ -489,10 +513,9 @@ class HierarchicalPlanner:
             done, total = cand.progress()
             return (f"检测到新计划 id（{cand.title}），已按新任务重建，"
                     f"进度 {done}/{total}。旧任务计划已归档。")
-        if self._sig(old) == self._sig(cand):
-            done, total = old.progress()
-            return (f"计划已存在且结构未变：{old.title}，进度 {done}/{total}。"
-                    "无需重建；推进节点状态请调用 update_node_status。")
+        old.id = cand.id or old.id
+        same_struct = (self._sig(old) == self._sig(cand))
+        state_before = self.signature()
         old.title = cand.title or old.title
         if cand.note:
             old.note = cand.note
@@ -501,6 +524,9 @@ class HierarchicalPlanner:
         self.plan = old
         self._save()
         done, total = old.progress()
+        if same_struct and self.signature() == state_before:
+            return (f"计划已存在且结构未变：{old.title}，进度 {done}/{total}。"
+                    "无需重建；推进节点状态请调用 update_node_status。")
         msg = (f"计划已合并更新：{old.title}，进度 {done}/{total}"
                f"（保留 {kept} 个已有节点的状态与耗时，新增 {added} 步，移除 {removed} 步）")
         if dropped:

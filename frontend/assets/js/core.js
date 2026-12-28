@@ -223,7 +223,7 @@ export function shell(force=false){
       <nav class="nav">${groups.map(g=>{
         const ps=pages.filter(x=>x.group===g.id);
         return `<div class="nav-label">${g.label}<span class="nl-n">${ps.length}</span></div>`+ps.map(x=>
-          `<a class="nav-item ${x.id===rid?'active':''}" data-nav="${x.id}" href="#/${x.id}"><span class="nav-num">${x.no}</span><span class="nav-txt">${esc(x.name)}<em>${esc(x.desc.split(' · ')[0])}</em></span></a>`).join('');
+          `<a class="nav-item ${x.id===rid?'active':''}" data-nav="${x.id}" href="#/${x.id}"><span class="nav-num">${x.no}</span><span class="nav-txt">${esc(x.name)}</span></a>`).join('');
       }).join('')}</nav>
       <div class="side-foot"><div class="sf-brand"><span class="dot live"></span><b>Aero Intelligence</b></div><div class="sf-ver">流体仿真协同引擎</div></div>`;
     tb.innerHTML = `
@@ -236,7 +236,6 @@ export function shell(force=false){
         <button type="button" class="top-pill theme-btn" id="toggle-theme" title="切换浅色 / 深色工程蓝图主题">${document.documentElement.dataset.theme==='dark'?'☀':'☾'}</button>
         <div class="user-switch"><span class="us-av">${esc((user.name||'U').slice(0,1))}</span><span class="us-meta"><b>${esc(user.name)}</b><span>${esc(user.role_label)}${user.location?' · '+esc(user.location):''}</span></span>
           ${user.switch_allowed?`<select id="user-switch" aria-label="切换当前用户">${state.users.map(u=>`<option value="${esc(u.user_id)}" ${u.user_id===user.user_id?'selected':''}>${esc(u.name)} · ${esc(roleLabel(u.role))}</option>`).join('')}</select>`:'<span class="pf-mini" style="margin-left:6px">身份切换需管理员</span>'}</div>
-        <a class="btn tiny nav-home" href="#/index">导航</a>
       </div>`;
     const cpBtn=document.getElementById('open-copilot');
     if(cpBtn) cpBtn.onclick=()=>emit('cfd-copilot-open',{});

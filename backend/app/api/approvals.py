@@ -1,5 +1,4 @@
 ﻿from __future__ import annotations
-import json
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from ..core.security import current_user, require, filter_scope, can, err
@@ -9,8 +8,16 @@ from ..repo import approval_repo
 router = APIRouter(prefix="/api/v1", tags=["approvals"])
 
 
+def _perm_for_module(mod: str | None) -> str:
+    return {
+        "knowledge": "knowledge_approve",
+        "experience": "experience_approve",
+        "memory": "memory_approve",
+    }.get(mod or "", "memory_approve")
+
+
 def _out(a: dict) -> dict:
-    return {**a, "tags": json.loads(a.get("tags") or "[]"), "movedFrom": a.get("moved_from"),
+    return {**a, "tags": svc.parse_tags_safe(a.get("tags")), "movedFrom": a.get("moved_from"),
             "convert": ({"from": a["convert_from"], "entryId": a.get("convert_entry_id"),
                          "experienceId": a.get("convert_experience_id")} if a.get("convert_from") else None)}
 
@@ -46,7 +53,7 @@ def create(body: dict, request: Request):
 @router.post("/approvals/{uid}/approve")
 def approve(uid: str, request: Request):
     cu = current_user(request)
-    require(cu, "knowledge_approve" if approval_repo.get_module(uid) == "knowledge" else "memory_approve")
+    require(cu, _perm_for_module(approval_repo.get_module(uid)))
     return svc.approve(uid, cu["name"])
 
 
@@ -54,7 +61,7 @@ def approve(uid: str, request: Request):
 def reject(uid: str, body: dict, request: Request):
     cu = current_user(request)
     mod = approval_repo.get_module(uid)
-    require(cu, "knowledge_approve" if mod == "knowledge" else "memory_approve")
+    require(cu, _perm_for_module(mod))
     return svc.reject(uid, body.get("reason", ""), cu["name"])
 
 
@@ -89,7 +96,7 @@ def delete(uid: str, request: Request):
 def edit(uid: str, body: dict, request: Request):
     cu = current_user(request)
     mod = approval_repo.get_module(uid)
-    require(cu, "knowledge_approve" if mod == "knowledge" else "memory_approve")
+    require(cu, _perm_for_module(mod))
     return svc.edit(uid, body)
 
 
@@ -97,7 +104,7 @@ def edit(uid: str, body: dict, request: Request):
 def transfer(uid: str, body: dict, request: Request):
     cu = current_user(request)
     mod = approval_repo.get_module(uid)
-    require(cu, "knowledge_approve" if mod == "knowledge" else "memory_approve")
+    require(cu, _perm_for_module(mod))
     res = svc.transfer(uid, body.get("target_module", "memory"), bool(body.get("force")), cu["name"])
     if not res.get("ok"):
         return JSONResponse({**res, "error": {"code": res.get("code", "DUPLICATE_FOUND"), "message": "目标模块存在相似条目"}},

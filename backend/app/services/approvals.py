@@ -9,6 +9,23 @@ from ..repo import memory_repo
 PUNCT = r"[\s\-_/\\·:：,，。.；;!！?？\"'“”‘’()（）\[\]【】《》<>]"
 
 
+def parse_tags_safe(raw) -> list[str]:
+    """兼容 JSON 数组字符串、Python list 以及历史逗号分隔字符串（如种子条目 'Ma6,参考长度'）。"""
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    s = (raw or "").strip() if isinstance(raw, str) else ""
+    if not s:
+        return []
+    if s.startswith("["):
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except Exception:
+            pass
+    return [p.strip() for p in re.split(r"[,，;；]+", s) if p.strip()]
+
+
 def normalize(t: str) -> str:
     return re.sub(PUNCT, "", (t or "").lower())
 
@@ -86,13 +103,15 @@ def create_pending(module: str, *, title: str, summary: str, tags: list[str] | N
 
 def approve(item_uid: str, by: str) -> dict:
     # 全链路包入单事务，并以 WHERE status='pending' 原子抢占杜绝并发双重批准（TOCTOU）
+    new_kb_entry: tuple[str, str, str, str, list[str]] | None = None
+    demote_entry_id: str = ""
     with transaction():
         a = repo.get_item(item_uid)
         if not a:
             raise err("NOT_FOUND", "待审项不存在")
         if a["status"] != "pending" or not repo.claim_pending_approved(item_uid, by):
             raise err("TASK_STATE_INVALID", "该待审项已处理")
-        tags = json.loads(a.get("tags") or "[]")
+        tags = parse_tags_safe(a.get("tags"))
         if a["module"] == "knowledge":
             lib = a.get("target") or "lib-mesh"
             if lib == "memory" or lib.startswith("mp-"):
@@ -103,6 +122,7 @@ def approve(item_uid: str, by: str) -> dict:
                                         a["scope"], by, a.get("model") or "", a.get("domain") or "",
                                         a.get("model") or "", a.get("part") or "")
             repo.bump_library(lib)
+            new_kb_entry = (eid, lib, a["title"] or "", a["summary"] or "", tags)
         elif a.get("type") == "param" and a.get("target") and a["target"] != "memory":
             # 参数记忆：提交时已建好 memory_param 行（target=参数 id），批准只改状态，
             # 不能再插一条经验，否则同一次提交会在两个页签里各出现一次。
@@ -132,15 +152,21 @@ def approve(item_uid: str, by: str) -> dict:
             except Exception:
                 pass
         if a.get("convert_from") == "knowledge" and a.get("convert_entry_id"):
-            src = repo.get_knowledge_entry(a["convert_entry_id"])
-            if src:
-                repo.delete_knowledge_entry(a["convert_entry_id"])
-                repo.decrement_library(src["library_id"])
-                try:
-                    from . import taxonomy
-                    taxonomy.clear_entity("kb_entry", a["convert_entry_id"])
-                except Exception:
-                    pass
+            demote_entry_id = a["convert_entry_id"]
+    # 事务提交后：1) 知识降级源条目走统一 purge_entry 回收 chunk/FTS/Milvus 向量与文件；
+    # 2) 新批准入库的知识条目同步建立 chunk/FTS/向量索引，立即可被向量与混合检索召回。
+    if demote_entry_id:
+        try:
+            from .knowledge import ingest as _ingest
+            _ingest.purge_entry(demote_entry_id)
+        except Exception:
+            pass
+    if new_kb_entry is not None:
+        try:
+            from .knowledge import ingest as _ingest
+            _ingest.index_entry_text(*new_kb_entry)
+        except Exception:
+            pass
     if a["module"] == "knowledge" or a.get("convert_from") == "knowledge":
         try:
             from .knowledge import catalog
@@ -237,7 +263,7 @@ def demote(entry_id: str, force: bool = False, by: str = "") -> dict:
     dups = dedup("memory", e["title"], e["summary"], exclude_id=entry_id)
     if dups and not force:
         raise err("DUPLICATE_FOUND", "目标记忆存在相似条目", dups)
-    return create_pending("memory", title=e["title"], summary=e["summary"], tags=json.loads(e.get("tags") or "[]"),
+    return create_pending("memory", title=e["title"], summary=e["summary"], tags=parse_tags_safe(e.get("tags")),
                           source="知识降级", scope=e["scope"], submitter=by, rule="知识降级为记忆：批准后才移除源条目",
                           domain=e.get("domain") or "", model=e.get("model") or "", part=e.get("part") or "",
                           target="memory", type_="experience", convert={"from": "knowledge", "entry_id": entry_id},

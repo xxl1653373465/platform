@@ -34,11 +34,12 @@ def update_runtime_settings(body: dict, request: Request):
             raise err("VALIDATION_ERROR", "后端 HTTP 地址需形如 http://主机:端口（如 http://127.0.0.1:1313）")
         vals["gridstar_http_url"] = v
     if "mcp_port" in body:
+        raw_mp = body.get("mcp_port")
         try:
-            mp = int(body.get("mcp_port"))
+            mp = int(raw_mp) if raw_mp is not None else 0
         except (TypeError, ValueError):
-            raise err("VALIDATION_ERROR", "MCP 端口需为整数")
-        if not 1 <= mp <= 65535:
+            raise err("VALIDATION_ERROR", "MCP 端口需为整数") from None
+        if raw_mp is None or not 1 <= mp <= 65535:
             raise err("VALIDATION_ERROR", "MCP 端口需在 1–65535 之间")
         vals["mcp_port"] = str(mp)
     out = runtime_cfg.set_many(vals)

@@ -26,15 +26,14 @@ from __future__ import annotations
 
 import argparse
 import datetime
-import shutil
 import sqlite3
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]        # 解压后的平台根
+ROOT = Path(__file__).resolve().parents[1]        # 单目录自包含架构下的项目根目录（platform/）
 DB = ROOT / "data" / "platform.db"
 
-# 与 pack_for_intranet.py 同一份白名单（两边改动必须同步）
+# 与 core/relocate.py 及 pack_for_intranet.py 共享的显式路径列白名单
 PATH_COLS = [
     ("mesh_artifact_version", "dir"),
     ("mesh_artifact_version", "mesh_file"),
@@ -53,6 +52,7 @@ PATH_COLS = [
     ("memory_ledger", "artifacts"),
     ("flow_context", "dir"),
     ("defect_session", "dir"),
+    ("kb_multimodal_item", "image_path"),
 ]
 
 

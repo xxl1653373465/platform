@@ -253,7 +253,7 @@ export function mountGraphCanvas(host, opts = {}) {
     if (n) { st.drag = { n, dx: mx - (n.x * st.scale + st.tx), dy: my - (n.y * st.scale + st.ty) }; n.fixed = true; cv.style.cursor = 'grabbing'; }
     else { st.pan = { mx, my, tx: st.tx, ty: st.ty }; cv.style.cursor = 'move'; }
   });
-  window.addEventListener('mousemove', ev => {
+  const onMouseMove = ev => {
     if (st.dead) return;
     const [mx, my] = xy(ev);
     if (st.drag) {
@@ -265,11 +265,13 @@ export function mountGraphCanvas(host, opts = {}) {
     if (mx < 0 || my < 0 || mx > stage.clientWidth || my > stage.clientHeight) return;
     const n = pick(mx, my), id = n ? n.id : '';
     if (id !== st.hover) { st.hover = id; cv.style.cursor = n ? 'pointer' : 'grab'; draw(); }
-  });
-  window.addEventListener('mouseup', () => {
+  };
+  const onMouseUp = () => {
     if (st.drag) { st.drag.n.fixed = false; st.drag = null; }
     st.pan = null; cv.style.cursor = 'grab';
-  });
+  };
+  window.addEventListener('mousemove', onMouseMove);
+  window.addEventListener('mouseup', onMouseUp);
   cv.addEventListener('click', ev => {
     const [mx, my] = xy(ev), n = pick(mx, my);
     if (!n) return;
@@ -332,7 +334,13 @@ export function mountGraphCanvas(host, opts = {}) {
     },
     redraw: draw,
     get state() { return st; },
-    destroy() { st.dead = true; window.removeEventListener('resize', onResize); themeObs.disconnect(); },
+    destroy() {
+      st.dead = true;
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      themeObs.disconnect();
+    },
   };
   const themeObs = new MutationObserver(() => draw());
   themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });

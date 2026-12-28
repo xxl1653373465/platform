@@ -3357,3 +3357,800 @@ html[data-theme="dark"] .wb2-todo.bad em{color:#fca5a5}
 html[data-theme="dark"] .wb2-tag{background:rgba(59,130,246,.2);color:#93c5fd}
 html[data-theme="dark"] .df2-summary-inline b{color:#eef5fc}
 html[data-theme="dark"] .df2-bar{background:#1e324a}
+
+/* ============================================================
+   智能问答界面极简优化（2026-12）
+   1) 右侧上下文面板默认收起，释放对话阅读宽度；
+   2) 对话列居中限宽（820px），助手回复去掉厚边框卡片；
+   3) 抬头角标与底部行动芯片默认柔和淡化，悬停显现；
+   4) 一体化圆角 Composer 输入框 + 「⚙ 更多」折叠低频选项；
+   5) 空会话欢迎态居中展示快捷提问，对话开始后自动退场。
+   ============================================================ */
+.chat-layout{height:calc(100vh - 148px);grid-template-columns:210px 1fr 228px;border-color:#e8edf5}
+.chat-layout.ctx-collapsed{grid-template-columns:210px 1fr}
+.chat-layout.sess-collapsed.ctx-collapsed{grid-template-columns:46px 1fr}
+.chat-layout.ctx-collapsed .chat-context{display:none}
+
+/* 右上角轻量上下文抽屉开关 */
+.ctx-toggle-btn{
+  position:absolute;top:10px;right:14px;z-index:7;
+  padding:4px 10px;border-radius:999px;font-size:11px;font-weight:600;
+  border:1px solid #e2e8f0;background:rgba(255,255,255,.92);color:#64748b;
+  cursor:pointer;transition:all .15s ease;backdrop-filter:blur(6px)
+}
+.ctx-toggle-btn:hover,.ctx-toggle-btn.on{color:#1d4ed8;border-color:#c7d7fe;background:#eff6ff}
+@media(max-width:1100px){.ctx-toggle-btn{display:none}}
+
+/* 对话阅读列居中留白（覆盖 app.css 的 .chat-main 白底/外框，防止深色模式透白） */
+.chat-main{border:none;border-radius:0;box-shadow:none;background:#fff}
+.chat-box-wrap{background:transparent}
+.chat-main .pf-chat{padding:24px 28px 18px}
+.chat-main .pf-chat > .pf-msg,
+.chat-main .pf-chat > .pipe-holder,
+.chat-main .pf-chat > .chat-load-more{width:100%;max-width:860px;margin-left:auto;margin-right:auto}
+.chat-main .pf-chat > .pf-msg.user{max-width:min(680px,78%);margin-left:auto;margin-right:max(0px,calc((100% - 860px) / 2))}
+
+/* 助手消息去边框、更通透 */
+.chat-main .pf-msg.assistant{background:transparent;border:none;padding:8px 4px;border-radius:0}
+.chat-main .pf-msg.assistant + .pf-msg.assistant{border-top:1px solid #f1f5f9;margin-top:6px;padding-top:14px}
+.chat-main .pf-msg.user{background:#eef4ff;border:1px solid #dce8fc;border-radius:14px 14px 4px 14px;padding:10px 14px}
+
+/* 角标与行动芯片默认弱化，悬停显现 */
+.chat-main .pf-msg.assistant .who .pf-pill,
+.chat-main .pf-msg.assistant .ai-sense-inline,
+.chat-main .pf-msg.assistant .chat-act-bar{opacity:.42;transition:opacity .16s ease}
+.chat-main .pf-msg.assistant:hover .who .pf-pill,
+.chat-main .pf-msg.assistant:hover .ai-sense-inline,
+.chat-main .pf-msg.assistant:hover .chat-act-bar{opacity:1}
+
+/* 空会话欢迎态 */
+.chat-welcome{
+  margin:auto;max-width:560px;text-align:center;padding:36px 20px;
+  display:flex;flex-direction:column;align-items:center;gap:10px
+}
+.chat-welcome .cw-title{font-size:20px;font-weight:700;color:#1e293b;letter-spacing:.2px}
+.chat-welcome .cw-sub{font-size:12.5px;color:#64748b}
+.chat-welcome .chat-quick{justify-content:center;margin-top:8px;gap:8px}
+.chat-welcome .chat-quick .qk{
+  background:#fff;border:1px solid #dce4ef;color:#334155;font-size:12px;
+  padding:7px 14px;border-radius:999px;box-shadow:0 1px 2px rgba(15,23,42,.04)
+}
+.chat-welcome .chat-quick .qk:hover{border-color:#93b4f5;background:#f4f8ff;color:#1d4ed8}
+
+/* 一体化圆角 Composer（去双层嵌套框、幽灵化内部控件、呼吸感更舒服） */
+.chat-input-area{border-top:none;padding:8px 24px 12px;background:transparent}
+.chat-composer{
+  max-width:820px;margin:0 auto;
+  border:1px solid #e2e8f0;border-radius:16px;background:#fff;
+  padding:10px 12px 8px;
+  box-shadow:0 2px 12px rgba(15,23,42,.04);
+  transition:border-color .18s ease,box-shadow .18s ease
+}
+.chat-composer:focus-within{border-color:#93b4f5;box-shadow:0 4px 18px rgba(37,99,235,.08)}
+.chat-composer .chat-inputrow{margin-top:0}
+.chat-composer .pf-textarea{
+  border:none!important;box-shadow:none!important;outline:none!important;
+  background:transparent!important;border-radius:0!important;
+  padding:2px 6px;resize:none;min-height:24px;height:26px;max-height:120px;
+  font-size:13.5px;line-height:1.55;overflow-y:auto
+}
+.chat-composer .chat-config{
+  display:flex;justify-content:space-between;align-items:center;gap:8px;
+  margin-top:6px;padding-top:2px;border-top:none;flex-wrap:nowrap
+}
+.chat-composer .cfg-left{display:flex;align-items:center;gap:4px;flex-wrap:nowrap;min-width:0;flex:1 1 auto;overflow:visible}
+.chat-composer .cfg-right{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;flex:0 0 auto}
+.chat-composer .chat-attach-btn{
+  flex:0 0 auto;width:26px;height:26px;padding:0;border-radius:7px;border:none;
+  background:transparent;color:#64748b;font-size:13px;line-height:1;box-shadow:none
+}
+.chat-composer .chat-attach-btn:hover{background:#f1f5f9;color:#1e293b}
+.chat-composer .pf-select{
+  flex:0 1 auto;min-width:88px;height:26px;padding:0 6px;border-radius:7px;
+  border:1px solid transparent;background:transparent;color:#475569;
+  font-size:11.5px;max-width:155px;box-shadow:none;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  transition:background .14s ease,color .14s ease
+}
+.chat-composer .pf-select:hover,.chat-composer .pf-select:focus{background:#f1f5f9;color:#1e293b;border-color:transparent;outline:none}
+.chat-composer .cfg-chip{
+  flex:0 0 auto;display:inline-flex;align-items:center;gap:4px;height:26px;padding:0 8px;
+  border-radius:7px;border:1px solid transparent;background:transparent;color:#475569;
+  font-size:11.5px;cursor:pointer;user-select:none;white-space:nowrap;
+  transition:background .14s ease,color .14s ease
+}
+.chat-composer .cfg-chip:hover{background:#f1f5f9;color:#1e293b}
+.chat-composer .cfg-chip:has(input:checked){background:#eff6ff;border-color:#bfdbfe;color:#1d4ed8;font-weight:600}
+.chat-composer .cfg-chip input{margin:0}
+
+/* 「⚙ 更多」折叠弹层 */
+.cfg-more{position:relative;flex:0 0 auto}
+.cfg-more summary{
+  list-style:none;display:inline-flex;align-items:center;height:26px;padding:0 8px;
+  border-radius:7px;border:1px solid transparent;background:transparent;color:#64748b;
+  font-size:11.5px;cursor:pointer;user-select:none;white-space:nowrap
+}
+.cfg-more summary::-webkit-details-marker{display:none}
+.cfg-more summary:hover,.cfg-more[open] summary{background:#f1f5f9;color:#1e293b}
+.cfg-more-pop{
+  position:absolute;bottom:32px;left:0;z-index:20;min-width:236px;
+  padding:10px 12px;border-radius:10px;border:1px solid #e2e8f0;background:#fff;
+  box-shadow:0 10px 28px rgba(15,23,42,.12);
+  display:flex;flex-direction:column;gap:8px
+}
+.cfg-more-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.cfg-more-pop .cfg-sandbox{display:flex;align-items:center;gap:6px;font-size:11.5px;color:#334155;cursor:pointer}
+.chat-composer .chat-send-btn{border-radius:9px;padding:0 14px;height:28px;font-size:12px;font-weight:600;line-height:1}
+
+/* 底部当前任务条更纤细 */
+.chat-task-strip{padding:4px 24px;font-size:10.5px;color:#64748b;background:#fafbfd}
+.chat-task-strip .ts-title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:280px}
+
+/* 深色模式适配（细边框 + 无内嵌框 + 幽灵控件） */
+html[data-theme="dark"] .chat-layout{border-color:rgba(148,184,224,.10);background:var(--panel)}
+html[data-theme="dark"] .chat-main{background:var(--panel);border:none;box-shadow:none}
+html[data-theme="dark"] .chat-box-wrap{background:transparent}
+html[data-theme="dark"] .chat-main .pf-chat{background:var(--panel)}
+html[data-theme="dark"] .ctx-toggle-btn{
+  background:rgba(21,37,56,.75);border-color:rgba(148,184,224,.16);color:#9ab2ca
+}
+html[data-theme="dark"] .ctx-toggle-btn:hover,
+html[data-theme="dark"] .ctx-toggle-btn.on{
+  background:#1b314a;border-color:rgba(56,189,248,.45);color:#e0f2fe
+}
+html[data-theme="dark"] .chat-welcome .cw-title{color:#eef5fc}
+html[data-theme="dark"] .chat-welcome .cw-sub{color:var(--muted)}
+html[data-theme="dark"] .chat-welcome .chat-quick .qk{
+  background:rgba(21,37,56,.7);border-color:rgba(148,184,224,.16);color:#cfe0f2;box-shadow:none
+}
+html[data-theme="dark"] .chat-welcome .chat-quick .qk:hover{
+  background:#1b314a;border-color:rgba(79,156,255,.5);color:#f0f6fc
+}
+html[data-theme="dark"] .chat-main .pf-msg.assistant + .pf-msg.assistant{border-top-color:var(--line-2)}
+html[data-theme="dark"] .chat-main .pf-msg.user{
+  background:rgba(79,156,255,.16);border-color:rgba(79,156,255,.28);color:#eef5fc
+}
+html[data-theme="dark"] .chat-composer{
+  background:rgba(20,34,52,.88);border:1px solid rgba(148,184,224,.16);
+  box-shadow:0 4px 20px rgba(0,0,0,.22)
+}
+html[data-theme="dark"] .chat-composer:focus-within{
+  border-color:rgba(79,156,255,.48);box-shadow:0 4px 22px rgba(56,189,248,.12)
+}
+html[data-theme="dark"] .chat-composer .pf-textarea{
+  background:transparent!important;border:none!important;box-shadow:none!important;
+  outline:none!important;color:#e4eef8
+}
+html[data-theme="dark"] .chat-composer .pf-textarea::placeholder{color:#6f89a6}
+html[data-theme="dark"] .chat-composer .chat-attach-btn{
+  background:transparent;border:none;color:#8fa8c2;box-shadow:none
+}
+html[data-theme="dark"] .chat-composer .chat-attach-btn:hover{background:rgba(148,184,224,.10);color:#eef5fc}
+html[data-theme="dark"] .chat-composer .pf-select{
+  background:transparent;border-color:transparent;color:#b8cce0;box-shadow:none
+}
+html[data-theme="dark"] .chat-composer .pf-select:hover,
+html[data-theme="dark"] .chat-composer .pf-select:focus{
+  background:rgba(148,184,224,.10);border-color:transparent;color:#eef5fc
+}
+html[data-theme="dark"] .chat-composer .cfg-chip{
+  background:transparent;border-color:transparent;color:#9eb5cc
+}
+html[data-theme="dark"] .chat-composer .cfg-chip:hover{background:rgba(148,184,224,.10);color:#eef5fc}
+html[data-theme="dark"] .chat-composer .cfg-chip:has(input:checked){
+  background:rgba(79,156,255,.16);border-color:rgba(79,156,255,.35);color:#7dd3fc
+}
+html[data-theme="dark"] .cfg-more summary{color:#8fa8c2}
+html[data-theme="dark"] .cfg-more summary:hover,
+html[data-theme="dark"] .cfg-more[open] summary{background:rgba(148,184,224,.10);color:#eef5fc}
+html[data-theme="dark"] .cfg-more-pop{
+  background:#132336;border-color:rgba(148,184,224,.20);box-shadow:0 12px 30px rgba(0,0,0,.45)
+}
+html[data-theme="dark"] .cfg-more-pop .cfg-sandbox{color:#d2e2f2}
+html[data-theme="dark"] .chat-composer .ctx-ring-track{stroke:rgba(148,184,224,.16)}
+html[data-theme="dark"] .chat-task-strip{
+  background:rgba(13,24,38,.72);border-top-color:rgba(148,184,224,.08);color:var(--muted)
+}
+
+/* ============================================================
+   全站统一精致化视觉规范（Batch 1 · 2026-12）
+   目标：简洁、高效、美观，深浅双主题统一为细边框（hairline）+ 轻层级，
+   降低重边框/高饱和徽章带来的视觉噪音，零 JS 结构改动。
+   ============================================================ */
+:root{
+  --hair:rgba(15,23,42,.08);
+  --hair-strong:rgba(15,23,42,.14);
+  --surface-sub:rgba(15,23,42,.025);
+  --surface-hover:rgba(15,23,42,.04);
+}
+html[data-theme="dark"]{
+  --hair:rgba(148,184,224,.11);
+  --hair-strong:rgba(148,184,224,.20);
+  --surface-sub:rgba(148,184,224,.04);
+  --surface-hover:rgba(148,184,224,.08);
+}
+
+/* 1) 纤细滚动条（消除 Windows 默认粗滚动条割裂感） */
+*{scrollbar-width:thin;scrollbar-color:rgba(100,116,139,.28) transparent}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:rgba(100,116,139,.26);border-radius:999px}
+::-webkit-scrollbar-thumb:hover{background:rgba(100,116,139,.45)}
+
+/* 2) 全局容器与卡片：细边框、柔和阴影、统一圆角 */
+.card,.pf-sec{
+  border-radius:12px;
+  border:1px solid var(--hair);
+  box-shadow:0 1px 2px rgba(15,23,42,.03);
+}
+html[data-theme="dark"] .card,
+html[data-theme="dark"] .pf-sec{
+  background:var(--panel);
+  border-color:var(--hair);
+  box-shadow:0 2px 10px rgba(0,0,0,.18);
+}
+.pf-modal{
+  border-radius:14px;
+  border:1px solid var(--hair-strong);
+  box-shadow:0 16px 48px rgba(15,23,42,.18);
+}
+html[data-theme="dark"] .pf-modal{
+  background:#111f31;
+  border-color:var(--hair-strong);
+  box-shadow:0 20px 60px rgba(0,0,0,.52);
+}
+.pf-empty{
+  border-color:var(--hair-strong);
+  background:var(--surface-sub);
+  border-radius:10px;
+}
+html[data-theme="dark"] .pf-empty{color:var(--muted)}
+.pf-kv{border-color:var(--hair)}
+.pf-kv b{background:var(--surface-sub);border-color:var(--hair)}
+.pf-kv span,.pf-kv>div{border-color:var(--hair)}
+
+/* 3) 现代扁平页签（去掉厚重框线盒感） */
+.pf-tabs{
+  gap:4px;
+  border-bottom:1px solid var(--hair);
+  margin:8px 0 14px;
+}
+.pf-tab{
+  padding:7px 14px;
+  border-radius:8px 8px 0 0;
+  border:none;
+  border-bottom:2px solid transparent;
+  font-size:12.5px;
+  font-weight:600;
+  transition:color .14s ease,background .14s ease,border-color .14s ease;
+}
+.pf-tab:hover{background:var(--surface-hover)}
+.pf-tab.active{
+  background:transparent;
+  border-color:transparent;
+  border-bottom-color:var(--brand,#1f5fbf);
+  box-shadow:none;
+  color:var(--brand,#1f5fbf);
+}
+html[data-theme="dark"] .pf-tab.active{
+  background:transparent;
+  border-color:transparent;
+  border-bottom-color:#38bdf8;
+  color:#7dd3fc;
+}
+
+/* 4) 表格更清爽：细横线、舒适行距、悬停轻高亮 */
+.pf-tbl th{
+  font-size:11px;
+  font-weight:600;
+  letter-spacing:.3px;
+  padding:8px 10px;
+  border-bottom:1px solid var(--hair-strong);
+}
+.pf-tbl td{
+  padding:9px 10px;
+  border-bottom:1px solid var(--hair);
+  line-height:1.5;
+}
+.pf-tbl tbody tr{transition:background .12s ease}
+.pf-tbl tbody tr:hover{background:var(--surface-hover)}
+
+/* 5) 按钮体系降噪：次要按钮更克制，突出主按钮 */
+.btn{
+  border-radius:8px;
+  border-color:var(--hair-strong);
+  transition:background .14s ease,border-color .14s ease,color .14s ease,filter .14s ease;
+}
+.btn.small{border-radius:7px}
+.btn.tiny{border-radius:6px}
+.btn.primary{border-color:transparent;box-shadow:0 1px 3px rgba(31,95,191,.22)}
+html[data-theme="dark"] .btn:not(.primary):not(.danger):not(.teal){
+  background:rgba(148,184,224,.06);
+  border-color:var(--hair);
+  color:#d2e2f2;
+}
+html[data-theme="dark"] .btn:not(.primary):not(.danger):not(.teal):hover{
+  background:rgba(148,184,224,.12);
+  border-color:var(--hair-strong);
+  color:#f0f6fc;
+}
+
+/* 6) 状态药丸柔和化 */
+.pf-pill{
+  font-size:11px;
+  font-weight:600;
+  padding:2px 8px;
+  border:1px solid transparent;
+}
+html[data-theme="dark"] .pf-pill.ok{background:rgba(52,211,153,.13);color:#6ee7b7;border-color:rgba(52,211,153,.20)}
+html[data-theme="dark"] .pf-pill.warn{background:rgba(245,183,71,.13);color:#fcd34d;border-color:rgba(245,183,71,.22)}
+html[data-theme="dark"] .pf-pill.bad{background:rgba(248,113,113,.13);color:#fca5a5;border-color:rgba(248,113,113,.22)}
+html[data-theme="dark"] .pf-pill.info{background:rgba(79,156,255,.14);color:#93c5fd;border-color:rgba(79,156,255,.24)}
+
+/* 7) 顶栏与侧栏精修：降低视觉重量、让内容区成为主角 */
+.topbar{border-bottom:1px solid var(--hair)}
+.top-pill{border-color:var(--hair);box-shadow:none}
+html[data-theme="dark"] .top-pill{
+  background:rgba(21,37,56,.68);
+  border-color:var(--hair);
+}
+html[data-theme="dark"] .top-pill:hover{
+  background:rgba(30,52,78,.85);
+  border-color:var(--hair-strong);
+}
+.sidebar{border-right:1px solid var(--hair)}
+.nav-item .nd,.nav-desc{opacity:.72}
+.page-head.compact{margin-bottom:4px;padding-bottom:0}
+.page-head.compact .page-title{font-size:18px;letter-spacing:.1px}
+
+/* 8) 聊天侧栏分页紧凑化（防止「上一页 / 下一页」折成两行） */
+.sess-pager .pf-pager{
+  display:flex;align-items:center;justify-content:center;
+  gap:3px;flex-wrap:nowrap;overflow:hidden;padding:6px 0 0;
+}
+.sess-pager .btn.tiny{
+  min-width:20px;height:20px;padding:0 5px;font-size:10px;
+  border-radius:5px;white-space:nowrap;flex:0 0 auto;
+}
+.sess-pager .pg-num{min-width:20px}
+.sess-item{border-radius:8px;padding:8px 10px}
+.sess-item.active{box-shadow:none}
+html[data-theme="dark"] .sess-item.active{
+  background:rgba(79,156,255,.12);
+  border-color:rgba(79,156,255,.26);
+}
+html[data-theme="dark"] .sess-item:hover{
+  background:rgba(148,184,224,.06);
+  border-color:var(--hair);
+}
+html[data-theme="dark"] .chat-sidebar{
+  background:rgba(12,22,35,.65);
+  border-right-color:var(--hair);
+}
+
+/* ============================================================
+   Batch 2：智能对话自适应宽度 + 02A 脏几何 / 02 网格生成降密精修
+   ============================================================ */
+
+/* 1) 智能对话阅读列与 Composer 随侧栏收起动态自适应铺宽 */
+.chat-layout{
+  --chat-col-w:860px;
+  grid-template-columns:210px 1fr 228px;
+}
+.chat-layout.ctx-collapsed{
+  --chat-col-w:1120px;
+  grid-template-columns:210px 1fr;
+}
+.chat-layout.sess-collapsed{
+  --chat-col-w:1120px;
+  grid-template-columns:46px 1fr 228px;
+}
+.chat-layout.sess-collapsed.ctx-collapsed{
+  --chat-col-w:min(1440px, 95%);
+  grid-template-columns:46px 1fr;
+}
+.chat-main .pf-chat > .pf-msg,
+.chat-main .pf-chat > .pipe-holder,
+.chat-main .pf-chat > .chat-load-more{
+  width:100%;
+  max-width:var(--chat-col-w);
+  margin-left:auto;
+  margin-right:auto;
+  transition:max-width .18s ease;
+}
+.chat-main .pf-chat > .pf-msg.user{
+  max-width:min(760px, 78%);
+  margin-left:auto;
+  margin-right:max(0px, calc((100% - var(--chat-col-w)) / 2));
+}
+.chat-composer{
+  max-width:var(--chat-col-w);
+  transition:max-width .18s ease, border-color .18s ease, box-shadow .18s ease;
+}
+.chat-welcome{
+  max-width:min(720px, var(--chat-col-w));
+}
+
+/* 2) 全局页头 / 卡片 / 表格紧凑降噪（重点改善 02A 脏几何与 02 网格生成） */
+.page-head{margin-bottom:8px;padding-bottom:0}
+.page-head .page-title{font-size:19px;font-weight:700;letter-spacing:.1px}
+.page-head .page-kicker{font-size:10px;opacity:.72;margin-bottom:2px}
+
+.card{border-radius:11px;border-color:var(--hair)}
+.card + .card,.card.mt10{margin-top:8px}
+.card-head{padding:9px 14px;border-bottom:1px solid var(--hair);gap:8px}
+.card-title{font-size:13px;font-weight:700;margin:0}
+.card-sub{font-size:11px;opacity:.72;margin-top:1px;line-height:1.4}
+.card-body{padding:11px 14px}
+.card-body.tight{padding:9px 12px}
+.card-body.flush{padding:10px 12px}
+
+/* 02A / 02 通用表格：更清爽的细横线与紧凑行距 */
+.table-v3 th{
+  font-size:11px;font-weight:600;padding:7px 9px;
+  border-bottom:1px solid var(--hair-strong);
+  letter-spacing:.2px;
+}
+.table-v3 td{
+  font-size:12px;padding:7px 9px;
+  border-bottom:1px solid var(--hair);
+  line-height:1.45;
+}
+.table-v3 tbody tr{transition:background .12s ease}
+.table-v3 tbody tr:hover{background:var(--surface-hover)}
+.table-v3 tbody tr:last-child td{border-bottom:none}
+
+/* 3) 02A 脏几何：数字卡瘦身、缺陷类型卡去重边框、折叠区更安静 */
+.df-hero-nums .hn{
+  padding:8px 12px;border-radius:10px;
+  border-color:var(--hair);
+  box-shadow:none;
+}
+.df-hero-nums .hn .hv{font-size:26px;line-height:1.15}
+.df-hero-nums .hn.total .hv{font-size:28px}
+.df-hero-nums .hn .hk{font-size:10.5px;opacity:.75}
+.df-aggcard .df-type-summary{
+  grid-template-columns:repeat(auto-fill, minmax(195px, 1fr));
+  gap:7px;
+}
+.df-kind{
+  padding:8px 10px;
+  border-radius:9px;
+  border:1px solid var(--hair);
+  border-left:2px solid var(--kc, #5b7fa6);
+  box-shadow:none;
+  transition:background .14s ease, border-color .14s ease;
+}
+.df-kind:hover{
+  transform:none;
+  box-shadow:none;
+  background:var(--surface-hover);
+  border-color:var(--hair-strong);
+  border-left-color:var(--kc, #5b7fa6);
+}
+.df-kind .dk-t b{font-size:12px;font-weight:600}
+.df-kind .dk-ic .dg-svg{width:30px;height:22px}
+.df-fold summary{padding:9px 14px;font-size:12px}
+.df-fold summary .note{font-size:11px;opacity:.68;margin-left:8px}
+.df-opbar .toolbar{gap:8px}
+.df-opbar .field > span{font-size:10.5px;opacity:.75}
+
+/* 4) 02 网格生成：流程条与统计卡轻量化 */
+.df-loopbar{
+  gap:5px;padding:6px 10px;border-radius:9px;
+  border:1px solid var(--hair);
+  background:var(--surface-sub);
+}
+.stat-grid{gap:8px}
+.stat-grid > *{
+  padding:9px 11px;
+  border-radius:9px;
+  border-color:var(--hair);
+  box-shadow:none;
+}
+.storage-path{
+  padding:5px 9px;border-radius:7px;
+  font-size:11px;border-color:var(--hair);
+  background:var(--surface-sub);
+}
+.note-line{font-size:11.5px;opacity:.78}
+.chip{border-width:1px;font-weight:600;padding:2px 7px;font-size:10.5px}
+
+/* 深色模式补全：确保 02A / 02 卡片与缺陷块无刺眼高亮/白底 */
+html[data-theme="dark"] .card-head{border-bottom-color:var(--hair);background:transparent}
+html[data-theme="dark"] .df-hero-nums .hn,
+html[data-theme="dark"] .df-hero-nums .hn.files,
+html[data-theme="dark"] .df-hero-nums .hn.total{
+  background:rgba(148,184,224,.04);
+  border-color:var(--hair);
+}
+html[data-theme="dark"] .df-hero-nums .hn .hk{color:var(--muted)}
+html[data-theme="dark"] .df-hero-nums .hn.files .hv{color:#7dd3fc}
+html[data-theme="dark"] .df-hero-nums .hn.total .hv{color:#5eead4}
+html[data-theme="dark"] .df-kind{
+  background:rgba(148,184,224,.035);
+  border-color:var(--hair);
+  border-left-color:var(--kc, #4f9cff);
+}
+html[data-theme="dark"] .df-kind .dk-t b{color:#e2edf8}
+html[data-theme="dark"] .df-kind .dk-bar{background:rgba(148,184,224,.12)}
+html[data-theme="dark"] .df-loopbar{
+  background:rgba(148,184,224,.035);
+  border-color:var(--hair);
+}
+html[data-theme="dark"] .storage-path{
+  background:rgba(148,184,224,.04);
+  border-color:var(--hair);
+}
+
+/* ============================================================
+   通用「⋯」渐进式操作菜单（原生 <details>，零 JS 依赖）
+   用于 02A 脏几何 / 02 网格生成收折低频次要按钮
+   ============================================================ */
+.more-menu{position:relative;display:inline-block}
+.more-menu > summary{
+  list-style:none;cursor:pointer;user-select:none;
+  display:inline-flex;align-items:center;gap:4px;
+}
+.more-menu > summary::-webkit-details-marker{display:none}
+.more-menu[open] > summary{background:var(--surface-hover);border-color:var(--hair-strong)}
+.more-menu-pop{
+  position:absolute;right:0;top:calc(100% + 5px);z-index:40;
+  min-width:148px;padding:5px;border-radius:10px;
+  background:#fff;border:1px solid var(--hair-strong);
+  box-shadow:0 10px 28px rgba(15,23,42,.12);
+  display:flex;flex-direction:column;gap:2px;
+}
+.more-item{
+  width:100%;text-align:left;border:none;background:transparent;
+  color:#334155;font-size:12px;font-weight:500;
+  padding:7px 10px;border-radius:7px;cursor:pointer;
+  white-space:nowrap;transition:background .12s ease,color .12s ease;
+}
+.more-item:hover{background:#f1f5f9;color:#0f172a}
+html[data-theme="dark"] .more-menu-pop{
+  background:#132336;
+  border-color:var(--hair-strong);
+  box-shadow:0 14px 36px rgba(0,0,0,.48);
+}
+html[data-theme="dark"] .more-item{color:#d2e2f2}
+html[data-theme="dark"] .more-item:hover{
+  background:rgba(148,184,224,.10);
+  color:#f0f6fc;
+}
+
+/* ============================================================
+   Batch 3：根据真实截图定向精修（02 网格生成 & 02A 脏几何）
+   ============================================================ */
+
+/* 02 网格生成：tabs 右侧内联主按钮，省掉整行空白页头 */
+.ms-tabs-bar{display:flex;align-items:center;gap:4px}
+.ms-tabs-bar .grow{flex:1}
+
+/* 02 网格生成：任务池改紧凑双行列表，彻底消灭中文单字竖排 */
+.ms-task-row{cursor:pointer}
+.ms-task-row.on td{background:rgba(79,156,255,.10)}
+.ms-tr-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ms-tr-title{
+  font-size:12.5px;font-weight:600;text-decoration:none;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1;
+}
+.ms-tr-sub{
+  display:flex;align-items:center;gap:5px;margin-top:3px;
+  font-size:10.5px;color:#64748b;white-space:nowrap;overflow:hidden;
+}
+.ms-tr-dot{opacity:.5}
+.ms-tr-pct{margin-left:auto;color:#475569}
+.ms-tr-time{opacity:.72}
+html[data-theme="dark"] .ms-tr-title{color:#e6eef8}
+html[data-theme="dark"] .ms-tr-sub{color:#8fa6bf}
+html[data-theme="dark"] .ms-tr-pct{color:#b8cce0}
+
+/* 02 网格生成：详情页紧凑 3 列元信息条（替代 6 行高耸 kv-list） */
+.ms-meta-grid{
+  display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px 14px;
+  padding:8px 12px;border-radius:9px;
+  background:var(--surface-sub);border:1px solid var(--hair);
+}
+.ms-mg-it{display:flex;flex-direction:column;gap:2px;min-width:0}
+.ms-mg-it > span{font-size:10px;opacity:.62;letter-spacing:.2px}
+.ms-mg-it > b{
+  font-size:12px;font-weight:600;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.ms-mg-wide{grid-column:span 2}
+@media(max-width:1100px){.ms-meta-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+/* 02 网格生成：8 阶段紧凑单行 stepper（替代 8 个巨大空方框） */
+.ms-stepper{
+  display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:5px;
+}
+@media(max-width:1100px){.ms-stepper{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.ms-step{
+  display:flex;align-items:center;gap:5px;padding:6px 8px;
+  border-radius:7px;border:1px solid var(--hair);
+  background:var(--surface-sub);font-size:11px;min-width:0;
+}
+.ms-step-n{
+  flex:0 0 auto;width:16px;height:16px;border-radius:50%;
+  display:inline-flex;align-items:center;justify-content:center;
+  font-size:9.5px;font-weight:700;background:rgba(100,116,139,.18);color:#64748b;
+}
+.ms-step-t{
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500;flex:1;min-width:0;
+}
+.ms-step-ms{font-size:9.5px;opacity:.6;flex:0 0 auto}
+.ms-step.success{border-color:rgba(52,211,153,.22);background:rgba(52,211,153,.06)}
+.ms-step.success .ms-step-n{background:rgba(52,211,153,.22);color:#0f766e}
+html[data-theme="dark"] .ms-step.success .ms-step-n{color:#6ee7b7}
+.ms-step.running{border-color:rgba(79,156,255,.35);background:rgba(79,156,255,.08)}
+.ms-step.running .ms-step-n{background:#3b82f6;color:#fff}
+.ms-step.failed{border-color:rgba(248,113,113,.32);background:rgba(248,113,113,.08)}
+.ms-step.failed .ms-step-n{background:#ef4444;color:#fff}
+
+/* 02 网格生成：时间轴里工具列单行省略 + 轻量状态圆点 */
+.ms-tool-col{
+  max-width:200px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:.72;
+}
+.ms-st-dot{
+  display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:500;white-space:nowrap;
+}
+.ms-st-dot::before{
+  content:'';width:6px;height:6px;border-radius:50%;background:#94a3b8;
+}
+.ms-st-dot.success::before{background:#34d399}
+.ms-st-dot.running::before{background:#3b82f6}
+.ms-st-dot.failed::before{background:#f87171}
+
+/* 02A 脏几何：瘦身红色回环警示条、柔和页签数字、表格操作按钮改轻量幽灵态 */
+.df-loopback,.df2-loopback{
+  padding:6px 12px!important;
+  border-radius:8px!important;
+  border:1px solid rgba(248,113,113,.22)!important;
+  border-left:3px solid #f87171!important;
+  background:rgba(248,113,113,.06)!important;
+  font-size:11.5px!important;
+  margin:0 0 8px!important;
+}
+.pf-tab .df-tab-badge{
+  background:var(--surface-hover)!important;
+  color:var(--muted,#64748b)!important;
+  border:none!important;
+  font-size:10px!important;
+  padding:1px 6px!important;
+  font-weight:500!important;
+}
+#df-type-summary .btn{
+  background:transparent!important;
+  border-color:transparent!important;
+  color:#4f9cff!important;
+  font-size:11.5px!important;
+  padding:3px 7px!important;
+  box-shadow:none!important;
+}
+#df-type-summary .btn:hover{
+  background:var(--surface-hover)!important;
+  color:#7dd3fc!important;
+}
+html[data-theme="dark"] #df-type-summary .btn{color:#7dd3fc!important}
+#df-type-summary .pbar,#df-type-summary .bar{height:4px!important;opacity:.72}
+
+/* ============================================================
+   全站极简克制设计体系（Batch 4 · 2026-12）
+   目标：消除重复页头、消除彩虹色块/卡片堆叠噪声，
+   让 10 个业务页统一呈现出安静、高效、专业工程软件的观感。
+   ============================================================ */
+
+/* 1) 去掉与顶栏重复的 .page-head（顶栏已显示「页号 + 页名」；仅保留带右侧操作按钮的页头） */
+.page-head:not(:has(.head-tags)){display:none!important}
+.page{padding-top:12px}
+
+/* 2) 全局去彩虹化：统计瓷砖 (.stat-tile) 统一为中性轻卡片 */
+.stat-tile{
+  padding:10px 14px!important;
+  border-radius:10px!important;
+  border:1px solid var(--hair)!important;
+  background:var(--panel, #fff)!important;
+  box-shadow:none!important;
+  border-top-width:1px!important;
+  border-left-width:1px!important;
+}
+.stat-tile .st-k{font-size:11px!important;font-weight:500!important;opacity:.68!important;letter-spacing:.2px}
+.stat-tile .st-v{font-size:21px!important;font-weight:700!important;margin:2px 0!important;line-height:1.25}
+.stat-tile .st-s{font-size:10.5px!important;opacity:.58!important}
+html[data-theme="dark"] .stat-tile{background:rgba(17,29,45,.88)!important;border-color:var(--hair)!important}
+html[data-theme="dark"] .stat-tile .st-v{color:#e6eff9!important}
+html[data-theme="dark"] .stat-tile.amber .st-v{color:#fbbf24!important}
+html[data-theme="dark"] .stat-tile.green .st-v{color:#6ee7b7!important}
+html[data-theme="dark"] .stat-tile.teal .st-v{color:#5eead4!important}
+html[data-theme="dark"] .stat-tile.blue .st-v{color:#7dd3fc!important}
+html[data-theme="dark"] .stat-tile.violet .st-v{color:#c4b5fd!important}
+
+/* 3) 全局降饱和：.chip 与 .pf-pill 变为克制的微标签（不再五颜六色贴纸） */
+.chip{
+  border-radius:6px!important;
+  padding:2px 7px!important;
+  font-size:10.5px!important;
+  font-weight:500!important;
+  border:1px solid var(--hair)!important;
+  background:var(--surface-sub)!important;
+}
+html[data-theme="dark"] .chip{color:#b8cce0!important}
+html[data-theme="dark"] .chip.green{background:rgba(52,211,153,.10)!important;border-color:rgba(52,211,153,.20)!important;color:#6ee7b7!important}
+html[data-theme="dark"] .chip.amber{background:rgba(245,183,71,.10)!important;border-color:rgba(245,183,71,.22)!important;color:#fcd34d!important}
+html[data-theme="dark"] .chip.red{background:rgba(248,113,113,.10)!important;border-color:rgba(248,113,113,.22)!important;color:#fca5a5!important}
+html[data-theme="dark"] .chip.blue{background:rgba(79,156,255,.10)!important;border-color:rgba(79,156,255,.22)!important;color:#93c5fd!important}
+html[data-theme="dark"] .chip.teal{background:rgba(45,212,191,.10)!important;border-color:rgba(45,212,191,.22)!important;color:#5eead4!important}
+html[data-theme="dark"] .chip.violet{background:rgba(167,139,250,.10)!important;border-color:rgba(167,139,250,.22)!important;color:#c4b5fd!important}
+
+/* 4) 侧栏极简单行导航 + 顶栏克制幽灵风格 */
+.sidebar .nav-item{
+  padding:7px 10px!important;
+  min-height:34px!important;
+  border-radius:8px!important;
+  margin-bottom:2px!important;
+  border:1px solid transparent!important;
+}
+.sidebar .nav-item .nav-txt{font-size:12.5px!important;font-weight:500!important;line-height:1.3!important}
+.sidebar .nav-item .nav-num{font-size:10px!important;opacity:.55!important;min-width:24px!important}
+.sidebar .nav-item.active{
+  background:rgba(79,156,255,.12)!important;
+  border-color:rgba(79,156,255,.20)!important;
+  box-shadow:none!important;
+}
+.sidebar .nav-item.active .nav-txt{font-weight:600!important}
+.sidebar .nav-label{margin-top:12px!important;margin-bottom:4px!important;font-size:10px!important;opacity:.55!important}
+.sidebar .side-foot{opacity:.65;border-top-color:var(--hair)!important}
+
+.topbar{height:48px!important;min-height:48px!important}
+.top-actions{gap:6px!important}
+.top-pill{
+  height:28px!important;padding:0 9px!important;font-size:11.5px!important;
+  border-radius:7px!important;font-weight:500!important;
+}
+html[data-theme="dark"] .top-pill.copilot-btn{
+  background:rgba(79,156,255,.12)!important;border-color:rgba(79,156,255,.26)!important;color:#bae6fd!important;
+}
+html[data-theme="dark"] .top-pill.warn{
+  background:rgba(245,183,71,.08)!important;border-color:rgba(245,183,71,.22)!important;color:#fcd34d!important;
+}
+html[data-theme="dark"] .top-pill.approval b{
+  background:rgba(248,113,113,.16)!important;color:#fca5a5!important;padding:0 5px!important;border-radius:999px!important;
+}
+
+/* 5) 知识库 & 记忆卡片：信息清爽排版 + 操作按钮悬停显现 */
+.kb-lib-card{padding:13px 15px!important;display:flex;flex-direction:column;gap:5px}
+.kb-lib-card .card-h-title{font-size:13.5px;font-weight:600}
+.kb-lib-desc{
+  font-size:12px!important;line-height:1.5!important;opacity:.76;margin:2px 0!important;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
+.kb-lib-meta{font-size:11px;opacity:.62;font-variant-numeric:tabular-nums}
+.kb-lib-tags{flex-wrap:wrap;gap:4px;margin-top:2px}
+.kb-lib-foot{margin-top:auto;padding-top:6px;border-top:1px solid var(--hair)}
+.card-hover-acts{opacity:.38;transition:opacity .15s ease;margin-top:0!important}
+.kb-lib-card:hover .card-hover-acts{opacity:1}
+
+/* 6) 01 工作台拓扑卡 & 04A/04B 左树右栏视觉统一 */
+html[data-theme="dark"] .wb-topo-card{
+  background:var(--panel)!important;
+  border-color:var(--hair)!important;
+  box-shadow:0 2px 12px rgba(0,0,0,.20)!important;
+}
+html[data-theme="dark"] .wb-tnode{
+  background:rgba(148,184,224,.04)!important;
+  border-color:var(--hair)!important;
+}
+html[data-theme="dark"] .wb-tnode:hover{
+  background:rgba(148,184,224,.08)!important;
+  border-color:var(--hair-strong)!important;
+}
+.ds-shell{border-color:var(--hair)!important;border-radius:11px!important}
+.ds-sidebar{border-right-color:var(--hair)!important}
+.ds-toolbar{border-bottom-color:var(--hair)!important}
+
+/* 7) 深色模式整体背景微降噪（去掉高对比点阵杂感） */
+html[data-theme="dark"] body{
+  background-image:radial-gradient(rgba(79,156,255,.035) 1px,transparent 1px);
+}
+

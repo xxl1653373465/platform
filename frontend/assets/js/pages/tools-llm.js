@@ -41,8 +41,8 @@ export function makeLlm({root,providers,llmModels}){
         <label class="pf-field" style="grid-column:1/-1"><b>所属服务商</b><select class="pf-select" id="lm-provider">${providers.map(p=>`<option value="${p.provider_id}">${esc(p.name)}</option>`).join('')}</select></label>
         <label class="pf-field" style="grid-column:1/-1"><b>服务商侧模型名</b><input class="pf-input" id="lm-api-model" placeholder="如 Qwen2.5-32B-Instruct 或 bge-m3"></label>
         <label class="pf-field"><b>显示名（可空）</b><input class="pf-input" id="lm-label"></label>
-        <label class="pf-field"><b>类型</b><select class="pf-select" id="lm-kind"><option value="chat">对话（Chat）</option><option value="embedding">向量化（Embedding）</option><option value="reranker">精排（Reranker）</option></select></label></div>
-        <div class="pf-mini" style="margin-top:6px">对话模型供智能问答选择；向量模型供知识库建库选择；Reranker 供检索精排。保存后点「测试」验证连通性。内网部署的模型填对应 base_url 即可。</div>
+        <label class="pf-field"><b>类型</b><select class="pf-select" id="lm-kind"><option value="chat">对话（Chat）</option><option value="embedding">向量化（Embedding）</option><option value="mm_embedding">多模态向量（MM Embedding）</option><option value="reranker">精排（Reranker）</option></select></label></div>
+        <div class="pf-mini" style="margin-top:6px">对话模型供智能问答选择；向量模型供文本知识库建库选择；多模态向量模型供以图搜图/缺陷核验/机型识别使用；Reranker 供检索精排。</div>
         <div class="pf-actions" style="justify-content:flex-end;margin-top:10px"><button class="btn" data-x>取消</button><button class="btn primary" data-ok>保存模型</button></div>`,{wide:true});
       m.el.querySelector('[data-x]').onclick=m.close;
       m.el.querySelector('[data-ok]').onclick=async()=>{try{
@@ -76,9 +76,10 @@ export function makeLlm({root,providers,llmModels}){
       try{const d=await post('/llm/providers/'+b.dataset.lpDiscover+'/discover',{});
         const m=modal(`<h3>发现 ${d.models.length} 个模型</h3>
           <div class="pf-row" style="margin:6px 0 8px"><span class="pf-mini">添加类型：</span>
-            <select class="pf-select" id="dm-kind" style="width:180px">
+            <select class="pf-select" id="dm-kind" style="width:200px">
               <option value="chat">对话（Chat）</option>
               <option value="embedding">向量化（Embedding）</option>
+              <option value="mm_embedding">多模态向量（MM Embedding）</option>
               <option value="reranker">精排（Reranker）</option>
             </select></div>
           <div style="max-height:300px;overflow:auto">${d.models.map((n,i)=>`<label class="pf-row" style="gap:6px;padding:3px 0"><input type="checkbox" data-dm="${esc(n)}" ${i<3?'checked':''}><span class="pf-mono pf-mini">${esc(n)}</span></label>`).join('')||'<div class="pf-empty">未发现模型</div>'}</div>
@@ -96,7 +97,7 @@ export function makeLlm({root,providers,llmModels}){
       try{const d=await post('/llm/models/'+b.dataset.lmTest+'/test',{});
         let detail='';
         if(d.ok){
-          if(d.kind==='embedding') detail='向量维度 '+d.dimension;
+          if(d.kind==='embedding'||d.kind==='mm_embedding') detail='向量维度 '+d.dimension;
           else if(d.kind==='reranker'){
             const top=(d.scores||[])[0];
             const sc=top&&typeof top.relevance_score==='number'?top.relevance_score.toFixed(4):'—';
@@ -111,7 +112,7 @@ export function makeLlm({root,providers,llmModels}){
       const m=modal(`<h3>编辑模型</h3><div class="pf-form">
         <label class="pf-field" style="grid-column:1/-1"><b>服务商侧模型名</b><input class="pf-input" id="em-api" value="${esc(mm.api_model||'')}"></label>
         <label class="pf-field"><b>显示名</b><input class="pf-input" id="em-label" value="${esc(mm.label||'')}"></label>
-        <label class="pf-field"><b>类型</b><select class="pf-select" id="em-kind"><option value="chat" ${mm.kind==='chat'?'selected':''}>对话（Chat）</option><option value="embedding" ${mm.kind==='embedding'?'selected':''}>向量化（Embedding）</option><option value="reranker" ${mm.kind==='reranker'?'selected':''}>精排（Reranker）</option></select></label></div>
+        <label class="pf-field"><b>类型</b><select class="pf-select" id="em-kind"><option value="chat" ${mm.kind==='chat'?'selected':''}>对话（Chat）</option><option value="embedding" ${mm.kind==='embedding'?'selected':''}>向量化（Embedding）</option><option value="mm_embedding" ${mm.kind==='mm_embedding'?'selected':''}>多模态向量（MM Embedding）</option><option value="reranker" ${mm.kind==='reranker'?'selected':''}>精排（Reranker）</option></select></label></div>
         <div class="pf-actions" style="justify-content:flex-end"><button class="btn" data-x>取消</button><button class="btn primary" data-ok>保存</button></div>`);
       m.el.querySelector('[data-x]').onclick=m.close;
       m.el.querySelector('[data-ok]').onclick=async()=>{try{
